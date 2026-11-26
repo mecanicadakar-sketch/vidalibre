@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   deleteDoc,
@@ -13,12 +13,14 @@ import {
   Building2,
   Check,
   Copy,
+  Database,
   Edit3,
   ExternalLink,
   Landmark,
   LogOut,
   MessageCircle,
   PackagePlus,
+  RefreshCw,
   Send,
   Settings,
   ShieldAlert,
@@ -29,6 +31,7 @@ import {
 import type {
   AdminRoleInfo,
   CurrencyCode,
+  CustomerProfile,
   IntegrationsStatus,
   Manager,
   Order,
@@ -53,6 +56,11 @@ import {
   PAYMENT_STATUS_LABELS,
 } from '../lib/format.ts';
 import { enablePushNotifications } from '../lib/realtime.ts';
+import {
+  syncAllCatalogCollectionsToFirestore,
+  syncOrderToFirestore,
+  type FirestoreSyncCounts,
+} from '../lib/firestoreSync.ts';
 
 interface AdminDashboardViewProps {
   user: User | null;
@@ -122,6 +130,10 @@ export function AdminDashboardView({
   const [roleInfo, setRoleInfo] = useState<AdminRoleInfo | null>(null);
   const [checkingRole, setCheckingRole] = useState(false);
   const [roleDeniedEmail, setRoleDeniedEmail] = useState<string | null>(null);
+  const [customers, setCustomers] = useState<CustomerProfile[]>([]);
+  const [firestoreSyncCounts, setFirestoreSyncCounts] = useState<FirestoreSyncCounts | null>(null);
+  const [syncingFirestore, setSyncingFirestore] = useState(false);
+  const autoSyncedRef = useRef(false);
 
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -234,6 +246,7 @@ export function AdminDashboardView({
         products: Product[];
         config: StoreConfig;
         managers: Manager[];
+        customers?: CustomerProfile[];
         whatsappLogs: WhatsAppMessageLog[];
         notifications: RealtimeNotification[];
       };
@@ -242,6 +255,7 @@ export function AdminDashboardView({
         email: user.email || '',
         manager: data.manager,
       });
+      setCustomers(data.customers || []);
       if (data.role === 'manager' && data.manager) {
         populateManagerForm(data.manager);
       }
@@ -253,6 +267,22 @@ export function AdminDashboardView({
         whatsappLogs: data.whatsappLogs,
         notifications: data.notifications,
       });
+
+      if (data.role === 'super_admin' && !autoSyncedRef.current) {
+        autoSyncedRef.current = true;
+        void syncAllCatalogCollectionsToFirestore({
+          adminUid: user.uid,
+          config: data.config,
+          products: data.products,
+          managers: data.managers,
+          orders: data.orders,
+          customers: data.customers || [],
+        })
+          .then((counts) => setFirestoreSyncCounts(counts))
+          .catch(() => {
+            autoSyncedRef.current = false;
+          });
+      }
     } catch {
       // Ignore transient refresh errors
     }
@@ -278,12 +308,20 @@ export function AdminDashboardView({
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (cancelled) return;
-        if (!res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
           setRoleInfo(null);
-          setRoleDeniedEmail(user.email || 'Cuenta actual');
+          if (res.status === 401 || res.status === 403) {
+            setRoleDeniedEmail(user.email || 'Cuenta actual');
+          } else {
+            setAuthError(
+              'No se encontró el servidor de la API (/api/admin/me). Si publicaste solo el frontend estático (por ejemplo en Vercel), debes desplegar la app con su servidor Node/Express o usar la URL de AI Studio / Cloud Run.'
+            );
+          }
           return;
         }
         const info = (await res.json()) as AdminRoleInfo;
+        setAuthError(null);
         setRoleInfo(info);
         if (info.role === 'manager' && info.manager) {
           populateManagerForm(info.manager);
@@ -292,6 +330,7 @@ export function AdminDashboardView({
       } catch {
         if (!cancelled) {
           setRoleInfo(null);
+          setAuthError('No se pudo conectar con el servidor para verificar tus permisos.');
         }
       } finally {
         if (!cancelled) {
@@ -323,17 +362,22 @@ export function AdminDashboardView({
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       if (cred.user.email?.toLowerCase() === ADMIN_EMAIL) {
+        const adminRef = doc(db, 'admins', cred.user.uid);
         try {
-          await setDoc(
-            doc(db, 'admins', cred.user.uid),
-            {
+          const existingSnap = await getDoc(adminRef);
+          if (existingSnap.exists()) {
+            await updateDoc(adminRef, {
+              email: cred.user.email,
+              displayName: cred.user.displayName || 'Administrador General',
+            });
+          } else {
+            await setDoc(adminRef, {
               uid: cred.user.uid,
               email: cred.user.email,
               displayName: cred.user.displayName || 'Administrador General',
               createdAt: serverTimestamp(),
-            },
-            { merge: true }
-          );
+            });
+          }
         } catch (err) {
           handleFirestoreError(err, OperationType.WRITE, `admins/${cred.user.uid}`);
         }
@@ -389,6 +433,9 @@ export function AdminDashboardView({
       }
       setSelectedOrder(data.order);
       setStatusNote('');
+      if (isSuperAdmin) {
+        void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+      }
       setActionBanner(
         `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
       );
@@ -397,6 +444,34 @@ export function AdminDashboardView({
       setActionBanner('Error de red al actualizar el pedido.');
     } finally {
       setUpdatingOrder(false);
+    }
+  }
+
+  async function handleManualFirestoreSync() {
+    if (!user || !isSuperAdmin) return;
+    setSyncingFirestore(true);
+    setActionBanner(null);
+    try {
+      const counts = await syncAllCatalogCollectionsToFirestore({
+        adminUid: user.uid,
+        config,
+        products,
+        managers,
+        orders: liveOrders,
+        customers,
+      });
+      setFirestoreSyncCounts(counts);
+      setActionBanner(
+        `Colecciones sincronizadas en Firestore: ${counts.orders} pedidos, ${counts.products} productos, ${counts.managers} gerentes y ${counts.customers} clientes.`
+      );
+    } catch (err) {
+      setActionBanner(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo sincronizar la estructura en Firestore.'
+      );
+    } finally {
+      setSyncingFirestore(false);
     }
   }
 
@@ -1983,54 +2058,113 @@ export function AdminDashboardView({
             </form>
           </div>
 
-          <div className="lg:col-span-5 bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
-            <h2 className="text-lg font-semibold text-stone-900">
-              Conectores y Acceso General
-            </h2>
-            <div className="divide-y divide-stone-100 text-sm">
-              <div className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium text-stone-900">Email Administrador General</p>
-                  <p className="text-xs text-stone-500 font-mono-num">{ADMIN_EMAIL}</p>
+          <div className="lg:col-span-5 space-y-6">
+            <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+              <h2 className="text-lg font-semibold text-stone-900">
+                Conectores y Acceso General
+              </h2>
+              <div className="divide-y divide-stone-100 text-sm">
+                <div className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-medium text-stone-900">Email Administrador General</p>
+                    <p className="text-xs text-stone-500 font-mono-num">{ADMIN_EMAIL}</p>
+                  </div>
+                  <span className="text-xs font-medium text-emerald-800">Principal</span>
                 </div>
-                <span className="text-xs font-medium text-emerald-800">Principal</span>
+
+                <div className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-medium text-stone-900">WhatsApp Cloud API</p>
+                    <p className="text-xs text-stone-500">
+                      Webhook activo en <span className="font-mono-num">/api/whatsapp/webhook</span>
+                    </p>
+                  </div>
+                  <span className="text-xs font-medium text-stone-700">
+                    {integrations.whatsappCloudConfigured
+                      ? 'Conectado'
+                      : 'Modo enlace directo (wa.me)'}
+                  </span>
+                </div>
+
+                <div className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-medium text-stone-900">Pasarela de pago Stripe</p>
+                    <p className="text-xs text-stone-500">
+                      Webhook en <span className="font-mono-num">/api/webhooks/stripe</span>
+                    </p>
+                  </div>
+                  <span className="text-xs font-medium text-stone-700">
+                    {integrations.stripeConfigured ? 'Stripe en vivo' : 'Sandbox verificado'}
+                  </span>
+                </div>
+
+                <div className="py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-medium text-stone-900">Notificaciones Push Web</p>
+                    <p className="text-xs text-stone-500">
+                      WebSocket + Service Worker VAPID
+                    </p>
+                  </div>
+                  <span className="text-xs font-medium text-emerald-800">Operativo</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-emerald-900" />
+                  <h2 className="text-lg font-semibold text-stone-900">
+                    Colecciones en Firestore
+                  </h2>
+                </div>
+                <span className="text-xs text-stone-500">Solo usuarios autenticados</span>
               </div>
 
-              <div className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium text-stone-900">WhatsApp Cloud API</p>
-                  <p className="text-xs text-stone-500">
-                    Webhook activo en <span className="font-mono-num">/api/whatsapp/webhook</span>
+              <div className="grid grid-cols-2 gap-3 text-sm">
+                <div className="border border-stone-200 rounded-xl p-3">
+                  <p className="text-xs text-stone-500 font-mono-num">orders</p>
+                  <p className="text-base font-semibold text-stone-900 font-mono-num mt-0.5">
+                    {firestoreSyncCounts?.orders ?? liveOrders.length} docs
                   </p>
                 </div>
-                <span className="text-xs font-medium text-stone-700">
-                  {integrations.whatsappCloudConfigured
-                    ? 'Conectado'
-                    : 'Modo enlace directo (wa.me)'}
-                </span>
+                <div className="border border-stone-200 rounded-xl p-3">
+                  <p className="text-xs text-stone-500 font-mono-num">products</p>
+                  <p className="text-base font-semibold text-stone-900 font-mono-num mt-0.5">
+                    {firestoreSyncCounts?.products ?? products.length} docs
+                  </p>
+                </div>
+                <div className="border border-stone-200 rounded-xl p-3">
+                  <p className="text-xs text-stone-500 font-mono-num">managers</p>
+                  <p className="text-base font-semibold text-stone-900 font-mono-num mt-0.5">
+                    {firestoreSyncCounts?.managers ?? managers.length} docs
+                  </p>
+                </div>
+                <div className="border border-stone-200 rounded-xl p-3">
+                  <p className="text-xs text-stone-500 font-mono-num">customers</p>
+                  <p className="text-base font-semibold text-stone-900 font-mono-num mt-0.5">
+                    {firestoreSyncCounts?.customers ?? customers.length} docs
+                  </p>
+                </div>
               </div>
 
-              <div className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium text-stone-900">Pasarela de pago Stripe</p>
-                  <p className="text-xs text-stone-500">
-                    Webhook en <span className="font-mono-num">/api/webhooks/stripe</span>
-                  </p>
-                </div>
-                <span className="text-xs font-medium text-stone-700">
-                  {integrations.stripeConfigured ? 'Stripe en vivo' : 'Sandbox verificado'}
-                </span>
-              </div>
+              {firestoreSyncCounts && (
+                <p className="text-xs text-stone-500">
+                  Última sincronización: {formatDateTime(firestoreSyncCounts.syncedAt)}
+                </p>
+              )}
 
-              <div className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium text-stone-900">Notificaciones Push Web</p>
-                  <p className="text-xs text-stone-500">
-                    WebSocket + Service Worker VAPID
-                  </p>
-                </div>
-                <span className="text-xs font-medium text-emerald-800">Operativo</span>
-              </div>
+              <button
+                type="button"
+                disabled={syncingFirestore}
+                onClick={() => void handleManualFirestoreSync()}
+                className="w-full min-h-[44px] px-4 py-2.5 text-sm font-medium text-emerald-900 border border-emerald-900 rounded-xl hover:bg-emerald-50 disabled:opacity-50 inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <RefreshCw className={`w-4 h-4 ${syncingFirestore ? 'animate-spin' : ''}`} />
+                {syncingFirestore
+                  ? 'Sincronizando colecciones...'
+                  : 'Sincronizar colecciones ahora'}
+              </button>
             </div>
           </div>
         </div>

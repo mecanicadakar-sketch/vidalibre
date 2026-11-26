@@ -127,6 +127,20 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'shippingAddress', 'customerEmail', 'createdAt', 'updatedAt'])
+        && data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')
+        && isValidId(data.ownerUid)
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() >= 7 && data.customerPhone.size() <= 24 && data.customerPhone.matches('^[0-9+\\-\\s()]+$')
+        && data.ruc is string && data.ruc.size() >= 4 && data.ruc.size() <= 32
+        && (!('shippingAddress' in data) || (data.shippingAddress is string && data.shippingAddress.size() <= 300))
+        && (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 254))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
         && data.keys().hasOnly(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
@@ -188,9 +202,9 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isBootstrappedAdmin() && uid != request.auth.uid;
     }
 
-    // 6. Public Storefront Configuration (No PII)
+    // 6. Storefront Configuration (Authenticated Users Read, Admin Write)
     match /storeConfig/{configId} {
-      allow get: if isValidId(configId) && configId == 'main';
+      allow get: if isValidId(configId) && configId == 'main' && isVerifiedEmail();
       allow create: if isValidId(configId)
         && configId == 'main'
         && isAdmin()
@@ -231,10 +245,10 @@ service cloud.firestore {
       allow delete: if isValidId(managerId) && isAdmin();
     }
 
-    // 7. Public Product Catalog (No PII)
+    // 7. Product Catalog (Authenticated Users Read, Admin Write)
     match /products/{productId} {
-      allow get: if isValidId(productId) && (existing().active == true || isAdmin());
-      allow list: if resource.data.active == true || isBootstrappedAdmin();
+      allow get: if isValidId(productId) && isVerifiedEmail() && (existing().active == true || isAdmin());
+      allow list: if isVerifiedEmail() && (resource.data.active == true || isBootstrappedAdmin());
       allow create: if isValidId(productId)
         && isAdmin()
         && isValidProduct(incoming())
@@ -284,6 +298,33 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // 8b. Customers Collection (Strict PII Isolation keyed by unique clientCode)
+    match /customers/{clientCode} {
+      allow get: if isValidId(clientCode) && (isAdmin() || (isVerifiedEmail() && existing().ownerUid == request.auth.uid));
+      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(clientCode)
+        && isVerifiedEmail()
+        && isValidCustomer(incoming())
+        && incoming().clientCode == clientCode
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isValidId(clientCode)
+        && isVerifiedEmail()
+        && isValidCustomer(incoming())
+        && incoming().clientCode == existing().clientCode
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'customerEmail', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(clientCode) && isAdmin();
     }
 
     // 9. Notifications Collection

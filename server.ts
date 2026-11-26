@@ -1868,6 +1868,7 @@ async function startServer() {
         products: store.products,
         config: store.config,
         managers: store.managers,
+        customers: store.customers,
         whatsappLogs: store.whatsappLogs,
         notifications: store.notifications.filter((n) => n.role === 'admin'),
       });
@@ -1875,13 +1876,18 @@ async function startServer() {
     }
 
     const managerId = staff.manager!.id;
+    const managerOrders = store.orders.filter((o) => o.managerId === managerId);
+    const managerClientCodes = new Set(
+      managerOrders.map((o) => o.clientCode).filter((c): c is string => Boolean(c))
+    );
     res.json({
       role: staff.role,
       manager: staff.manager,
-      orders: store.orders.filter((o) => o.managerId === managerId).map(sanitizeOrderForClient),
+      orders: managerOrders.map(sanitizeOrderForClient),
       products: store.products,
       config: store.config,
       managers: [staff.manager!],
+      customers: store.customers.filter((c) => managerClientCodes.has(c.clientCode)),
       whatsappLogs: store.whatsappLogs.filter((l) => l.managerId === managerId),
       notifications: store.notifications.filter(
         (n) => n.role === 'admin' && n.managerId === managerId

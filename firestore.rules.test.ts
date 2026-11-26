@@ -116,4 +116,18 @@ export const DIRTY_DOZEN_PAYLOADS = [
     data: { body: 'Fake refund approved' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '13_unauthenticated_product_read',
+    path: 'products/prod-espresso-ceramica',
+    operation: 'get',
+    auth: null,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '14_cross_tenant_customer_get',
+    path: 'customers/CLI-AAAAAA',
+    operation: 'get',
+    auth: { uid: 'cust_b', email: 'custb@example.com', email_verified: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ] as const;
