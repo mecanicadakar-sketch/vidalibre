@@ -1,0 +1,218 @@
+export type CurrencyCode = 'USD' | 'PYG' | 'MXN' | 'EUR' | 'COP' | 'ARS';
+
+export type OrderStatus =
+  | 'pending_payment'
+  | 'paid'
+  | 'preparing'
+  | 'shipped'
+  | 'delivered'
+  | 'cancelled';
+
+export type PaymentMethod = 'stripe_card' | 'whatsapp_transfer' | 'cash_on_delivery';
+export type PaymentStatus = 'unpaid' | 'paid' | 'refunded';
+
+export interface PaymentCollectionDetails {
+  paymentAlias?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+}
+
+export interface Product {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  priceCents: number;
+  currency: CurrencyCode;
+  imageUrl: string;
+  stock: number;
+  active: boolean;
+  sku?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrderItem {
+  productId: string;
+  name: string;
+  imageUrl: string;
+  unitPriceCents: number;
+  quantity: number;
+  lineTotalCents: number;
+}
+
+export interface OrderStatusEvent {
+  status: OrderStatus;
+  label: string;
+  timestamp: string;
+  note?: string;
+}
+
+export interface BillingProfile {
+  clientCode?: string;
+  orderCode: string;
+  billingDate: string;
+  customerName: string;
+  customerPhone: string;
+  ruc: string;
+  shippingAddress?: string;
+  customerEmail?: string;
+}
+
+export interface CustomerProfile {
+  clientCode: string;
+  customerName: string;
+  customerPhone: string;
+  ruc: string;
+  shippingAddress?: string;
+  customerEmail?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Order {
+  id: string;
+  orderCode: string;
+  clientCode?: string;
+  billingDate?: string;
+  customerName: string;
+  customerPhone: string;
+  ruc?: string;
+  customerEmail?: string;
+  shippingAddress: string;
+  notes?: string;
+  items: OrderItem[];
+  totalCents: number;
+  currency: CurrencyCode;
+  status: OrderStatus;
+  paymentMethod: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  paymentReference?: string;
+  managerId?: string;
+  managerName?: string;
+  managerCompany?: string;
+  managerWhatsapp?: string;
+  paymentDetails?: PaymentCollectionDetails;
+  whatsappDispatched: boolean;
+  timeline: OrderStatusEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoreConfig {
+  storeName: string;
+  whatsappNumber: string;
+  currency: CurrencyCode;
+  welcomeMessage: string;
+  paymentAlias?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+  updatedAt: string;
+}
+
+export interface Manager {
+  id: string;
+  ownerEmail?: string;
+  managerName: string;
+  companyName: string;
+  companyRuc?: string;
+  whatsappNumber: string;
+  paymentAlias?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicManagerProfile {
+  id: string;
+  managerName: string;
+  companyName: string;
+  companyRuc?: string;
+  whatsappNumber: string;
+  paymentAlias?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+}
+
+export interface AdminRoleInfo {
+  role: 'super_admin' | 'manager';
+  email: string;
+  manager: Manager | null;
+}
+
+export interface WhatsAppMessageLog {
+  id: string;
+  direction: 'outbound' | 'inbound';
+  phone: string;
+  customerName?: string;
+  message: string;
+  deliveryMode: 'cloud_api' | 'deep_link' | 'webhook';
+  orderId?: string;
+  managerId?: string;
+  timestamp: string;
+}
+
+export interface RealtimeNotification {
+  id: string;
+  title: string;
+  body: string;
+  orderId?: string;
+  orderCode?: string;
+  managerId?: string;
+  role: 'admin' | 'customer';
+  timestamp: string;
+  read: boolean;
+}
+
+export interface IntegrationsStatus {
+  whatsappCloudConfigured: boolean;
+  stripeConfigured: boolean;
+  webPushReady: boolean;
+}
+
+export type NotificationChannel = 'whatsapp' | 'browser' | 'email';
+
+export type NotificationTopic =
+  | 'newOrders'
+  | 'statusUpdates'
+  | 'paymentAlerts'
+  | 'catalogPromos';
+
+export interface ChannelToggles {
+  whatsapp: boolean;
+  browser: boolean;
+  email: boolean;
+}
+
+export interface UserNotificationPreferences {
+  uid: string;
+  email: string;
+  displayName?: string;
+  whatsappNumber?: string;
+  channels: Record<NotificationTopic, ChannelToggles>;
+  updatedAt: string;
+}
+
+export interface NotificationDispatchLog {
+  id: string;
+  recipientEmail?: string;
+  recipientPhone?: string;
+  channel: NotificationChannel;
+  topic: NotificationTopic;
+  title: string;
+  body: string;
+  status: 'sent' | 'logged' | 'skipped_by_preference';
+  timestamp: string;
+}
+
+export interface CustomerOrderSummary extends Order {
+  trackingToken: string;
+  trackingUrl: string;
+}
+

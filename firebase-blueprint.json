@@ -1,0 +1,394 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator account for managing catalog, orders, and WhatsApp dispatch.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "StoreConfig": {
+      "title": "StoreConfig",
+      "description": "Public store metadata and WhatsApp business contact number.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20,
+          "pattern": "^[0-9+\\-\\s]+$"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "PYG", "MXN", "EUR", "COP", "ARS"]
+        },
+        "welcomeMessage": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "paymentAlias": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bankName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bankAccountNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "bankAccountHolder": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["storeName", "whatsappNumber", "currency", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Catalog product item shared in storefront and WhatsApp catalog messages.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 600
+        },
+        "category": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "priceCents": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "PYG", "MXN", "EUR", "COP", "ARS"]
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "stock": {
+          "type": "integer"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "description", "category", "priceCents", "currency", "imageUrl", "stock", "active", "createdAt", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order placed from interactive WhatsApp catalog with payment and fulfillment state.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "clientCode": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^CLI-[A-Z0-9]{4,12}$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 24
+        },
+        "ruc": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32
+        },
+        "billingDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "customerEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "shippingAddress": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "itemIds": {
+          "type": "array"
+        },
+        "totalCents": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "PYG", "MXN", "EUR", "COP", "ARS"]
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending_payment", "paid", "preparing", "shipped", "delivered", "cancelled"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["stripe_card", "whatsapp_transfer", "cash_on_delivery"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["unpaid", "paid", "refunded"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "orderCode", "ownerUid", "customerName", "customerPhone", "shippingAddress", "itemIds", "totalCents", "currency", "status", "paymentMethod", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Real-time notification event for admin or customer order status updates.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 400
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "recipientUid", "orderId", "title", "body", "read", "createdAt"]
+    },
+    "Manager": {
+      "title": "Manager",
+      "description": "Branch or sales manager profile with company info, WhatsApp sender number, and bank/alias collection details.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "managerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "companyRuc": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 24,
+          "pattern": "^[0-9+\\-\\s]+$"
+        },
+        "paymentAlias": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bankName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bankAccountNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "bankAccountHolder": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "managerName", "companyName", "whatsappNumber", "active", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and channel-specific notification preferences (WhatsApp, Browser Push, Email).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^[0-9+\\-\\s]*$"
+        },
+        "channels": {
+          "type": "object",
+          "description": "Per-topic notification toggles across whatsapp, browser, and email."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "channels", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized admin records for RBAC."
+    },
+    "/storeConfig/{configId}": {
+      "schema": { "$ref": "#/entities/StoreConfig" },
+      "description": "Public storefront and WhatsApp business configuration."
+    },
+    "/managers/{managerId}": {
+      "schema": { "$ref": "#/entities/Manager" },
+      "description": "Sales managers with company data, WhatsApp number, and collection details."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Catalog products available for WhatsApp sharing and purchase."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer orders synced by authenticated owners or admins."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Targeted order status notifications."
+    },
+    "/userProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles and channel-specific notification preferences."
+    }
+  }
+}

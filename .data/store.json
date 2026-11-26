@@ -1,0 +1,249 @@
+{
+  "config": {
+    "storeName": "Mercadía Studio",
+    "whatsappNumber": "+595975635770",
+    "currency": "USD",
+    "welcomeMessage": "Hola, te compartimos nuestro catálogo actualizado. Selecciona tus productos y confirma tu pedido al instante.",
+    "paymentAlias": "",
+    "bankName": "",
+    "bankAccountNumber": "",
+    "bankAccountHolder": "",
+    "updatedAt": "2026-11-26T17:19:33.714Z"
+  },
+  "managers": [],
+  "products": [
+    {
+      "id": "prod-espresso-ceramica",
+      "name": "Set Pour-Over Cerámica Negra",
+      "description": "Dripper artesanal de gres mate y taza espresso torneada a mano con base de travertino natural.",
+      "category": "Mesa y Café",
+      "priceCents": 6800,
+      "currency": "USD",
+      "imageUrl": "/src/assets/images/product_espresso_set_1795709295047.jpg",
+      "stock": 17,
+      "active": true,
+      "sku": "MRC-CAF-01",
+      "createdAt": "2026-11-26T16:15:00.064Z",
+      "updatedAt": "2026-11-26T17:03:53.756Z"
+    },
+    {
+      "id": "prod-tote-piel-conac",
+      "name": "Bolso Tote Piel Coñac",
+      "description": "Cuero vacuno de grano completo curtido al vegetal, costuras reforzadas y herrajes en latón cepillado.",
+      "category": "Marroquinería",
+      "priceCents": 18500,
+      "currency": "USD",
+      "imageUrl": "/src/assets/images/product_leather_tote_1795709295600.jpg",
+      "stock": 9,
+      "active": true,
+      "sku": "MRC-MAR-02",
+      "createdAt": "2026-11-26T16:15:00.064Z",
+      "updatedAt": "2026-11-26T16:15:00.064Z"
+    },
+    {
+      "id": "prod-altavoz-acustico",
+      "name": "Altavoz Acústico Inalámbrico",
+      "description": "Tejido acústico gris carbón, dial rotativo en aluminio mecanizado y batería de 24 horas.",
+      "category": "Audio y Objeto",
+      "priceCents": 24900,
+      "currency": "USD",
+      "imageUrl": "/src/assets/images/product_acoustic_speaker_1795709296335.jpg",
+      "stock": 11,
+      "active": true,
+      "sku": "MRC-AUD-03",
+      "createdAt": "2026-11-26T16:15:00.064Z",
+      "updatedAt": "2026-11-26T17:03:53.756Z"
+    },
+    {
+      "id": "prod-serum-botanico",
+      "name": "Sérum Facial Botánico Ámbar",
+      "description": "Aceite prensado en frío de rosa mosqueta y espino amarillo en frasco gotero de vidrio ámbar 30 ml.",
+      "category": "Cuidado Personal",
+      "priceCents": 5400,
+      "currency": "USD",
+      "imageUrl": "/src/assets/images/product_botanical_serum_1795709296491.jpg",
+      "stock": 24,
+      "active": true,
+      "sku": "MRC-BOT-04",
+      "createdAt": "2026-11-26T16:15:00.064Z",
+      "updatedAt": "2026-11-26T17:03:53.756Z"
+    },
+    {
+      "id": "prod-manta-lino-belga",
+      "name": "Manta Lino Belga Avena",
+      "description": "Tejido lavado a la piedra 100 % lino europeo de alto gramaje con flecos naturales.",
+      "category": "Textil Hogar",
+      "priceCents": 11200,
+      "currency": "USD",
+      "imageUrl": "/src/assets/images/product_linen_throw_1795709297255.jpg",
+      "stock": 14,
+      "active": true,
+      "sku": "MRC-TEX-05",
+      "createdAt": "2026-11-26T16:15:00.064Z",
+      "updatedAt": "2026-11-26T16:15:00.064Z"
+    }
+  ],
+  "orders": [
+    {
+      "id": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "billingDate": "2026-11-26T17:02:05.478Z",
+      "accessToken": "8d560f1e2ee490b62d52797849dcac063e40",
+      "customerName": "Fabio Torres",
+      "customerPhone": "+595975635770",
+      "ruc": "7226273-7",
+      "shippingAddress": "Encarnación",
+      "items": [
+        {
+          "productId": "prod-espresso-ceramica",
+          "name": "Set Pour-Over Cerámica Negra",
+          "imageUrl": "/src/assets/images/product_espresso_set_1795709295047.jpg",
+          "unitPriceCents": 6800,
+          "quantity": 1,
+          "lineTotalCents": 6800
+        },
+        {
+          "productId": "prod-altavoz-acustico",
+          "name": "Altavoz Acústico Inalámbrico",
+          "imageUrl": "/src/assets/images/product_acoustic_speaker_1795709296335.jpg",
+          "unitPriceCents": 24900,
+          "quantity": 1,
+          "lineTotalCents": 24900
+        },
+        {
+          "productId": "prod-serum-botanico",
+          "name": "Sérum Facial Botánico Ámbar",
+          "imageUrl": "/src/assets/images/product_botanical_serum_1795709296491.jpg",
+          "unitPriceCents": 5400,
+          "quantity": 1,
+          "lineTotalCents": 5400
+        }
+      ],
+      "totalCents": 37100,
+      "currency": "USD",
+      "status": "delivered",
+      "paymentMethod": "cash_on_delivery",
+      "paymentStatus": "unpaid",
+      "whatsappDispatched": false,
+      "timeline": [
+        {
+          "status": "preparing",
+          "label": "En preparación",
+          "timestamp": "2026-11-26T17:03:53.756Z",
+          "note": "Pedido confirmado contra entrega desde catálogo WhatsApp"
+        },
+        {
+          "status": "shipped",
+          "label": "En camino",
+          "timestamp": "2026-11-26T17:26:31.356Z"
+        },
+        {
+          "status": "delivered",
+          "label": "Entregado",
+          "timestamp": "2026-11-26T17:26:46.037Z"
+        }
+      ],
+      "createdAt": "2026-11-26T17:03:53.756Z",
+      "updatedAt": "2026-11-26T17:26:46.037Z",
+      "clientCode": "CLI-Z45WE9"
+    }
+  ],
+  "customers": [
+    {
+      "clientCode": "CLI-Z45WE9",
+      "customerName": "Fabio Torres",
+      "customerPhone": "+595975635770",
+      "ruc": "7226273-7",
+      "shippingAddress": "Encarnación",
+      "createdAt": "2026-11-26T17:03:53.756Z",
+      "updatedAt": "2026-11-26T17:26:46.037Z"
+    }
+  ],
+  "whatsappLogs": [
+    {
+      "id": "wa_afc727ab-af3d-4c75-898d-e32472adea09",
+      "direction": "outbound",
+      "phone": "+595975635770",
+      "customerName": "Fabio Torres",
+      "message": "Actualización PED-6637: Entregado",
+      "deliveryMode": "deep_link",
+      "orderId": "ord_ae18aaa8-7fe",
+      "timestamp": "2026-11-26T17:26:46.039Z"
+    },
+    {
+      "id": "wa_a040850c-830f-42b7-9348-df70b136b49a",
+      "direction": "outbound",
+      "phone": "+595975635770",
+      "customerName": "Fabio Torres",
+      "message": "Actualización PED-6637: En camino",
+      "deliveryMode": "deep_link",
+      "orderId": "ord_ae18aaa8-7fe",
+      "timestamp": "2026-11-26T17:26:31.359Z"
+    },
+    {
+      "id": "wa_e636d1f1-213d-412b-8076-76f3e835754e",
+      "direction": "outbound",
+      "phone": "+595975635770",
+      "customerName": "Fabio Torres",
+      "message": "Confirmación de pedido PED-6637 (3 producto/s · USD 371.00)",
+      "deliveryMode": "deep_link",
+      "orderId": "ord_ae18aaa8-7fe",
+      "timestamp": "2026-11-26T17:03:53.756Z"
+    }
+  ],
+  "notifications": [
+    {
+      "id": "notif_619abaed-de2a-4d6a-95ec-0281c28ebeb6",
+      "title": "Estado actualizado · PED-6637",
+      "body": "Fabio Torres -> Entregado",
+      "orderId": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "role": "admin",
+      "timestamp": "2026-11-26T17:26:46.039Z",
+      "read": false
+    },
+    {
+      "id": "notif_0c0773e0-a363-4396-815c-d1ead43411a8",
+      "title": "PED-6637 · Entregado",
+      "body": "Tu pedido ahora se encuentra en estado: Entregado.",
+      "orderId": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "role": "customer",
+      "timestamp": "2026-11-26T17:26:46.038Z",
+      "read": false
+    },
+    {
+      "id": "notif_a3788bf3-a335-4d6d-a91d-b246b11f92fc",
+      "title": "Estado actualizado · PED-6637",
+      "body": "Fabio Torres -> En camino",
+      "orderId": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "role": "admin",
+      "timestamp": "2026-11-26T17:26:31.358Z",
+      "read": false
+    },
+    {
+      "id": "notif_1f52c611-c794-4a2a-aa08-bcee51809415",
+      "title": "PED-6637 · En camino",
+      "body": "Tu pedido ahora se encuentra en estado: En camino.",
+      "orderId": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "role": "customer",
+      "timestamp": "2026-11-26T17:26:31.358Z",
+      "read": false
+    },
+    {
+      "id": "notif_7c215047-7bff-4aab-85cb-d896ebd25f72",
+      "title": "Nuevo pedido PED-6637",
+      "body": "Fabio Torres · USD 371.00 (3 artículo/s)",
+      "orderId": "ord_ae18aaa8-7fe",
+      "orderCode": "PED-6637",
+      "role": "admin",
+      "timestamp": "2026-11-26T17:03:53.797Z",
+      "read": false
+    }
+  ],
+  "pushSubscriptions": [],
+  "userPreferences": {},
+  "notificationLogs": []
+}

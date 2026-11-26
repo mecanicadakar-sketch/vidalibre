@@ -1,0 +1,336 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedEmail() && request.auth.token.email == 'mecanicadakar@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedEmail() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidCurrency(currency) {
+      return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStoreConfig(data) {
+      return data.keys().hasAll(['storeName', 'whatsappNumber', 'currency', 'updatedAt'])
+        && data.keys().hasOnly(['storeName', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+        && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
+        && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 20
+        && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
+        && isValidCurrency(data.currency)
+        && (!('welcomeMessage' in data) || (data.welcomeMessage is string && data.welcomeMessage.size() <= 400))
+        && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
+        && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManager(data) {
+      return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
+        && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
+        && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
+        && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
+        && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
+        && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'name', 'description', 'category', 'priceCents', 'currency', 'imageUrl', 'stock', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'description', 'category', 'priceCents', 'currency', 'imageUrl', 'stock', 'active', 'sku', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.description is string && data.description.size() >= 2 && data.description.size() <= 600
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
+        && data.priceCents is int && data.priceCents >= 0 && data.priceCents <= 100000000
+        && isValidCurrency(data.currency)
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500
+        && data.stock is int && data.stock >= 0 && data.stock <= 1000000
+        && data.active is bool
+        && (!('sku' in data) || (data.sku is string && data.sku.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['id', 'orderCode', 'ownerUid', 'customerName', 'customerPhone', 'shippingAddress', 'itemIds', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orderCode', 'clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'billingDate', 'managerId', 'customerEmail', 'shippingAddress', 'notes', 'itemIds', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.orderCode is string && data.orderCode.size() >= 3 && data.orderCode.size() <= 32
+        && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')))
+        && isValidId(data.ownerUid)
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() >= 7 && data.customerPhone.size() <= 24
+        && (!('ruc' in data) || (data.ruc is string && data.ruc.size() >= 4 && data.ruc.size() <= 32))
+        && (!('billingDate' in data) || (data.billingDate is string && data.billingDate.size() <= 40))
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 254))
+        && data.shippingAddress is string && data.shippingAddress.size() >= 4 && data.shippingAddress.size() <= 300
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
+        && data.itemIds is list && data.itemIds.size() >= 1 && data.itemIds.size() <= 30 && data.itemIds[0] is string
+        && data.totalCents is int && data.totalCents >= 0 && data.totalCents <= 1000000000
+        && isValidCurrency(data.currency)
+        && data.status in ['pending_payment', 'paid', 'preparing', 'shipped', 'delivered', 'cancelled']
+        && data.paymentMethod in ['stripe_card', 'whatsapp_transfer', 'cash_on_delivery']
+        && data.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.recipientUid)
+        && isValidId(data.orderId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.body is string && data.body.size() >= 2 && data.body.size() <= 400
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChannelToggles(toggles) {
+      return toggles is map
+        && toggles.keys().hasAll(['whatsapp', 'browser', 'email'])
+        && toggles.keys().hasOnly(['whatsapp', 'browser', 'email'])
+        && toggles.whatsapp is bool
+        && toggles.browser is bool
+        && toggles.email is bool;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'channels', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'whatsappNumber', 'channels', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24 && data.whatsappNumber.matches('^[0-9+\\-\\s]*$')))
+        && data.channels is map
+        && data.channels.keys().hasAll(['newOrders', 'statusUpdates', 'paymentAlerts', 'catalogPromos'])
+        && data.channels.keys().hasOnly(['newOrders', 'statusUpdates', 'paymentAlerts', 'catalogPromos'])
+        && isValidChannelToggles(data.channels.newOrders)
+        && isValidChannelToggles(data.channels.statusUpdates)
+        && isValidChannelToggles(data.channels.paymentAlerts)
+        && isValidChannelToggles(data.channels.catalogPromos)
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Connection check document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // 5. Admins collection
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isVerifiedEmail() && request.auth.uid == uid));
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(uid)
+        && isAdmin()
+        && isValidAdminUser(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(uid)
+        && isAdmin()
+        && isValidAdminUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
+      allow delete: if isValidId(uid) && isBootstrappedAdmin() && uid != request.auth.uid;
+    }
+
+    // 6. Public Storefront Configuration (No PII)
+    match /storeConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'main';
+      allow create: if isValidId(configId)
+        && configId == 'main'
+        && isAdmin()
+        && isValidStoreConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId)
+        && configId == 'main'
+        && isAdmin()
+        && isValidStoreConfig(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt']);
+    }
+
+    // 6b. Managers Collection (General Admin + Self-Managed Profile)
+    match /managers/{managerId} {
+      allow get: if isValidId(managerId) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail == request.auth.token.email));
+      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerEmail == request.auth.token.email);
+      allow create: if isValidId(managerId)
+        && isAdmin()
+        && isValidManager(incoming())
+        && incoming().id == managerId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(managerId)
+        && isVerifiedEmail()
+        && isValidManager(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerEmail == request.auth.token.email
+            && incoming().ownerEmail == existing().ownerEmail
+            && incoming().active == existing().active
+            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(managerId) && isAdmin();
+    }
+
+    // 7. Public Product Catalog (No PII)
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (existing().active == true || isAdmin());
+      allow list: if resource.data.active == true || isBootstrappedAdmin();
+      allow create: if isValidId(productId)
+        && isAdmin()
+        && isValidProduct(incoming())
+        && incoming().id == productId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(productId)
+        && isAdmin()
+        && isValidProduct(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'category', 'priceCents', 'currency', 'imageUrl', 'stock', 'active', 'sku', 'updatedAt']);
+      allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // 8. Orders Collection (Strict PII Isolation & Action-Based Updates)
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (isAdmin() || (isVerifiedEmail() && existing().ownerUid == request.auth.uid));
+      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(orderId)
+        && isVerifiedEmail()
+        && isValidOrder(incoming())
+        && incoming().id == orderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().ownerUid == request.auth.uid
+            && incoming().status == 'pending_payment'
+            && incoming().paymentStatus == 'unpaid'
+          )
+        );
+      allow update: if isValidId(orderId)
+        && isVerifiedEmail()
+        && isValidOrder(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && existing().status == 'pending_payment'
+            && incoming().status == 'cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // 9. Notifications Collection
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (isAdmin() || (isVerifiedEmail() && existing().recipientUid == request.auth.uid));
+      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.recipientUid == request.auth.uid);
+      allow create: if isValidId(notificationId)
+        && isAdmin()
+        && isValidNotification(incoming())
+        && incoming().id == notificationId
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(notificationId)
+        && isVerifiedEmail()
+        && isValidNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() || (
+            existing().recipientUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+          )
+        );
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // 10. User Profiles & Notification Preferences (Strict Owner-Only PII Isolation)
+    match /userProfiles/{uid} {
+      allow get: if isValidId(uid) && ((isVerifiedEmail() && request.auth.uid == uid) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(uid)
+        && isVerifiedEmail()
+        && request.auth.uid == uid
+        && isValidUserProfile(incoming())
+        && incoming().uid == uid
+        && incoming().email == request.auth.token.email
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(uid)
+        && isVerifiedEmail()
+        && request.auth.uid == uid
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'whatsappNumber', 'channels', 'updatedAt']);
+      allow delete: if isValidId(uid) && ((isVerifiedEmail() && request.auth.uid == uid) || isBootstrappedAdmin());
+    }
+  }
+}
