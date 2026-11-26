@@ -95,6 +95,7 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
     active: Boolean(manager.active),
     updatedAt: serverTimestamp(),
   };
+  if (manager.username) baseFields.username = manager.username.trim().toLowerCase().slice(0, 40);
   if (manager.ownerEmail) baseFields.ownerEmail = manager.ownerEmail.trim().slice(0, 254);
   if (manager.companyRuc) baseFields.companyRuc = manager.companyRuc.trim().slice(0, 32);
   if (manager.paymentAlias) baseFields.paymentAlias = manager.paymentAlias.trim().slice(0, 120);

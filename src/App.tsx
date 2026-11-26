@@ -97,6 +97,7 @@ export default function App() {
   // Auth & Admin Live State
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [managerToken, setManagerToken] = useState<string | null>(null);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [adminManagers, setAdminManagers] = useState<Manager[]>([]);
   const [adminLogs, setAdminLogs] = useState<WhatsAppMessageLog[]>([]);
@@ -227,7 +228,9 @@ export default function App() {
       wsRef.current = ws;
 
       ws.onopen = async () => {
-        if (user) {
+        if (managerToken) {
+          ws.send(JSON.stringify({ type: 'subscribe', role: 'admin', token: managerToken }));
+        } else if (user) {
           const idToken = await user.getIdToken();
           ws.send(JSON.stringify({ type: 'subscribe', role: 'admin', token: idToken }));
         }
@@ -297,7 +300,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [user, customerOrder?.id, customerOrderToken, pushToast]);
+  }, [user, managerToken, customerOrder?.id, customerOrderToken, pushToast]);
 
   const cartCount = useMemo(
     () => cart.reduce((sum, entry) => sum + entry.quantity, 0),
@@ -654,6 +657,8 @@ export default function App() {
           <AdminDashboardView
             user={user}
             authReady={authReady}
+            managerToken={managerToken}
+            onManagerTokenChange={setManagerToken}
             products={products}
             config={config}
             managers={adminManagers}

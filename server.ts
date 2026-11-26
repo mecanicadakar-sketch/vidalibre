@@ -40,10 +40,15 @@ const PORT = Number(process.env.PORT || 3000);
 const ADMIN_BOOTSTRAP_EMAIL = 'mecanicadakar@gmail.com';
 const DEFAULT_ADMIN_WHATSAPP = '+595975635770';
 const DATA_DIR = path.resolve(__dirname, '.data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
 interface StoredOrder extends Order {
   accessToken: string;
+}
+
+interface StoredManager extends Manager {
+  passwordHash?: string;
 }
 
 interface StoredPushSubscription {
@@ -58,7 +63,7 @@ interface StoredPushSubscription {
 
 interface PersistedStore {
   config: StoreConfig;
-  managers: Manager[];
+  managers: StoredManager[];
   products: Product[];
   orders: StoredOrder[];
   customers: CustomerProfile[];
@@ -341,6 +346,14 @@ function sanitizeOrderForClient(order: StoredOrder): Order {
   return publicFields;
 }
 
+function sanitizeManagerForAdmin(manager: StoredManager): Manager {
+  const { passwordHash, ...rest } = manager;
+  return {
+    ...rest,
+    hasPassword: Boolean(passwordHash),
+  };
+}
+
 function sanitizeManagerPublic(manager: Manager): PublicManagerProfile {
   return {
     id: manager.id,
@@ -353,6 +366,124 @@ function sanitizeManagerPublic(manager: Manager): PublicManagerProfile {
     bankAccountNumber: manager.bankAccountNumber,
     bankAccountHolder: manager.bankAccountHolder,
   };
+}
+
+const MANAGER_SESSION_SECRET =
+  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const MANAGER_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+function normalizeManagerUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function isValidManagerUsername(username: string): boolean {
+  return /^[a-z0-9._-]{3,40}$/.test(username);
+}
+
+function hashManagerPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyManagerPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  try {
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = crypto.scryptSync(password, salt, 64);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function signManagerSessionToken(manager: StoredManager): string {
+  const now = Date.now();
+  const payload = Buffer.from(
+    JSON.stringify({
+      typ: 'manager',
+      managerId: manager.id,
+      username: manager.username || '',
+      iat: now,
+      exp: now + MANAGER_SESSION_TTL_MS,
+    }),
+    'utf-8'
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', MANAGER_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return `mgr_${payload}.${sig}`;
+}
+
+function verifyManagerSessionToken(token: string): StoredManager | null {
+  if (!token.startsWith('mgr_')) return null;
+  const body = token.slice(4);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigB64 = body.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', MANAGER_SESSION_SECRET)
+      .update(payloadB64)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sigB64);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as {
+      typ?: string;
+      managerId?: string;
+      username?: string;
+      exp?: number;
+    };
+    if (
+      parsed.typ !== 'manager' ||
+      !parsed.managerId ||
+      !parsed.username ||
+      !parsed.exp ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+
+    const manager = store.managers.find(
+      (m) =>
+        m.id === parsed.managerId &&
+        m.active &&
+        m.username &&
+        m.username === parsed.username &&
+        Boolean(m.passwordHash)
+    );
+    return manager || null;
+  } catch {
+    return null;
+  }
+}
+
+const managerLoginHits = new Map<string, { count: number; resetAt: number }>();
+
+function checkManagerLoginRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = managerLoginHits.get(ip);
+  if (!entry || now > entry.resetAt) {
+    managerLoginHits.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
+    return true;
+  }
+  if (entry.count >= 12) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
 }
 
 function extractPaymentDetails(source: {
@@ -661,8 +792,19 @@ interface VerifiedUser {
 async function verifyAnyUserBearer(authHeader: string | undefined): Promise<VerifiedUser | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
-  if (!token || !adminAuth) return null;
+  if (!token) return null;
 
+  if (token.startsWith('mgr_')) {
+    const mgr = verifyManagerSessionToken(token);
+    if (!mgr) return null;
+    return {
+      uid: mgr.id,
+      email: mgr.ownerEmail || `${mgr.username || mgr.id}@gerencia.local`,
+      displayName: mgr.managerName,
+    };
+  }
+
+  if (!adminAuth) return null;
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded.email || decoded.email_verified !== true) return null;
@@ -686,8 +828,20 @@ interface StaffUser {
 async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffUser | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
-  if (!token || !adminAuth) return null;
+  if (!token) return null;
 
+  if (token.startsWith('mgr_')) {
+    const mgr = verifyManagerSessionToken(token);
+    if (!mgr) return null;
+    return {
+      uid: mgr.id,
+      email: mgr.ownerEmail || `@${mgr.username || mgr.id}`,
+      role: 'manager',
+      manager: sanitizeManagerForAdmin(mgr),
+    };
+  }
+
+  if (!adminAuth) return null;
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded.email || decoded.email_verified !== true) return null;
@@ -709,7 +863,7 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
         uid: decoded.uid,
         email: decoded.email,
         role: 'manager',
-        manager: matchedManager,
+        manager: sanitizeManagerForAdmin(matchedManager),
       };
     }
 
@@ -1057,6 +1211,113 @@ async function startServer() {
   );
 
   app.use(express.json({ limit: '1mb' }));
+
+  const UPLOADED_IMAGE_FILENAME_RE = /^prod_[a-f0-9]{16}\.(jpg|png|webp)$/;
+
+  function detectImageExtensionFromBytes(buf: Buffer): 'jpg' | 'png' | 'webp' | null {
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'jpg';
+    }
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'png';
+    }
+    if (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  function isSafeProductImageUrl(rawUrl: string): boolean {
+    if (!rawUrl || rawUrl.length > 500 || /\s/.test(rawUrl)) return false;
+    if (rawUrl.startsWith('/uploads/')) {
+      return UPLOADED_IMAGE_FILENAME_RE.test(rawUrl.slice('/uploads/'.length));
+    }
+    if (rawUrl.startsWith('/src/assets/') && !rawUrl.includes('..')) {
+      return /^\/src\/assets\/[a-zA-Z0-9_./-]+$/.test(rawUrl);
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  // Serve uploaded product images safely before Vite / static catch-all
+  app.get('/uploads/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '');
+    if (!UPLOADED_IMAGE_FILENAME_RE.test(filename)) {
+      res.status(404).end();
+      return;
+    }
+    const resolvedPath = path.resolve(UPLOADS_DIR, filename);
+    if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+      res.status(404).end();
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const contentType =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(resolvedPath);
+  });
+
+  app.post(
+    '/api/admin/upload-image',
+    requireSuperAdmin,
+    express.raw({
+      type: ['image/jpeg', 'image/png', 'image/webp'],
+      limit: '4mb',
+    }),
+    (req: AuthedRequest, res: Response) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({
+          error: 'Envía una imagen válida en formato JPG, PNG o WebP (máx. 4 MB).',
+        });
+        return;
+      }
+      if (req.body.length > 4 * 1024 * 1024) {
+        res.status(413).json({ error: 'La imagen supera el límite máximo de 4 MB.' });
+        return;
+      }
+      const ext = detectImageExtensionFromBytes(req.body);
+      if (!ext) {
+        res.status(400).json({
+          error: 'Formato de archivo no válido. Solo se permiten imágenes JPG, PNG o WebP.',
+        });
+        return;
+      }
+
+      if (!fs.existsSync(UPLOADS_DIR)) {
+        fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      }
+      const filename = `prod_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      const targetPath = path.resolve(UPLOADS_DIR, filename);
+      if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Ruta de archivo inválida.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, req.body);
+      res.status(201).json({ imageUrl: `/uploads/${filename}` });
+    }
+  );
 
   // Public integration capabilities (no secrets exposed)
   app.get('/api/integrations/status', (_req: Request, res: Response) => {
@@ -1847,6 +2108,47 @@ async function startServer() {
     res.sendStatus(200);
   });
 
+  // --- MANAGER USERNAME + PASSWORD LOGIN ---
+
+  app.post('/api/admin/manager-login', (req: Request, res: Response) => {
+    const requesterIp = req.ip || 'unknown';
+    if (!checkManagerLoginRateLimit(requesterIp)) {
+      res.status(429).json({
+        error: 'Demasiados intentos de acceso. Espera unos minutos e intenta de nuevo.',
+      });
+      return;
+    }
+
+    const body = req.body as { username?: string; password?: string };
+    const username = normalizeManagerUsername(String(body.username || ''));
+    const password = String(body.password || '');
+
+    if (!isValidManagerUsername(username) || password.length < 1) {
+      res.status(400).json({ error: 'Ingresa un usuario y clave válidos.' });
+      return;
+    }
+
+    const manager = store.managers.find((m) => m.username && m.username === username);
+    if (!manager || !manager.passwordHash || !verifyManagerPassword(password, manager.passwordHash)) {
+      res.status(401).json({ error: 'Usuario o clave de gerente incorrectos.' });
+      return;
+    }
+    if (!manager.active) {
+      res.status(403).json({
+        error: 'Esta cuenta de gerente está pausada. Contacta al Administrador General.',
+      });
+      return;
+    }
+
+    const token = signManagerSessionToken(manager);
+    res.json({
+      token,
+      role: 'manager',
+      email: manager.ownerEmail || `@${manager.username}`,
+      manager: sanitizeManagerForAdmin(manager),
+    });
+  });
+
   // --- PROTECTED STAFF & ADMIN ENDPOINTS ---
 
   app.get('/api/admin/me', requireStaff, (req: AuthedRequest, res: Response) => {
@@ -1867,7 +2169,7 @@ async function startServer() {
         orders: store.orders.map(sanitizeOrderForClient),
         products: store.products,
         config: store.config,
-        managers: store.managers,
+        managers: store.managers.map(sanitizeManagerForAdmin),
         customers: store.customers,
         whatsappLogs: store.whatsappLogs,
         notifications: store.notifications.filter((n) => n.role === 'admin'),
@@ -1899,18 +2201,23 @@ async function startServer() {
   app.get('/api/admin/managers', requireStaff, (req: AuthedRequest, res: Response) => {
     const staff = req.staffUser!;
     if (staff.role === 'super_admin') {
-      res.json({ managers: store.managers });
+      res.json({ managers: store.managers.map(sanitizeManagerForAdmin) });
       return;
     }
     res.json({ managers: staff.manager ? [staff.manager] : [] });
   });
 
   app.post('/api/admin/managers', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
-    const body = req.body as Partial<Manager>;
+    const body = req.body as Partial<Manager> & { password?: string };
     const managerName = String(body.managerName || '').trim().slice(0, 120);
     const companyName = String(body.companyName || '').trim().slice(0, 120);
     const companyRuc = body.companyRuc ? String(body.companyRuc).trim().slice(0, 32) : undefined;
-    const ownerEmail = body.ownerEmail ? String(body.ownerEmail).trim().toLowerCase().slice(0, 254) : undefined;
+    const usernameRaw = body.username ? normalizeManagerUsername(String(body.username)) : '';
+    const username = usernameRaw || undefined;
+    const password = body.password ? String(body.password) : '';
+    const ownerEmail = body.ownerEmail
+      ? String(body.ownerEmail).trim().toLowerCase().slice(0, 254)
+      : undefined;
     const whatsappNumber = String(body.whatsappNumber || '').trim().slice(0, 24);
     const paymentAlias = body.paymentAlias ? String(body.paymentAlias).trim().slice(0, 120) : undefined;
     const bankName = body.bankName ? String(body.bankName).trim().slice(0, 80) : undefined;
@@ -1933,6 +2240,33 @@ async function startServer() {
       res.status(400).json({ error: 'Ingresa un número de WhatsApp válido para el gerente.' });
       return;
     }
+    if (!username && !ownerEmail) {
+      res.status(400).json({
+        error: 'Asigna un usuario de acceso (y clave) o un correo electrónico para el gerente.',
+      });
+      return;
+    }
+    if (username && !isValidManagerUsername(username)) {
+      res.status(400).json({
+        error:
+          'El usuario debe tener entre 3 y 40 caracteres (letras minúsculas, números, ".", "_" o "-").',
+      });
+      return;
+    }
+    if (username && store.managers.some((m) => m.username && m.username === username)) {
+      res.status(400).json({ error: 'Ya existe un gerente registrado con ese usuario.' });
+      return;
+    }
+    if (password && (password.length < 6 || password.length > 128)) {
+      res.status(400).json({ error: 'La clave del gerente debe tener entre 6 y 128 caracteres.' });
+      return;
+    }
+    if (username && !password) {
+      res.status(400).json({
+        error: 'Ingresa una clave de al menos 6 caracteres para el usuario del gerente.',
+      });
+      return;
+    }
     if (ownerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
       res.status(400).json({ error: 'El correo electrónico del gerente no es válido.' });
       return;
@@ -1947,8 +2281,10 @@ async function startServer() {
 
     const now = new Date().toISOString();
     const id = `mgr_${crypto.randomUUID().slice(0, 8)}`;
-    const newManager: Manager = {
+    const newManager: StoredManager = {
       id,
+      username,
+      passwordHash: password ? hashManagerPassword(password) : undefined,
       ownerEmail,
       managerName,
       companyName,
@@ -1965,7 +2301,7 @@ async function startServer() {
 
     store.managers = [newManager, ...store.managers];
     saveStore();
-    res.status(201).json({ manager: newManager });
+    res.status(201).json({ manager: sanitizeManagerForAdmin(newManager) });
   });
 
   app.put('/api/admin/managers/:id', requireStaff, (req: AuthedRequest, res: Response) => {
@@ -1981,7 +2317,7 @@ async function startServer() {
     }
 
     const current = store.managers[idx];
-    const body = req.body as Partial<Manager>;
+    const body = req.body as Partial<Manager> & { password?: string };
 
     const managerName =
       body.managerName !== undefined
@@ -2003,6 +2339,41 @@ async function startServer() {
       return;
     }
 
+    const nextUsername =
+      staff.role === 'super_admin' && body.username !== undefined
+        ? body.username
+          ? normalizeManagerUsername(String(body.username))
+          : undefined
+        : current.username;
+
+    if (nextUsername && !isValidManagerUsername(nextUsername)) {
+      res.status(400).json({
+        error:
+          'El usuario debe tener entre 3 y 40 caracteres (letras minúsculas, números, ".", "_" o "-").',
+      });
+      return;
+    }
+    if (
+      staff.role === 'super_admin' &&
+      nextUsername &&
+      store.managers.some((m) => m.id !== current.id && m.username === nextUsername)
+    ) {
+      res.status(400).json({ error: 'Ese usuario ya está asignado a otro gerente.' });
+      return;
+    }
+
+    const incomingPassword = body.password !== undefined ? String(body.password) : '';
+    if (incomingPassword && (incomingPassword.length < 6 || incomingPassword.length > 128)) {
+      res.status(400).json({ error: 'La clave debe tener entre 6 y 128 caracteres.' });
+      return;
+    }
+    if (nextUsername && !current.passwordHash && !incomingPassword) {
+      res.status(400).json({
+        error: 'Debes asignar una clave de al menos 6 caracteres para habilitar este usuario.',
+      });
+      return;
+    }
+
     const nextOwnerEmail =
       staff.role === 'super_admin' && body.ownerEmail !== undefined
         ? body.ownerEmail
@@ -2010,6 +2381,10 @@ async function startServer() {
           : undefined
         : current.ownerEmail;
 
+    if (nextOwnerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextOwnerEmail)) {
+      res.status(400).json({ error: 'El correo electrónico del gerente no es válido.' });
+      return;
+    }
     if (
       staff.role === 'super_admin' &&
       nextOwnerEmail &&
@@ -2020,9 +2395,17 @@ async function startServer() {
       res.status(400).json({ error: 'Ese correo ya está asignado a otro gerente.' });
       return;
     }
+    if (!nextUsername && !nextOwnerEmail) {
+      res.status(400).json({
+        error: 'El gerente debe conservar al menos un usuario de acceso o un correo electrónico.',
+      });
+      return;
+    }
 
-    const updated: Manager = {
+    const updated: StoredManager = {
       ...current,
+      username: nextUsername,
+      passwordHash: incomingPassword ? hashManagerPassword(incomingPassword) : current.passwordHash,
       ownerEmail: nextOwnerEmail,
       managerName,
       companyName,
@@ -2056,7 +2439,7 @@ async function startServer() {
 
     store.managers[idx] = updated;
     saveStore();
-    res.json({ manager: updated });
+    res.json({ manager: sanitizeManagerForAdmin(updated) });
   });
 
   app.delete('/api/admin/managers/:id', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
@@ -2272,8 +2655,8 @@ async function startServer() {
       res.status(400).json({ error: 'Precio inválido.' });
       return;
     }
-    if (!imageUrl.startsWith('/') && !imageUrl.startsWith('https://')) {
-      res.status(400).json({ error: 'URL de imagen inválida.' });
+    if (!isSafeProductImageUrl(imageUrl)) {
+      res.status(400).json({ error: 'URL o archivo de imagen inválido.' });
       return;
     }
 
@@ -2318,6 +2701,13 @@ async function startServer() {
 
     const current = store.products[idx];
     const body = req.body as Partial<Product>;
+    const nextImageUrl =
+      body.imageUrl !== undefined ? String(body.imageUrl).trim() : current.imageUrl;
+    if (!isSafeProductImageUrl(nextImageUrl)) {
+      res.status(400).json({ error: 'URL o archivo de imagen inválido.' });
+      return;
+    }
+
     const updated: Product = {
       ...current,
       name: body.name !== undefined ? String(body.name).trim().slice(0, 120) : current.name,
@@ -2331,6 +2721,7 @@ async function startServer() {
         body.priceCents !== undefined && Number.isFinite(Number(body.priceCents))
           ? Math.max(1, Math.round(Number(body.priceCents)))
           : current.priceCents,
+      imageUrl: nextImageUrl,
       stock:
         body.stock !== undefined && Number.isFinite(Number(body.stock))
           ? Math.max(0, Math.floor(Number(body.stock)))
@@ -2345,6 +2736,7 @@ async function startServer() {
   });
 
   app.delete('/api/admin/products/:id', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const removed = store.products.find((p) => p.id === req.params.id);
     const before = store.products.length;
     store.products = store.products.filter((p) => p.id !== req.params.id);
     if (store.products.length === before) {
@@ -2352,6 +2744,25 @@ async function startServer() {
       return;
     }
     saveStore();
+
+    if (
+      removed &&
+      removed.imageUrl.startsWith('/uploads/') &&
+      !store.products.some((p) => p.imageUrl === removed.imageUrl)
+    ) {
+      const filename = removed.imageUrl.slice('/uploads/'.length);
+      if (UPLOADED_IMAGE_FILENAME_RE.test(filename)) {
+        const targetPath = path.resolve(UPLOADS_DIR, filename);
+        if (targetPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(targetPath)) {
+          try {
+            fs.unlinkSync(targetPath);
+          } catch {
+            // Ignore non-fatal cleanup errors
+          }
+        }
+      }
+    }
+
     res.json({ ok: true });
   });
 

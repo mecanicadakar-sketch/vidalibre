@@ -68,8 +68,9 @@ service cloud.firestore {
 
     function isValidManager(data) {
       return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
+        && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')))
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120

@@ -114,6 +114,8 @@ export interface StoreConfig {
 
 export interface Manager {
   id: string;
+  username?: string;
+  hasPassword?: boolean;
   ownerEmail?: string;
   managerName: string;
   companyName: string;

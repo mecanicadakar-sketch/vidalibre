@@ -16,6 +16,9 @@ import {
   Database,
   Edit3,
   ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
   Landmark,
   LogOut,
   MessageCircle,
@@ -26,6 +29,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Trash2,
+  Upload,
   UserPlus,
 } from 'lucide-react';
 import type {
@@ -65,6 +69,8 @@ import {
 interface AdminDashboardViewProps {
   user: User | null;
   authReady: boolean;
+  managerToken?: string | null;
+  onManagerTokenChange?: (token: string | null) => void;
   products: Product[];
   config: StoreConfig;
   managers: Manager[];
@@ -114,6 +120,8 @@ type AdminTab = 'orders' | 'whatsapp' | 'managers' | 'catalog' | 'settings';
 export function AdminDashboardView({
   user,
   authReady,
+  managerToken,
+  onManagerTokenChange,
   products,
   config,
   managers,
@@ -158,9 +166,19 @@ export function AdminDashboardView({
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Manager Username/Password Login state
+  const [mgrLoginUser, setMgrLoginUser] = useState('');
+  const [mgrLoginPass, setMgrLoginPass] = useState('');
+  const [showMgrLoginPass, setShowMgrLoginPass] = useState(false);
+  const [mgrLoggingIn, setMgrLoggingIn] = useState(false);
+
   // Manager Form state (Super Admin CRUD + Manager Self-Service)
   const [editingManagerId, setEditingManagerId] = useState<string | null>(null);
   const [mgrName, setMgrName] = useState('');
+  const [mgrUsername, setMgrUsername] = useState('');
+  const [mgrPassword, setMgrPassword] = useState('');
+  const [mgrHasPassword, setMgrHasPassword] = useState(false);
+  const [showMgrFormPass, setShowMgrFormPass] = useState(false);
   const [mgrEmail, setMgrEmail] = useState('');
   const [mgrCompany, setMgrCompany] = useState('');
   const [mgrRuc, setMgrRuc] = useState('');
@@ -179,6 +197,9 @@ export function AdminDashboardView({
   const [newProdStock, setNewProdStock] = useState('15');
   const [newProdDesc, setNewProdDesc] = useState('');
   const [newProdImg, setNewProdImg] = useState(IMAGE_PRESETS[0].url);
+  const [uploadingProdImg, setUploadingProdImg] = useState(false);
+  const [prodImgError, setProdImgError] = useState<string | null>(null);
+  const prodImgFileInputRef = useRef<HTMLInputElement>(null);
   const [savingProduct, setSavingProduct] = useState(false);
 
   // Store Config Form state (Super Admin)
@@ -207,6 +228,10 @@ export function AdminDashboardView({
     if (!mgr) {
       setEditingManagerId(null);
       setMgrName('');
+      setMgrUsername('');
+      setMgrPassword('');
+      setMgrHasPassword(false);
+      setShowMgrFormPass(false);
       setMgrEmail('');
       setMgrCompany('');
       setMgrRuc('');
@@ -220,6 +245,10 @@ export function AdminDashboardView({
     }
     setEditingManagerId(mgr.id);
     setMgrName(mgr.managerName);
+    setMgrUsername(mgr.username || '');
+    setMgrPassword('');
+    setMgrHasPassword(Boolean(mgr.hasPassword));
+    setShowMgrFormPass(false);
     setMgrEmail(mgr.ownerEmail || '');
     setMgrCompany(mgr.companyName);
     setMgrRuc(mgr.companyRuc || '');
@@ -231,10 +260,16 @@ export function AdminDashboardView({
     setMgrActive(mgr.active);
   }, []);
 
+  const getAuthBearerToken = useCallback(async (): Promise<string | null> => {
+    if (managerToken) return managerToken;
+    if (user) return user.getIdToken();
+    return null;
+  }, [managerToken, user]);
+
   const fetchAdminDashboard = useCallback(async () => {
-    if (!user) return;
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
     try {
-      const idToken = await user.getIdToken();
       const res = await fetch('/api/admin/dashboard', {
         headers: { Authorization: `Bearer ${idToken}` },
       });
@@ -252,7 +287,10 @@ export function AdminDashboardView({
       };
       setRoleInfo({
         role: data.role,
-        email: user.email || '',
+        email:
+          user?.email ||
+          data.manager?.ownerEmail ||
+          (data.manager?.username ? `@${data.manager.username}` : 'Gerente'),
         manager: data.manager,
       });
       setCustomers(data.customers || []);
@@ -268,7 +306,7 @@ export function AdminDashboardView({
         notifications: data.notifications,
       });
 
-      if (data.role === 'super_admin' && !autoSyncedRef.current) {
+      if (user && data.role === 'super_admin' && !autoSyncedRef.current) {
         autoSyncedRef.current = true;
         void syncAllCatalogCollectionsToFirestore({
           adminUid: user.uid,
@@ -286,12 +324,12 @@ export function AdminDashboardView({
     } catch {
       // Ignore transient refresh errors
     }
-  }, [user, onSyncDashboardData, populateManagerForm]);
+  }, [getAuthBearerToken, user, onSyncDashboardData, populateManagerForm]);
 
-  // Verify user role against /api/admin/me when Firebase user changes
+  // Verify user role against /api/admin/me when Firebase user or managerToken changes
   useEffect(() => {
-    if (!authReady) return;
-    if (!user) {
+    if (!authReady && !managerToken) return;
+    if (!managerToken && !user) {
       setRoleInfo(null);
       setRoleDeniedEmail(null);
       setCheckingRole(false);
@@ -303,7 +341,11 @@ export function AdminDashboardView({
       setCheckingRole(true);
       setRoleDeniedEmail(null);
       try {
-        const idToken = await user.getIdToken();
+        const idToken = await getAuthBearerToken();
+        if (!idToken) {
+          setRoleInfo(null);
+          return;
+        }
         const res = await fetch('/api/admin/me', {
           headers: { Authorization: `Bearer ${idToken}` },
         });
@@ -312,7 +354,12 @@ export function AdminDashboardView({
         if (!res.ok || !contentType.includes('application/json')) {
           setRoleInfo(null);
           if (res.status === 401 || res.status === 403) {
-            setRoleDeniedEmail(user.email || 'Cuenta actual');
+            if (managerToken) {
+              onManagerTokenChange?.(null);
+              setAuthError('La sesión del gerente expiró o fue desactivada. Inicia sesión nuevamente.');
+            } else {
+              setRoleDeniedEmail(user?.email || 'Cuenta actual');
+            }
           } else {
             setAuthError(
               'No se encontró el servidor de la API (/api/admin/me). Si publicaste solo el frontend estático (por ejemplo en Vercel), debes desplegar la app con su servidor Node/Express o usar la URL de AI Studio / Cloud Run.'
@@ -343,7 +390,15 @@ export function AdminDashboardView({
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, fetchAdminDashboard, populateManagerForm]);
+  }, [
+    authReady,
+    user,
+    managerToken,
+    getAuthBearerToken,
+    onManagerTokenChange,
+    fetchAdminDashboard,
+    populateManagerForm,
+  ]);
 
   // Keep selectedOrder synced with live WebSocket updates
   useEffect(() => {
@@ -359,6 +414,7 @@ export function AdminDashboardView({
 
   async function handleGoogleLogin() {
     setAuthError(null);
+    onManagerTokenChange?.(null);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       if (cred.user.email?.toLowerCase() === ADMIN_EMAIL) {
@@ -389,9 +445,53 @@ export function AdminDashboardView({
     }
   }
 
+  async function handleManagerCredentialsLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setRoleDeniedEmail(null);
+    setMgrLoggingIn(true);
+    try {
+      const res = await fetch('/api/admin/manager-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: mgrLoginUser,
+          password: mgrLoginPass,
+        }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        role?: 'manager';
+        email?: string;
+        manager?: Manager;
+        error?: string;
+      };
+      if (!res.ok || !data.token) {
+        setAuthError(data.error || 'Usuario o clave de gerente incorrectos.');
+        return;
+      }
+      setMgrLoginPass('');
+      onManagerTokenChange?.(data.token);
+    } catch {
+      setAuthError('Error de conexión al verificar credenciales de gerente.');
+    } finally {
+      setMgrLoggingIn(false);
+    }
+  }
+
+  async function handleLogout() {
+    onManagerTokenChange?.(null);
+    setRoleInfo(null);
+    setAuthError(null);
+    setRoleDeniedEmail(null);
+    if (user) {
+      await signOut(auth);
+    }
+  }
+
   async function handleEnableAdminPush() {
-    if (!user) return;
-    const idToken = await user.getIdToken();
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
     const res = await enablePushNotifications({
       role: 'admin',
       bearerToken: idToken,
@@ -405,11 +505,11 @@ export function AdminDashboardView({
   }
 
   async function handleUpdateOrderStatus(order: Order, nextStatus: OrderStatus) {
-    if (!user) return;
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
     setUpdatingOrder(true);
     setActionBanner(null);
     try {
-      const idToken = await user.getIdToken();
       const res = await fetch(`/api/admin/orders/${order.id}/status`, {
         method: 'PATCH',
         headers: {
@@ -433,7 +533,7 @@ export function AdminDashboardView({
       }
       setSelectedOrder(data.order);
       setStatusNote('');
-      if (isSuperAdmin) {
+      if (user && isSuperAdmin) {
         void syncOrderToFirestore(data.order, user.uid).catch(() => {});
       }
       setActionBanner(
@@ -477,10 +577,10 @@ export function AdminDashboardView({
 
   async function handleSendWhatsAppCatalog(e: React.FormEvent) {
     e.preventDefault();
-    if (!user) return;
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
     setActionBanner(null);
     try {
-      const idToken = await user.getIdToken();
       const res = await fetch('/api/admin/whatsapp/send-catalog', {
         method: 'POST',
         headers: {
@@ -520,6 +620,7 @@ export function AdminDashboardView({
   }
 
   async function syncManagerToFirestore(mgr: Manager, isNew: boolean) {
+    if (!user) return;
     try {
       const payload: Record<string, unknown> = {
         id: mgr.id,
@@ -529,6 +630,7 @@ export function AdminDashboardView({
         active: mgr.active,
         updatedAt: serverTimestamp(),
       };
+      if (mgr.username) payload.username = mgr.username;
       if (mgr.ownerEmail) payload.ownerEmail = mgr.ownerEmail;
       if (mgr.companyRuc) payload.companyRuc = mgr.companyRuc;
       if (mgr.paymentAlias) payload.paymentAlias = mgr.paymentAlias;
@@ -579,14 +681,26 @@ export function AdminDashboardView({
     }
   }
 
+  function handleGenerateSuggestedPassword() {
+    const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(10);
+    window.crypto.getRandomValues(bytes);
+    let generated = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      generated += alphabet[bytes[i] % alphabet.length];
+    }
+    setMgrPassword(generated);
+    setShowMgrFormPass(true);
+  }
+
   async function handleSaveManager(e: React.FormEvent) {
     e.preventDefault();
-    if (!user) return;
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
     setSavingManager(true);
     setActionBanner(null);
 
     try {
-      const idToken = await user.getIdToken();
       const targetId = isManager ? roleInfo?.manager?.id || null : editingManagerId;
       const isEditing = Boolean(targetId);
       const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
@@ -600,7 +714,9 @@ export function AdminDashboardView({
         },
         body: JSON.stringify({
           managerName: mgrName,
-          ownerEmail: isSuperAdmin ? mgrEmail || undefined : undefined,
+          username: isSuperAdmin ? mgrUsername.trim().toLowerCase() : undefined,
+          password: mgrPassword || undefined,
+          ownerEmail: isSuperAdmin ? mgrEmail.trim().toLowerCase() : undefined,
           companyName: mgrCompany,
           companyRuc: mgrRuc || undefined,
           whatsappNumber: mgrPhone,
@@ -618,7 +734,9 @@ export function AdminDashboardView({
         return;
       }
 
-      await syncManagerToFirestore(data.manager, !isEditing);
+      if (user) {
+        await syncManagerToFirestore(data.manager, !isEditing);
+      }
 
       if (isSuperAdmin) {
         populateManagerForm(null);
@@ -627,8 +745,8 @@ export function AdminDashboardView({
       }
       setActionBanner(
         isEditing
-          ? `Datos de empresa y cobros de "${data.manager.companyName}" actualizados.`
-          : `Gerente "${data.manager.managerName}" (${data.manager.companyName}) registrado.`
+          ? `Datos y credenciales de "${data.manager.companyName}" actualizados.`
+          : `Gerente "${data.manager.managerName}" (${data.manager.companyName}) registrado${data.manager.username ? ` · Usuario: @${data.manager.username}` : ''}.`
       );
       await fetchAdminDashboard();
     } catch {
@@ -639,8 +757,8 @@ export function AdminDashboardView({
   }
 
   async function handleToggleManagerActive(mgr: Manager) {
-    if (!user || !isSuperAdmin) return;
-    const idToken = await user.getIdToken();
+    const idToken = await getAuthBearerToken();
+    if (!idToken || !isSuperAdmin) return;
     const res = await fetch(`/api/admin/managers/${mgr.id}`, {
       method: 'PUT',
       headers: {
@@ -651,7 +769,9 @@ export function AdminDashboardView({
     });
     if (res.ok) {
       const data = (await res.json()) as { manager: Manager };
-      await syncManagerToFirestore(data.manager, false);
+      if (user) {
+        await syncManagerToFirestore(data.manager, false);
+      }
       setActionBanner(
         `Gerente ${data.manager.managerName} ${data.manager.active ? 'activado' : 'pausado'}.`
       );
@@ -660,17 +780,19 @@ export function AdminDashboardView({
   }
 
   async function handleDeleteManager(mgr: Manager) {
-    if (!user || !isSuperAdmin) return;
-    const idToken = await user.getIdToken();
+    const idToken = await getAuthBearerToken();
+    if (!idToken || !isSuperAdmin) return;
     const res = await fetch(`/api/admin/managers/${mgr.id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${idToken}` },
     });
     if (res.ok) {
-      try {
-        await deleteDoc(doc(db, 'managers', mgr.id));
-      } catch {
-        // Ignore if doc wasn't in Firestore
+      if (user) {
+        try {
+          await deleteDoc(doc(db, 'managers', mgr.id));
+        } catch {
+          // Ignore if doc wasn't in Firestore
+        }
       }
       if (editingManagerId === mgr.id) {
         populateManagerForm(null);
@@ -736,11 +858,118 @@ export function AdminDashboardView({
       setNewProdName('');
       setNewProdPrice('');
       setNewProdDesc('');
+      setNewProdImg(IMAGE_PRESETS[0].url);
+      setProdImgError(null);
+      if (prodImgFileInputRef.current) {
+        prodImgFileInputRef.current.value = '';
+      }
       setActionBanner(`Producto "${data.product.name}" publicado en el catálogo.`);
       onRefreshPublicCatalog();
       await fetchAdminDashboard();
     } finally {
       setSavingProduct(false);
+    }
+  }
+
+  async function prepareProductImageBlob(
+    file: File
+  ): Promise<{ blob: Blob; contentType: 'image/jpeg' | 'image/png' | 'image/webp' }> {
+    const allowedTypes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+    const normalizedType = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+    if (!allowedTypes.has(file.type)) {
+      throw new Error('Formato no compatible. Selecciona una imagen JPG, PNG o WebP.');
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      throw new Error('La imagen supera los 12 MB permitidos.');
+    }
+
+    const shouldKeepOriginal =
+      file.size <= 512 * 1024 &&
+      (normalizedType === 'image/jpeg' ||
+        normalizedType === 'image/png' ||
+        normalizedType === 'image/webp');
+
+    if (shouldKeepOriginal) {
+      return {
+        blob: file,
+        contentType: normalizedType as 'image/jpeg' | 'image/png' | 'image/webp',
+      };
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
+        el.src = objectUrl;
+      });
+
+      const maxSide = 1200;
+      const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+      const targetWidth = Math.max(1, Math.round(img.width * scale));
+      const targetHeight = Math.max(1, Math.round(img.height * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        if (file.size <= 4 * 1024 * 1024) {
+          return {
+            blob: file,
+            contentType: normalizedType as 'image/jpeg' | 'image/png' | 'image/webp',
+          };
+        }
+        throw new Error('No se pudo procesar la imagen en este navegador.');
+      }
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+      const outputType: 'image/webp' | 'image/jpeg' =
+        normalizedType === 'image/png' ? 'image/webp' : 'image/jpeg';
+      const compressed = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((result) => resolve(result), outputType, 0.86)
+      );
+      if (!compressed || compressed.size > 4 * 1024 * 1024) {
+        throw new Error('La imagen comprimida sigue superando los 4 MB.');
+      }
+      return {
+        blob: compressed,
+        contentType: compressed.type === 'image/webp' ? 'image/webp' : 'image/jpeg',
+      };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  async function handleProductImageFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !user || !isSuperAdmin) return;
+    setProdImgError(null);
+    setUploadingProdImg(true);
+    try {
+      const { blob, contentType } = await prepareProductImageBlob(file);
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/admin/upload-image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: blob,
+      });
+      const data = (await res.json()) as { imageUrl?: string; error?: string };
+      if (!res.ok || !data.imageUrl) {
+        setProdImgError(data.error || 'No se pudo subir la imagen al servidor.');
+        return;
+      }
+      setNewProdImg(data.imageUrl);
+    } catch (err) {
+      setProdImgError(
+        err instanceof Error ? err.message : 'No se pudo cargar el archivo de imagen.'
+      );
+    } finally {
+      setUploadingProdImg(false);
     }
   }
 
@@ -849,7 +1078,7 @@ export function AdminDashboardView({
     return { totalOrders, paidRevenueCents, pendingCount, deliveredCount };
   }, [liveOrders]);
 
-  if (!authReady || checkingRole) {
+  if ((!authReady && !managerToken) || checkingRole) {
     return (
       <section className="max-w-3xl mx-auto px-6 py-20 text-center text-sm text-stone-500">
         Verificando sesión administrativa...
@@ -857,22 +1086,22 @@ export function AdminDashboardView({
     );
   }
 
-  if (!user || !roleInfo) {
+  if ((!user && !managerToken) || !roleInfo) {
     return (
-      <section className="max-w-lg mx-auto px-4 sm:px-6 py-16 sm:py-20">
-        <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-8 space-y-5">
+      <section className="max-w-lg mx-auto px-4 sm:px-6 py-12 sm:py-16">
+        <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-8 space-y-6">
           <div className="flex items-center gap-3">
             <ShieldAlert className="w-5 h-5 text-emerald-900 shrink-0" />
-            <h1 className="text-xl font-semibold text-stone-900">
-              Acceso Administrativo y Gerentes
-            </h1>
+            <div>
+              <h1 className="text-xl font-semibold text-stone-900">
+                Acceso Administrativo y Gerentes
+              </h1>
+              <p className="text-xs text-stone-500 mt-0.5">
+                Gestiona pedidos, catálogos por WhatsApp y datos de cobro.
+              </p>
+            </div>
           </div>
-          <p className="text-sm text-stone-600 leading-relaxed">
-            Inicia sesión con la cuenta de Administrador General (
-            <span className="font-mono-num font-medium text-stone-900">{ADMIN_EMAIL}</span>) o con
-            un correo de Gerente habilitado para gestionar pedidos, catálogos por WhatsApp y datos
-            de cobro.
-          </p>
+
           {roleDeniedEmail && (
             <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3.5 space-y-2">
               <p>
@@ -881,25 +1110,97 @@ export function AdminDashboardView({
               </p>
               <button
                 type="button"
-                onClick={() => void signOut(auth)}
+                onClick={() => void handleLogout()}
                 className="underline font-medium"
               >
                 Cerrar sesión e intentar con otra cuenta
               </button>
             </div>
           )}
+
           {authError && (
             <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3">
               {authError}
             </p>
           )}
-          <button
-            type="button"
-            onClick={handleGoogleLogin}
-            className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
-          >
-            Continuar con Google
-          </button>
+
+          {/* Manager Credentials Login */}
+          <form onSubmit={handleManagerCredentialsLogin} className="space-y-3.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+              <KeyRound className="w-4 h-4 text-emerald-900" />
+              <span>Ingreso para Gerentes (Usuario y Clave)</span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">
+                Usuario asignado
+              </label>
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                value={mgrLoginUser}
+                onChange={(e) => setMgrLoginUser(e.target.value)}
+                placeholder="ej. carlos.sur"
+                className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-stone-700 mb-1">
+                Clave de acceso
+              </label>
+              <div className="relative">
+                <input
+                  type={showMgrLoginPass ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  value={mgrLoginPass}
+                  onChange={(e) => setMgrLoginPass(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowMgrLoginPass((prev) => !prev)}
+                  aria-label={showMgrLoginPass ? 'Ocultar clave' : 'Mostrar clave'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                >
+                  {showMgrLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={mgrLoggingIn}
+              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50 transition-colors"
+            >
+              {mgrLoggingIn ? 'Verificando acceso...' : 'Ingresar como Gerente'}
+            </button>
+          </form>
+
+          <div className="relative py-1">
+            <div className="border-t border-stone-200" />
+            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white px-3 text-[11px] uppercase tracking-wider text-stone-400">
+              Administrador General
+            </span>
+          </div>
+
+          <div className="space-y-3">
+            <p className="text-xs text-stone-600 leading-relaxed">
+              Acceso principal para{' '}
+              <span className="font-mono-num font-medium text-stone-900">{ADMIN_EMAIL}</span> o
+              gerentes habilitados con Google:
+            </p>
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-stone-900 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
+            >
+              Continuar con Google
+            </button>
+          </div>
         </div>
       </section>
     );
@@ -926,8 +1227,8 @@ export function AdminDashboardView({
         <div>
           <p className="text-xs text-stone-500">
             {isSuperAdmin
-              ? `Administrador General · ${user.email} · WhatsApp ${config.whatsappNumber}`
-              : `Gerente: ${roleInfo.manager?.managerName} · ${roleInfo.manager?.companyName} · ${user.email}`}{' '}
+              ? `Administrador General · ${roleInfo.email} · WhatsApp ${config.whatsappNumber}`
+              : `Gerente: ${roleInfo.manager?.managerName} · ${roleInfo.manager?.companyName} · ${roleInfo.email}`}{' '}
             · {liveNotifications.length} eventos
           </p>
           <h1 className="text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5">
@@ -966,7 +1267,7 @@ export function AdminDashboardView({
             {pushEnabled ? 'Push activo' : 'Activar Push'}
           </button>
 
-          {onOpenProfilePreferences && (
+          {onOpenProfilePreferences && user && (
             <button
               type="button"
               onClick={onOpenProfilePreferences}
@@ -979,7 +1280,7 @@ export function AdminDashboardView({
 
           <button
             type="button"
-            onClick={() => void signOut(auth)}
+            onClick={() => void handleLogout()}
             aria-label="Cerrar sesión"
             className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap shrink-0"
           >
@@ -1524,19 +1825,125 @@ export function AdminDashboardView({
                 </div>
               </div>
 
-              {isSuperAdmin && (
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Email Google del gerente (para acceso a su panel)
+              {isSuperAdmin ? (
+                <div className="pt-3 border-t border-stone-200 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+                      <KeyRound className="w-4 h-4 text-emerald-900" />
+                      <span>Usuario y Clave de Acceso para el Gerente</span>
+                    </div>
+                    {mgrHasPassword && (
+                      <span className="text-[11px] font-medium text-emerald-800">
+                        Clave configurada
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Usuario de acceso *
+                      </label>
+                      <input
+                        type="text"
+                        required={!mgrEmail.trim()}
+                        minLength={3}
+                        maxLength={40}
+                        pattern="[a-zA-Z0-9._\-]+"
+                        value={mgrUsername}
+                        onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
+                        placeholder="ej. carlos.sur"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-medium text-stone-700">
+                          {editingManagerId && mgrHasPassword
+                            ? 'Nueva clave (opcional)'
+                            : 'Clave de acceso *'}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleGenerateSuggestedPassword}
+                          className="text-[11px] font-medium text-emerald-900 hover:underline"
+                        >
+                          Sugerir clave
+                        </button>
+                      </div>
+                      <div className="relative">
+                        <input
+                          type={showMgrFormPass ? 'text' : 'password'}
+                          required={Boolean(mgrUsername.trim()) && (!editingManagerId || !mgrHasPassword)}
+                          minLength={6}
+                          maxLength={128}
+                          value={mgrPassword}
+                          onChange={(e) => setMgrPassword(e.target.value)}
+                          placeholder={
+                            editingManagerId && mgrHasPassword
+                              ? 'Dejar vacío para mantener'
+                              : 'Mín. 6 caracteres'
+                          }
+                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowMgrFormPass((prev) => !prev)}
+                          aria-label={showMgrFormPass ? 'Ocultar clave' : 'Mostrar clave'}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                        >
+                          {showMgrFormPass ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Email Google del gerente (opcional)
+                    </label>
+                    <input
+                      type="email"
+                      maxLength={254}
+                      value={mgrEmail}
+                      onChange={(e) => setMgrEmail(e.target.value)}
+                      placeholder="gerente@empresa.com"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="pt-3 border-t border-stone-200 space-y-2">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Cambiar mi clave de acceso (opcional)
                   </label>
-                  <input
-                    type="email"
-                    maxLength={254}
-                    value={mgrEmail}
-                    onChange={(e) => setMgrEmail(e.target.value)}
-                    placeholder="gerente@empresa.com"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showMgrFormPass ? 'text' : 'password'}
+                      minLength={6}
+                      maxLength={128}
+                      value={mgrPassword}
+                      onChange={(e) => setMgrPassword(e.target.value)}
+                      placeholder="Dejar vacío para mantener tu clave actual"
+                      className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMgrFormPass((prev) => !prev)}
+                      aria-label={showMgrFormPass ? 'Ocultar clave' : 'Mostrar clave'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                    >
+                      {showMgrFormPass ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1686,6 +2093,8 @@ export function AdminDashboardView({
                           <p className="text-xs text-stone-600 font-mono-num">
                             WhatsApp: {mgr.whatsappNumber}
                             {mgr.companyRuc ? ` · RUC ${mgr.companyRuc}` : ''}
+                            {mgr.username ? ` · Usuario: @${mgr.username}` : ''}
+                            {mgr.hasPassword ? ' · Clave asignada' : ''}
                             {mgr.ownerEmail ? ` · ${mgr.ownerEmail}` : ''}
                           </p>
                           {(mgr.paymentAlias || mgr.bankName || mgr.bankAccountNumber) && (
@@ -1819,29 +2228,86 @@ export function AdminDashboardView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Stock disponible
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Stock disponible
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  required
+                  value={newProdStock}
+                  onChange={(e) => setNewProdStock(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                />
+              </div>
+
+              <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Imagen del producto *
                   </label>
-                  <input
-                    type="number"
-                    min="0"
-                    required
-                    value={newProdStock}
-                    onChange={(e) => setNewProdStock(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                  />
+                  {newProdImg.startsWith('/uploads/') && (
+                    <span className="text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                      Archivo cargado
+                    </span>
+                  )}
                 </div>
+
+                <div className="flex items-center gap-3">
+                  <img
+                    src={newProdImg}
+                    alt={newProdName || 'Vista previa del producto'}
+                    referrerPolicy="no-referrer"
+                    className="w-20 h-16 object-cover rounded-xl border border-stone-200 bg-white shrink-0"
+                  />
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <input
+                      ref={prodImgFileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={(e) => void handleProductImageFileChange(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingProdImg}
+                      onClick={() => prodImgFileInputRef.current?.click()}
+                      className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-emerald-950 bg-white border border-emerald-800/30 rounded-xl hover:bg-emerald-50 flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5 shrink-0" />
+                      {uploadingProdImg ? 'Subiendo imagen...' : 'Cargar archivo de imagen'}
+                    </button>
+                    <p className="text-[11px] text-stone-500">
+                      JPG, PNG o WebP desde tu equipo o celular (máx. 4 MB).
+                    </p>
+                  </div>
+                </div>
+
+                {prodImgError && (
+                  <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                    {prodImgError}
+                  </p>
+                )}
+
                 <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Fotografía del catálogo
+                  <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                    O elegir fotografía sugerida del catálogo
                   </label>
                   <select
                     value={newProdImg}
-                    onChange={(e) => setNewProdImg(e.target.value)}
-                    className="w-full min-h-[44px] px-3 py-2 text-base sm:text-sm border border-stone-200 rounded-xl bg-white"
+                    onChange={(e) => {
+                      setNewProdImg(e.target.value);
+                      setProdImgError(null);
+                      if (prodImgFileInputRef.current) {
+                        prodImgFileInputRef.current.value = '';
+                      }
+                    }}
+                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-stone-200 rounded-xl bg-white"
                   >
+                    {newProdImg.startsWith('/uploads/') && (
+                      <option value={newProdImg}>Imagen cargada desde tu dispositivo</option>
+                    )}
                     {IMAGE_PRESETS.map((preset) => (
                       <option key={preset.url} value={preset.url}>
                         {preset.label}
@@ -1867,10 +2333,14 @@ export function AdminDashboardView({
 
               <button
                 type="submit"
-                disabled={savingProduct}
+                disabled={savingProduct || uploadingProdImg}
                 className="w-full min-h-[48px] py-2.5 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
               >
-                {savingProduct ? 'Publicando...' : 'Publicar producto'}
+                {savingProduct
+                  ? 'Publicando...'
+                  : uploadingProdImg
+                    ? 'Esperando imagen...'
+                    : 'Publicar producto'}
               </button>
             </form>
           </div>
