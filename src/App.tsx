@@ -24,6 +24,7 @@ import type {
   WhatsAppMessageLog,
 } from './types.ts';
 import { auth } from './lib/firebase.ts';
+import { loadAuthenticatedCatalogFromFirestore } from './lib/firestoreSync.ts';
 import { registerServiceWorker, showLocalBrowserNotification } from './lib/realtime.ts';
 import { CatalogView } from './components/CatalogView.tsx';
 import { BillingSetupModal } from './components/BillingSetupModal.tsx';
@@ -37,7 +38,7 @@ import { CustomerPortalView } from './components/CustomerPortalView.tsx';
 type AppView = 'catalog' | 'customer' | 'tracking' | 'profile' | 'admin';
 
 const DEFAULT_CONFIG: StoreConfig = {
-  storeName: 'Mercadía Studio',
+  storeName: 'Vida Libre Catalogo',
   whatsappNumber: '+595975635770',
   currency: 'USD',
   welcomeMessage:
@@ -126,7 +127,8 @@ export default function App() {
         fetch('/api/integrations/status'),
       ]);
 
-      if (cfgRes.ok) {
+      let loadedFromApi = false;
+      if (cfgRes.ok && (cfgRes.headers.get('content-type') || '').includes('application/json')) {
         const cfgData = (await cfgRes.json()) as {
           config: StoreConfig;
           activeManager?: PublicManagerProfile | null;
@@ -134,13 +136,34 @@ export default function App() {
         setConfig(cfgData.config);
         setActiveManager(cfgData.activeManager || null);
       }
-      if (prodRes.ok) {
+      if (prodRes.ok && (prodRes.headers.get('content-type') || '').includes('application/json')) {
         const prodData = (await prodRes.json()) as { products: Product[] };
         setProducts(prodData.products);
+        loadedFromApi = true;
       }
-      if (intRes.ok) {
+      if (intRes.ok && (intRes.headers.get('content-type') || '').includes('application/json')) {
         const intData = (await intRes.json()) as IntegrationsStatus;
         setIntegrations(intData);
+      }
+
+      if (!loadedFromApi && auth.currentUser) {
+        const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG);
+        setConfig(fsCatalog.config);
+        if (fsCatalog.products.length > 0) {
+          setProducts(fsCatalog.products);
+        }
+      }
+    } catch {
+      if (auth.currentUser) {
+        const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG).catch(
+          () => null
+        );
+        if (fsCatalog) {
+          setConfig(fsCatalog.config);
+          if (fsCatalog.products.length > 0) {
+            setProducts(fsCatalog.products);
+          }
+        }
       }
     } finally {
       setLoadingCatalog(false);
@@ -212,6 +235,9 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
+      if (firebaseUser) {
+        void loadPublicCatalog();
+      }
     });
 
     return () => unsub();
@@ -516,22 +542,45 @@ export default function App() {
 
   const displayedStoreName = activeManager?.companyName || config.storeName;
   const displayedWhatsapp = activeManager?.whatsappNumber || config.whatsappNumber;
+  const isVidaLibreBrand = /^vida\s+libre/i.test(displayedStoreName.trim());
+  const vidaLibreSubtitle = isVidaLibreBrand
+    ? displayedStoreName.trim().replace(/^vida\s+libre\s*/i, '').trim() || 'Catalogo'
+    : '';
 
   return (
     <div className="min-h-screen flex flex-col bg-stone-50 text-stone-900">
       {/* Compact Mobile Top App Bar (< md) & 3-Zone Desktop Top Bar (>= md) */}
-      <header className="sticky top-0 z-40 h-14 md:h-auto bg-white/95 backdrop-blur-md border-b border-stone-200 flex items-center">
-        <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 md:py-4 flex items-center justify-between gap-4 md:gap-8">
-          {/* Zone 1: Single text wordmark */}
+      <header className="sticky top-0 z-40 min-h-16 md:min-h-0 bg-white/95 backdrop-blur-md border-b border-stone-200 flex items-center">
+        <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-2 md:py-3 flex items-center justify-between gap-4 md:gap-8">
+          {/* Zone 1: Brand logo + wordmark */}
           <button
             type="button"
             onClick={() => {
               setHighlightedProductIds(undefined);
               setView('catalog');
             }}
-            className="font-display text-lg md:text-xl font-bold tracking-tight text-stone-900 whitespace-nowrap shrink-0 text-left truncate max-w-[55vw] sm:max-w-none"
+            className="inline-flex items-center gap-3 font-display tracking-tight whitespace-nowrap shrink-0 text-left max-w-[64vw] sm:max-w-none"
           >
-            {displayedStoreName}
+            <img
+              src="/brand-logo.png"
+              alt={displayedStoreName}
+              className="w-11 h-11 md:w-16 md:h-16 object-contain shrink-0"
+            />
+            {isVidaLibreBrand ? (
+              <span className="flex flex-col leading-none">
+                <span className="text-xl md:text-2xl font-bold tracking-tight">
+                  <span className="text-emerald-700">Vida</span>{' '}
+                  <span className="text-orange-500">Libre</span>
+                </span>
+                <span className="text-[11px] md:text-xs font-semibold tracking-[0.22em] uppercase text-blue-600 mt-1">
+                  {vidaLibreSubtitle}
+                </span>
+              </span>
+            ) : (
+              <span className="text-lg md:text-xl font-bold text-stone-900 truncate">
+                {displayedStoreName}
+              </span>
+            )}
           </button>
 
           {/* Zone 2: Desktop single-line nav links */}

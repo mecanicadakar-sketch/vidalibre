@@ -61,8 +61,16 @@ import {
 } from '../lib/format.ts';
 import { enablePushNotifications } from '../lib/realtime.ts';
 import {
+  deleteManagerFromFirestore,
+  deleteProductFromFirestore,
+  findFirestoreManagerByEmail,
+  loadAdminDashboardFromFirestore,
   syncAllCatalogCollectionsToFirestore,
+  syncManagerToFirestoreDoc,
   syncOrderToFirestore,
+  syncProductToFirestore,
+  syncStoreConfigToFirestore,
+  updateOrderStatusInFirestore,
   type FirestoreSyncCounts,
 } from '../lib/firestoreSync.ts';
 
@@ -141,6 +149,7 @@ export function AdminDashboardView({
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [firestoreSyncCounts, setFirestoreSyncCounts] = useState<FirestoreSyncCounts | null>(null);
   const [syncingFirestore, setSyncingFirestore] = useState(false);
+  const [apiUnavailable, setApiUnavailable] = useState(false);
   const autoSyncedRef = useRef(false);
 
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
@@ -266,6 +275,43 @@ export function AdminDashboardView({
     return null;
   }, [managerToken, user]);
 
+  const loadFirestoreDashboard = useCallback(
+    async (currentRole: AdminRoleInfo) => {
+      const isAdminRole = currentRole.role === 'super_admin';
+      const fsData = await loadAdminDashboardFromFirestore({
+        isSuperAdmin: isAdminRole,
+        userEmail: user?.email || currentRole.email || null,
+        fallbackConfig: config,
+        fallbackProducts: products,
+      });
+      setCustomers(fsData.customers);
+      onSyncDashboardData({
+        orders: fsData.orders,
+        products: fsData.products,
+        config: fsData.config,
+        managers: fsData.managers,
+        whatsappLogs: [],
+        notifications: [],
+      });
+      if (user && isAdminRole && !autoSyncedRef.current) {
+        autoSyncedRef.current = true;
+        void syncAllCatalogCollectionsToFirestore({
+          adminUid: user.uid,
+          config: fsData.config,
+          products: fsData.products,
+          managers: fsData.managers,
+          orders: fsData.orders,
+          customers: fsData.customers,
+        })
+          .then((counts) => setFirestoreSyncCounts(counts))
+          .catch(() => {
+            autoSyncedRef.current = false;
+          });
+      }
+    },
+    [user, config, products, onSyncDashboardData]
+  );
+
   const fetchAdminDashboard = useCallback(async () => {
     const idToken = await getAuthBearerToken();
     if (!idToken) return;
@@ -273,7 +319,15 @@ export function AdminDashboardView({
       const res = await fetch('/api/admin/dashboard', {
         headers: { Authorization: `Bearer ${idToken}` },
       });
-      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        if (user && roleInfo) {
+          setApiUnavailable(true);
+          await loadFirestoreDashboard(roleInfo);
+        }
+        return;
+      }
+      setApiUnavailable(false);
       const data = (await res.json()) as {
         role: 'super_admin' | 'manager';
         manager: Manager | null;
@@ -322,11 +376,21 @@ export function AdminDashboardView({
           });
       }
     } catch {
-      // Ignore transient refresh errors
+      if (user && roleInfo) {
+        setApiUnavailable(true);
+        await loadFirestoreDashboard(roleInfo).catch(() => {});
+      }
     }
-  }, [getAuthBearerToken, user, onSyncDashboardData, populateManagerForm]);
+  }, [
+    getAuthBearerToken,
+    user,
+    roleInfo,
+    loadFirestoreDashboard,
+    onSyncDashboardData,
+    populateManagerForm,
+  ]);
 
-  // Verify user role against /api/admin/me when Firebase user or managerToken changes
+  // Verify user role against /api/admin/me, with direct Firebase/Firestore fallback for static hosting
   useEffect(() => {
     if (!authReady && !managerToken) return;
     if (!managerToken && !user) {
@@ -337,6 +401,56 @@ export function AdminDashboardView({
     }
 
     let cancelled = false;
+    const resolveViaFirestore = async (): Promise<AdminRoleInfo | null> => {
+      if (!user) return null;
+      const emailLower = (user.email || '').toLowerCase();
+      const isBootstrap = emailLower === ADMIN_EMAIL;
+      if (isBootstrap) {
+        const adminRef = doc(db, 'admins', user.uid);
+        try {
+          const snap = await getDoc(adminRef);
+          if (!snap.exists()) {
+            await setDoc(adminRef, {
+              uid: user.uid,
+              email: user.email || ADMIN_EMAIL,
+              displayName: user.displayName || 'Administrador General',
+              createdAt: serverTimestamp(),
+            });
+          }
+        } catch {
+          // Non-fatal if rules or offline state prevent write
+        }
+        return {
+          role: 'super_admin',
+          email: user.email || ADMIN_EMAIL,
+          manager: null,
+        };
+      }
+
+      try {
+        const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+        if (adminSnap.exists()) {
+          return {
+            role: 'super_admin',
+            email: user.email || '',
+            manager: null,
+          };
+        }
+      } catch {
+        // Continue to manager check
+      }
+
+      const fsManager = await findFirestoreManagerByEmail(emailLower);
+      if (fsManager) {
+        return {
+          role: 'manager',
+          email: user.email || fsManager.ownerEmail || '',
+          manager: fsManager,
+        };
+      }
+      return null;
+    };
+
     const verifyRole = async () => {
       setCheckingRole(true);
       setRoleDeniedEmail(null);
@@ -352,21 +466,47 @@ export function AdminDashboardView({
         if (cancelled) return;
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok || !contentType.includes('application/json')) {
-          setRoleInfo(null);
           if (res.status === 401 || res.status === 403) {
+            setRoleInfo(null);
             if (managerToken) {
               onManagerTokenChange?.(null);
               setAuthError('La sesión del gerente expiró o fue desactivada. Inicia sesión nuevamente.');
             } else {
               setRoleDeniedEmail(user?.email || 'Cuenta actual');
             }
-          } else {
-            setAuthError(
-              'No se encontró el servidor de la API (/api/admin/me). Si publicaste solo el frontend estático (por ejemplo en Vercel), debes desplegar la app con su servidor Node/Express o usar la URL de AI Studio / Cloud Run.'
-            );
+            return;
           }
+
+          // Static deployment fallback (e.g. Vercel without Express backend): verify against Firebase Auth + Firestore
+          if (user && !managerToken) {
+            const fsRole = await resolveViaFirestore();
+            if (cancelled) return;
+            if (fsRole) {
+              setApiUnavailable(true);
+              setAuthError(null);
+              setRoleInfo(fsRole);
+              if (fsRole.role === 'manager' && fsRole.manager) {
+                populateManagerForm(fsRole.manager);
+              }
+              await loadFirestoreDashboard(fsRole);
+              return;
+            }
+            setRoleInfo(null);
+            setRoleDeniedEmail(user.email || 'Cuenta actual');
+            return;
+          }
+
+          setRoleInfo(null);
+          if (managerToken) {
+            onManagerTokenChange?.(null);
+          }
+          setAuthError(
+            'El acceso por usuario/clave requiere el servidor Node/Express activo.'
+          );
           return;
         }
+
+        setApiUnavailable(false);
         const info = (await res.json()) as AdminRoleInfo;
         setAuthError(null);
         setRoleInfo(info);
@@ -376,6 +516,19 @@ export function AdminDashboardView({
         await fetchAdminDashboard();
       } catch {
         if (!cancelled) {
+          if (user && !managerToken) {
+            const fsRole = await resolveViaFirestore();
+            if (!cancelled && fsRole) {
+              setApiUnavailable(true);
+              setAuthError(null);
+              setRoleInfo(fsRole);
+              if (fsRole.role === 'manager' && fsRole.manager) {
+                populateManagerForm(fsRole.manager);
+              }
+              await loadFirestoreDashboard(fsRole).catch(() => {});
+              return;
+            }
+          }
           setRoleInfo(null);
           setAuthError('No se pudo conectar con el servidor para verificar tus permisos.');
         }
@@ -397,6 +550,7 @@ export function AdminDashboardView({
     getAuthBearerToken,
     onManagerTokenChange,
     fetchAdminDashboard,
+    loadFirestoreDashboard,
     populateManagerForm,
   ]);
 
@@ -459,6 +613,13 @@ export function AdminDashboardView({
           password: mgrLoginPass,
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setAuthError(
+          'El inicio de sesión con usuario y clave requiere el servidor Node/Express activo.'
+        );
+        return;
+      }
       const data = (await res.json()) as {
         token?: string;
         role?: 'manager';
@@ -510,38 +671,57 @@ export function AdminDashboardView({
     setUpdatingOrder(true);
     setActionBanner(null);
     try {
-      const res = await fetch(`/api/admin/orders/${order.id}/status`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          status: nextStatus,
-          note: statusNote || undefined,
-          notifyWhatsapp: true,
-        }),
-      });
-      const data = (await res.json()) as {
-        order?: Order;
-        whatsappUrl?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.order) {
-        setActionBanner(data.error || 'Error al actualizar el estado.');
-        return;
+      if (!apiUnavailable) {
+        const res = await fetch(`/api/admin/orders/${order.id}/status`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            status: nextStatus,
+            note: statusNote || undefined,
+            notifyWhatsapp: true,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            order?: Order;
+            whatsappUrl?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.order) {
+            setActionBanner(data.error || 'Error al actualizar el estado.');
+            return;
+          }
+          setSelectedOrder(data.order);
+          setStatusNote('');
+          if (user && isSuperAdmin) {
+            void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+          }
+          setActionBanner(
+            `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
+          );
+          await fetchAdminDashboard();
+          return;
+        }
+        setApiUnavailable(true);
       }
-      setSelectedOrder(data.order);
-      setStatusNote('');
+
       if (user && isSuperAdmin) {
-        void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+        const updatedOrder = await updateOrderStatusInFirestore(order, nextStatus);
+        setSelectedOrder(updatedOrder);
+        setStatusNote('');
+        setActionBanner(
+          `Pedido ${updatedOrder.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label} en Firestore.`
+        );
+        if (roleInfo) {
+          await loadFirestoreDashboard(roleInfo);
+        }
       }
-      setActionBanner(
-        `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
-      );
-      await fetchAdminDashboard();
     } catch {
-      setActionBanner('Error de red al actualizar el pedido.');
+      setActionBanner('Error al actualizar el estado del pedido.');
     } finally {
       setUpdatingOrder(false);
     }
@@ -581,39 +761,81 @@ export function AdminDashboardView({
     if (!idToken) return;
     setActionBanner(null);
     try {
-      const res = await fetch('/api/admin/whatsapp/send-catalog', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          customerName: waCustomerName,
-          customerPhone: waCustomerPhone,
-          productIds: waSelectedProductIds,
-          managerId: isSuperAdmin ? waManagerId || undefined : roleInfo?.manager?.id,
-        }),
-      });
-      const data = (await res.json()) as {
-        whatsappUrl?: string;
-        catalogUrl?: string;
-        dispatchedViaCloudApi?: boolean;
-        senderCompany?: string;
-        senderWhatsapp?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.whatsappUrl) {
-        setActionBanner(data.error || 'No se pudo generar el envío por WhatsApp.');
-        return;
+      if (!apiUnavailable) {
+        const res = await fetch('/api/admin/whatsapp/send-catalog', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            customerName: waCustomerName,
+            customerPhone: waCustomerPhone,
+            productIds: waSelectedProductIds,
+            managerId: isSuperAdmin ? waManagerId || undefined : roleInfo?.manager?.id,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            whatsappUrl?: string;
+            catalogUrl?: string;
+            dispatchedViaCloudApi?: boolean;
+            senderCompany?: string;
+            senderWhatsapp?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.whatsappUrl) {
+            setActionBanner(data.error || 'No se pudo generar el envío por WhatsApp.');
+            return;
+          }
+          setWaSendResult({
+            whatsappUrl: data.whatsappUrl,
+            catalogUrl: data.catalogUrl || '',
+            dispatchedViaCloudApi: Boolean(data.dispatchedViaCloudApi),
+            senderCompany: data.senderCompany,
+            senderWhatsapp: data.senderWhatsapp,
+          });
+          await fetchAdminDashboard();
+          return;
+        }
+        setApiUnavailable(true);
       }
+
+      const targetManagerId = isSuperAdmin ? waManagerId || undefined : roleInfo?.manager?.id;
+      const selectedMgr = targetManagerId
+        ? managers.find((m) => m.id === targetManagerId)
+        : undefined;
+      const selectedProds =
+        waSelectedProductIds.length > 0
+          ? products.filter((p) => waSelectedProductIds.includes(p.id))
+          : products.filter((p) => p.active && p.stock > 0);
+      const queryParams = new URLSearchParams({ catalogo: '1' });
+      if (targetManagerId) queryParams.set('gerente', targetManagerId);
+      if (waSelectedProductIds.length > 0) {
+        queryParams.set('productos', waSelectedProductIds.join(','));
+      }
+      const catalogUrl = `${window.location.origin}/?${queryParams.toString()}`;
+      const brandTitle = selectedMgr
+        ? `${selectedMgr.companyName} (${selectedMgr.managerName})`
+        : config.storeName;
+      const msgLines = [
+        `Hola ${waCustomerName.trim() || ''}, te compartimos el catálogo de *${brandTitle}*:`,
+        ...selectedProds
+          .slice(0, 12)
+          .map((p, idx) => `${idx + 1}. *${p.name}* — ${formatMoney(p.priceCents, p.currency)}`),
+        '',
+        `Explora y confirma tu pedido aquí:\n${catalogUrl}`,
+      ];
+      const phoneDigits = waCustomerPhone.replace(/[^\d]/g, '');
+      const whatsappUrl = `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msgLines.join('\n'))}`;
       setWaSendResult({
-        whatsappUrl: data.whatsappUrl,
-        catalogUrl: data.catalogUrl || '',
-        dispatchedViaCloudApi: Boolean(data.dispatchedViaCloudApi),
-        senderCompany: data.senderCompany,
-        senderWhatsapp: data.senderWhatsapp,
+        whatsappUrl,
+        catalogUrl,
+        dispatchedViaCloudApi: false,
+        senderCompany: selectedMgr?.companyName || config.storeName,
+        senderWhatsapp: selectedMgr?.whatsappNumber || config.whatsappNumber,
       });
-      await fetchAdminDashboard();
     } catch {
       setActionBanner('Error al preparar el catálogo para WhatsApp.');
     }
@@ -703,54 +925,100 @@ export function AdminDashboardView({
     try {
       const targetId = isManager ? roleInfo?.manager?.id || null : editingManagerId;
       const isEditing = Boolean(targetId);
-      const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
-      const method = isEditing ? 'PUT' : 'POST';
 
-      const res = await fetch(url, {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          managerName: mgrName,
-          username: isSuperAdmin ? mgrUsername.trim().toLowerCase() : undefined,
-          password: mgrPassword || undefined,
-          ownerEmail: isSuperAdmin ? mgrEmail.trim().toLowerCase() : undefined,
-          companyName: mgrCompany,
-          companyRuc: mgrRuc || undefined,
-          whatsappNumber: mgrPhone,
-          paymentAlias: mgrAlias || undefined,
-          bankName: mgrBankName || undefined,
-          bankAccountNumber: mgrBankAccount || undefined,
-          bankAccountHolder: mgrBankHolder || undefined,
-          active: isSuperAdmin ? mgrActive : undefined,
-        }),
-      });
+      if (!apiUnavailable) {
+        const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
+        const method = isEditing ? 'PUT' : 'POST';
 
-      const data = (await res.json()) as { manager?: Manager; error?: string };
-      if (!res.ok || !data.manager) {
-        setActionBanner(data.error || 'No se pudieron guardar los datos del gerente.');
-        return;
+        const res = await fetch(url, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            managerName: mgrName,
+            username: isSuperAdmin ? mgrUsername.trim().toLowerCase() : undefined,
+            password: mgrPassword || undefined,
+            ownerEmail: isSuperAdmin ? mgrEmail.trim().toLowerCase() : undefined,
+            companyName: mgrCompany,
+            companyRuc: mgrRuc || undefined,
+            whatsappNumber: mgrPhone,
+            paymentAlias: mgrAlias || undefined,
+            bankName: mgrBankName || undefined,
+            bankAccountNumber: mgrBankAccount || undefined,
+            bankAccountHolder: mgrBankHolder || undefined,
+            active: isSuperAdmin ? mgrActive : undefined,
+          }),
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as { manager?: Manager; error?: string };
+          if (!res.ok || !data.manager) {
+            setActionBanner(data.error || 'No se pudieron guardar los datos del gerente.');
+            return;
+          }
+
+          if (user) {
+            await syncManagerToFirestore(data.manager, !isEditing);
+          }
+
+          if (isSuperAdmin) {
+            populateManagerForm(null);
+          } else {
+            populateManagerForm(data.manager);
+          }
+          setActionBanner(
+            isEditing
+              ? `Datos y credenciales de "${data.manager.companyName}" actualizados.`
+              : `Gerente "${data.manager.managerName}" (${data.manager.companyName}) registrado${data.manager.username ? ` · Usuario: @${data.manager.username}` : ''}.`
+          );
+          await fetchAdminDashboard();
+          return;
+        }
+        setApiUnavailable(true);
       }
 
-      if (user) {
-        await syncManagerToFirestore(data.manager, !isEditing);
-      }
-
+      if (!user) return;
+      const now = new Date().toISOString();
+      const existingMgr = targetId ? managers.find((m) => m.id === targetId) : undefined;
+      const savedManager: Manager = {
+        id: targetId || `mgr_${crypto.randomUUID().slice(0, 8)}`,
+        username: isSuperAdmin
+          ? mgrUsername.trim().toLowerCase() || undefined
+          : existingMgr?.username,
+        ownerEmail: isSuperAdmin
+          ? mgrEmail.trim().toLowerCase() || undefined
+          : existingMgr?.ownerEmail,
+        managerName: mgrName.trim(),
+        companyName: mgrCompany.trim(),
+        companyRuc: mgrRuc.trim() || undefined,
+        whatsappNumber: mgrPhone.trim(),
+        paymentAlias: mgrAlias.trim() || undefined,
+        bankName: mgrBankName.trim() || undefined,
+        bankAccountNumber: mgrBankAccount.trim() || undefined,
+        bankAccountHolder: mgrBankHolder.trim() || undefined,
+        active: isSuperAdmin ? mgrActive : existingMgr?.active ?? true,
+        createdAt: existingMgr?.createdAt || now,
+        updatedAt: now,
+      };
+      await syncManagerToFirestoreDoc(savedManager);
       if (isSuperAdmin) {
         populateManagerForm(null);
       } else {
-        populateManagerForm(data.manager);
+        populateManagerForm(savedManager);
       }
       setActionBanner(
-        isEditing
-          ? `Datos y credenciales de "${data.manager.companyName}" actualizados.`
-          : `Gerente "${data.manager.managerName}" (${data.manager.companyName}) registrado${data.manager.username ? ` · Usuario: @${data.manager.username}` : ''}.`
+        mgrPassword
+          ? `Gerente "${savedManager.managerName}" guardado en Firestore (nota: la clave de acceso requiere el servidor Node/Express).`
+          : `Gerente "${savedManager.managerName}" guardado en Firestore.`
       );
-      await fetchAdminDashboard();
+      if (roleInfo) {
+        await loadFirestoreDashboard(roleInfo);
+      }
     } catch {
-      setActionBanner('Error de red al guardar los datos del gerente.');
+      setActionBanner('Error al guardar los datos del gerente.');
     } finally {
       setSavingManager(false);
     }
@@ -759,46 +1027,84 @@ export function AdminDashboardView({
   async function handleToggleManagerActive(mgr: Manager) {
     const idToken = await getAuthBearerToken();
     if (!idToken || !isSuperAdmin) return;
-    const res = await fetch(`/api/admin/managers/${mgr.id}`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ active: !mgr.active }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { manager: Manager };
-      if (user) {
-        await syncManagerToFirestore(data.manager, false);
+    if (!apiUnavailable) {
+      const res = await fetch(`/api/admin/managers/${mgr.id}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ active: !mgr.active }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (res.ok) {
+          const data = (await res.json()) as { manager: Manager };
+          if (user) {
+            await syncManagerToFirestore(data.manager, false);
+          }
+          setActionBanner(
+            `Gerente ${data.manager.managerName} ${data.manager.active ? 'activado' : 'pausado'}.`
+          );
+          await fetchAdminDashboard();
+        }
+        return;
       }
-      setActionBanner(
-        `Gerente ${data.manager.managerName} ${data.manager.active ? 'activado' : 'pausado'}.`
-      );
-      await fetchAdminDashboard();
+      setApiUnavailable(true);
+    }
+
+    if (!user) return;
+    const updatedMgr: Manager = {
+      ...mgr,
+      active: !mgr.active,
+      updatedAt: new Date().toISOString(),
+    };
+    await syncManagerToFirestoreDoc(updatedMgr);
+    setActionBanner(
+      `Gerente ${updatedMgr.managerName} ${updatedMgr.active ? 'activado' : 'pausado'} en Firestore.`
+    );
+    if (roleInfo) {
+      await loadFirestoreDashboard(roleInfo);
     }
   }
 
   async function handleDeleteManager(mgr: Manager) {
     const idToken = await getAuthBearerToken();
     if (!idToken || !isSuperAdmin) return;
-    const res = await fetch(`/api/admin/managers/${mgr.id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (res.ok) {
-      if (user) {
-        try {
-          await deleteDoc(doc(db, 'managers', mgr.id));
-        } catch {
-          // Ignore if doc wasn't in Firestore
+    if (!apiUnavailable) {
+      const res = await fetch(`/api/admin/managers/${mgr.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (res.ok) {
+          if (user) {
+            try {
+              await deleteDoc(doc(db, 'managers', mgr.id));
+            } catch {
+              // Ignore if doc wasn't in Firestore
+            }
+          }
+          if (editingManagerId === mgr.id) {
+            populateManagerForm(null);
+          }
+          setActionBanner(`Gerente "${mgr.managerName}" eliminado.`);
+          await fetchAdminDashboard();
         }
+        return;
       }
-      if (editingManagerId === mgr.id) {
-        populateManagerForm(null);
-      }
-      setActionBanner(`Gerente "${mgr.managerName}" eliminado.`);
-      await fetchAdminDashboard();
+      setApiUnavailable(true);
+    }
+
+    if (!user) return;
+    await deleteManagerFromFirestore(mgr.id);
+    if (editingManagerId === mgr.id) {
+      populateManagerForm(null);
+    }
+    setActionBanner(`Gerente "${mgr.managerName}" eliminado de Firestore.`);
+    if (roleInfo) {
+      await loadFirestoreDashboard(roleInfo);
     }
   }
 
@@ -814,46 +1120,56 @@ export function AdminDashboardView({
     setSavingProduct(true);
     setActionBanner(null);
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/products', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          name: newProdName,
-          category: newProdCategory,
-          priceCents,
-          stock: Number(newProdStock) || 0,
-          description: newProdDesc,
-          imageUrl: newProdImg,
-          active: true,
-        }),
-      });
-      const data = (await res.json()) as { product?: Product; error?: string };
-      if (!res.ok || !data.product) {
-        setActionBanner(data.error || 'No se pudo guardar el producto.');
-        return;
+      let createdProduct: Product | null = null;
+      if (!apiUnavailable) {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/admin/products', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            name: newProdName,
+            category: newProdCategory,
+            priceCents,
+            stock: Number(newProdStock) || 0,
+            description: newProdDesc,
+            imageUrl: newProdImg,
+            active: true,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as { product?: Product; error?: string };
+          if (!res.ok || !data.product) {
+            setActionBanner(data.error || 'No se pudo guardar el producto.');
+            return;
+          }
+          createdProduct = data.product;
+        } else {
+          setApiUnavailable(true);
+        }
       }
 
-      try {
-        await setDoc(doc(db, 'products', data.product.id), {
-          id: data.product.id,
-          name: data.product.name,
-          description: data.product.description,
-          category: data.product.category,
-          priceCents: data.product.priceCents,
-          currency: data.product.currency,
-          imageUrl: data.product.imageUrl,
-          stock: data.product.stock,
-          active: data.product.active,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `products/${data.product.id}`);
+      if (!createdProduct) {
+        const now = new Date().toISOString();
+        createdProduct = {
+          id: `prod-${crypto.randomUUID().slice(0, 8)}`,
+          name: newProdName.trim(),
+          description: newProdDesc.trim() || 'Producto disponible en catálogo WhatsApp.',
+          category: newProdCategory.trim() || 'Catálogo',
+          priceCents,
+          currency: config.currency,
+          imageUrl: newProdImg.trim() || IMAGE_PRESETS[0].url,
+          stock: Math.max(0, Math.floor(Number(newProdStock) || 0)),
+          active: true,
+          createdAt: now,
+          updatedAt: now,
+        };
       }
+
+      await syncProductToFirestore(createdProduct);
 
       setNewProdName('');
       setNewProdPrice('');
@@ -863,9 +1179,13 @@ export function AdminDashboardView({
       if (prodImgFileInputRef.current) {
         prodImgFileInputRef.current.value = '';
       }
-      setActionBanner(`Producto "${data.product.name}" publicado en el catálogo.`);
-      onRefreshPublicCatalog();
-      await fetchAdminDashboard();
+      setActionBanner(`Producto "${createdProduct.name}" publicado en el catálogo.`);
+      if (apiUnavailable && roleInfo) {
+        await loadFirestoreDashboard(roleInfo);
+      } else {
+        onRefreshPublicCatalog();
+        await fetchAdminDashboard();
+      }
     } finally {
       setSavingProduct(false);
     }
@@ -958,6 +1278,13 @@ export function AdminDashboardView({
         },
         body: blob,
       });
+      const respType = res.headers.get('content-type') || '';
+      if (!respType.includes('application/json')) {
+        setProdImgError(
+          'La carga directa de archivos requiere el servidor Node/Express. En hosting estático puedes pegar una URL HTTPS o elegir una fotografía del catálogo.'
+        );
+        return;
+      }
       const data = (await res.json()) as { imageUrl?: string; error?: string };
       if (!res.ok || !data.imageUrl) {
         setProdImgError(data.error || 'No se pudo subir la imagen al servidor.');
@@ -975,20 +1302,33 @@ export function AdminDashboardView({
 
   async function handleDeleteProduct(productId: string) {
     if (!user || !isSuperAdmin) return;
-    const idToken = await user.getIdToken();
-    const res = await fetch(`/api/admin/products/${productId}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
-    if (res.ok) {
-      try {
-        await deleteDoc(doc(db, 'products', productId));
-      } catch {
-        // Ignore if not seeded in Firestore yet
+    if (!apiUnavailable) {
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/admin/products/${productId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        if (res.ok) {
+          try {
+            await deleteDoc(doc(db, 'products', productId));
+          } catch {
+            // Ignore if not seeded in Firestore yet
+          }
+          onRefreshPublicCatalog();
+          await fetchAdminDashboard();
+          setActionBanner('Producto eliminado del catálogo.');
+        }
+        return;
       }
-      onRefreshPublicCatalog();
-      await fetchAdminDashboard();
-      setActionBanner('Producto eliminado del catálogo.');
+      setApiUnavailable(true);
+    }
+
+    await deleteProductFromFirestore(productId);
+    setActionBanner('Producto eliminado de Firestore.');
+    if (roleInfo) {
+      await loadFirestoreDashboard(roleInfo);
     }
   }
 
@@ -998,27 +1338,27 @@ export function AdminDashboardView({
     setSavingConfig(true);
     setActionBanner(null);
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/config', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          storeName: cfgName,
-          whatsappNumber: cfgPhone,
-          currency: cfgCurrency,
-          welcomeMessage: cfgWelcome,
-          paymentAlias: cfgAlias,
-          bankName: cfgBankName,
-          bankAccountNumber: cfgBankAccount,
-          bankAccountHolder: cfgBankHolder,
-        }),
-      });
-      if (res.ok) {
-        try {
-          await setDoc(doc(db, 'storeConfig', 'main'), {
+      const nextCfg: StoreConfig = {
+        storeName: cfgName,
+        whatsappNumber: cfgPhone,
+        currency: cfgCurrency,
+        welcomeMessage: cfgWelcome,
+        paymentAlias: cfgAlias,
+        bankName: cfgBankName,
+        bankAccountNumber: cfgBankAccount,
+        bankAccountHolder: cfgBankHolder,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (!apiUnavailable) {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/admin/config', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
             storeName: cfgName,
             whatsappNumber: cfgPhone,
             currency: cfgCurrency,
@@ -1027,14 +1367,25 @@ export function AdminDashboardView({
             bankName: cfgBankName,
             bankAccountNumber: cfgBankAccount,
             bankAccountHolder: cfgBankHolder,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, 'storeConfig/main');
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          if (res.ok) {
+            await syncStoreConfigToFirestore(nextCfg);
+            onRefreshPublicCatalog();
+            await fetchAdminDashboard();
+            setActionBanner('Configuración general, WhatsApp y datos de cobro guardados.');
+          }
+          return;
         }
-        onRefreshPublicCatalog();
-        await fetchAdminDashboard();
-        setActionBanner('Configuración general, WhatsApp y datos de cobro guardados.');
+        setApiUnavailable(true);
+      }
+
+      await syncStoreConfigToFirestore(nextCfg);
+      setActionBanner('Configuración general y datos de cobro guardados en Firestore.');
+      if (roleInfo) {
+        await loadFirestoreDashboard(roleInfo);
       }
     } finally {
       setSavingConfig(false);
@@ -1189,9 +1540,7 @@ export function AdminDashboardView({
 
           <div className="space-y-3">
             <p className="text-xs text-stone-600 leading-relaxed">
-              Acceso principal para{' '}
-              <span className="font-mono-num font-medium text-stone-900">{ADMIN_EMAIL}</span> o
-              gerentes habilitados con Google:
+              Solo acceso autorizado a Administrador.
             </p>
             <button
               type="button"
@@ -2295,8 +2644,9 @@ export function AdminDashboardView({
                     O elegir fotografía sugerida del catálogo
                   </label>
                   <select
-                    value={newProdImg}
+                    value={newProdImg.startsWith('https://') ? '' : newProdImg}
                     onChange={(e) => {
+                      if (!e.target.value) return;
                       setNewProdImg(e.target.value);
                       setProdImgError(null);
                       if (prodImgFileInputRef.current) {
@@ -2308,12 +2658,32 @@ export function AdminDashboardView({
                     {newProdImg.startsWith('/uploads/') && (
                       <option value={newProdImg}>Imagen cargada desde tu dispositivo</option>
                     )}
+                    {newProdImg.startsWith('https://') && (
+                      <option value="">Usando enlace HTTPS personalizado</option>
+                    )}
                     {IMAGE_PRESETS.map((preset) => (
                       <option key={preset.url} value={preset.url}>
                         {preset.label}
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                    O pegar enlace HTTPS de imagen
+                  </label>
+                  <input
+                    type="url"
+                    value={newProdImg.startsWith('https://') ? newProdImg : ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
+                      setNewProdImg(val || IMAGE_PRESETS[0].url);
+                      setProdImgError(null);
+                    }}
+                    placeholder="https://ejemplo.com/producto.jpg"
+                    className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-stone-200 rounded-xl bg-white"
+                  />
                 </div>
               </div>
 

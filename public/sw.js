@@ -8,7 +8,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'Actualización de Pedido · Mercadía',
+    title: 'Actualización de Pedido · Vida Libre Catalogo',
     body: 'Tu pedido ha cambiado de estado.',
     url: '/',
     tag: 'mercadia-order',

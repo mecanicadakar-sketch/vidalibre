@@ -1,12 +1,25 @@
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import type {
   CustomerProfile,
   Manager,
   Order,
+  OrderItem,
   Product,
   StoreConfig,
 } from '../types.ts';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { ORDER_STATUS_META } from './format.ts';
 
 export interface FirestoreSyncCounts {
   orders: number;
@@ -14,6 +27,19 @@ export interface FirestoreSyncCounts {
   managers: number;
   customers: number;
   syncedAt: string;
+}
+
+function timestampToIso(value: unknown): string {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toDate' in value &&
+    typeof (value as { toDate: () => Date }).toDate === 'function'
+  ) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  return new Date().toISOString();
 }
 
 function sanitizePhone(raw: string, fallback = '+595975635770'): string {
@@ -33,7 +59,7 @@ function sanitizeId(raw: string): string {
 export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<void> {
   const docRef = doc(db, 'storeConfig', 'main');
   const payload: Record<string, unknown> = {
-    storeName: config.storeName.trim().slice(0, 80) || 'Mercadía Studio',
+    storeName: config.storeName.trim().slice(0, 80) || 'Vida Libre Catalogo',
     whatsappNumber: sanitizeStrictPhone(config.whatsappNumber, '+595975635770').slice(0, 20),
     currency: config.currency,
     updatedAt: serverTimestamp(),
@@ -272,7 +298,7 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
       id: 'mgr-casa-central',
       ownerEmail: 'mecanicadakar@gmail.com',
       managerName: 'Administrador General',
-      companyName: config.storeName || 'Mercadía Studio',
+      companyName: config.storeName || 'Vida Libre Catalogo',
       whatsappNumber: config.whatsappNumber || '+595975635770',
       paymentAlias: config.paymentAlias,
       bankName: config.bankName,
@@ -301,3 +327,343 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
     syncedAt: new Date().toISOString(),
   };
 }
+
+export async function findFirestoreManagerByEmail(email: string): Promise<Manager | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return null;
+  try {
+    const q = query(collection(db, 'managers'), where('ownerEmail', '==', cleanEmail));
+    const snap = await getDocs(q);
+    for (const docSnap of snap.docs) {
+      const d = docSnap.data();
+      if (d.active !== false) {
+        return {
+          id: String(d.id || docSnap.id),
+          username: typeof d.username === 'string' ? d.username : undefined,
+          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
+          managerName: String(d.managerName || 'Gerente'),
+          companyName: String(d.companyName || 'Sucursal'),
+          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+          active: Boolean(d.active),
+          createdAt: timestampToIso(d.createdAt),
+          updatedAt: timestampToIso(d.updatedAt),
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function updateOrderStatusInFirestore(
+  order: Order,
+  nextStatus: Order['status']
+): Promise<Order> {
+  const docId = sanitizeId(order.id);
+  const docRef = doc(db, 'orders', docId);
+  try {
+    const snap = await getDoc(docRef);
+    const nextPaymentStatus =
+      nextStatus === 'paid' && order.paymentStatus === 'unpaid' ? 'paid' : order.paymentStatus;
+    if (snap.exists()) {
+      const existingData = snap.data();
+      await updateDoc(docRef, {
+        ...existingData,
+        status: nextStatus,
+        paymentStatus: nextPaymentStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await syncOrderToFirestore(
+        {
+          ...order,
+          status: nextStatus,
+          paymentStatus: nextPaymentStatus,
+        },
+        'admin'
+      );
+    }
+    return {
+      ...order,
+      status: nextStatus,
+      paymentStatus: nextPaymentStatus,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `orders/${docId}`);
+  }
+}
+
+export async function deleteProductFromFirestore(productId: string): Promise<void> {
+  const docId = sanitizeId(productId);
+  try {
+    await deleteDoc(doc(db, 'products', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `products/${docId}`);
+  }
+}
+
+export async function deleteManagerFromFirestore(managerId: string): Promise<void> {
+  const docId = sanitizeId(managerId);
+  try {
+    await deleteDoc(doc(db, 'managers', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `managers/${docId}`);
+  }
+}
+
+export async function loadAdminDashboardFromFirestore(params: {
+  isSuperAdmin: boolean;
+  userEmail: string | null;
+  fallbackConfig: StoreConfig;
+  fallbackProducts: Product[];
+}): Promise<{
+  config: StoreConfig;
+  products: Product[];
+  managers: Manager[];
+  orders: Order[];
+  customers: CustomerProfile[];
+}> {
+  const { isSuperAdmin, userEmail, fallbackConfig, fallbackProducts } = params;
+
+  let loadedConfig: StoreConfig = fallbackConfig;
+  try {
+    const cfgSnap = await getDoc(doc(db, 'storeConfig', 'main'));
+    if (cfgSnap.exists()) {
+      const d = cfgSnap.data();
+      loadedConfig = {
+        storeName: String(d.storeName || fallbackConfig.storeName),
+        whatsappNumber: String(d.whatsappNumber || fallbackConfig.whatsappNumber),
+        currency: (d.currency as StoreConfig['currency']) || fallbackConfig.currency,
+        welcomeMessage: String(d.welcomeMessage || fallbackConfig.welcomeMessage),
+        paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+        bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+        bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+        bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+    }
+  } catch {
+    // Keep fallback config if not seeded yet
+  }
+
+  let loadedProducts: Product[] = fallbackProducts;
+  try {
+    const prodSnap = await getDocs(
+      isSuperAdmin
+        ? collection(db, 'products')
+        : query(collection(db, 'products'), where('active', '==', true))
+    );
+    if (!prodSnap.empty) {
+      loadedProducts = prodSnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id || docSnap.id),
+          name: String(d.name || 'Producto'),
+          description: String(d.description || ''),
+          category: String(d.category || 'Catálogo'),
+          priceCents: Number(d.priceCents || 0),
+          currency: (d.currency as Product['currency']) || loadedConfig.currency,
+          imageUrl: String(
+            d.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+          ),
+          stock: Number(d.stock || 0),
+          active: d.active !== false,
+          sku: typeof d.sku === 'string' ? d.sku : undefined,
+          createdAt: timestampToIso(d.createdAt),
+          updatedAt: timestampToIso(d.updatedAt),
+        };
+      });
+    }
+  } catch {
+    // Keep fallback products
+  }
+
+  let loadedManagers: Manager[] = [];
+  try {
+    const mgrSnap = isSuperAdmin
+      ? await getDocs(collection(db, 'managers'))
+      : userEmail
+        ? await getDocs(
+            query(collection(db, 'managers'), where('ownerEmail', '==', userEmail.toLowerCase()))
+          )
+        : null;
+    if (mgrSnap && !mgrSnap.empty) {
+      loadedManagers = mgrSnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id || docSnap.id),
+          username: typeof d.username === 'string' ? d.username : undefined,
+          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
+          managerName: String(d.managerName || 'Gerente'),
+          companyName: String(d.companyName || 'Sucursal'),
+          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+          active: d.active !== false,
+          createdAt: timestampToIso(d.createdAt),
+          updatedAt: timestampToIso(d.updatedAt),
+        };
+      });
+    }
+  } catch {
+    loadedManagers = [];
+  }
+
+  const productLookup = new Map<string, Product>(loadedProducts.map((p) => [p.id, p]));
+
+  let loadedOrders: Order[] = [];
+  if (isSuperAdmin) {
+    try {
+      const ordersSnap = await getDocs(collection(db, 'orders'));
+      loadedOrders = ordersSnap.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          const itemIds = Array.isArray(d.itemIds) ? d.itemIds.map(String) : [];
+          const items: OrderItem[] = itemIds.map((pid) => {
+            const matched = productLookup.get(pid);
+            const unitPrice = matched?.priceCents || Number(d.totalCents || 0);
+            return {
+              productId: pid,
+              name: matched?.name || pid,
+              quantity: 1,
+              unitPriceCents: unitPrice,
+              lineTotalCents: unitPrice,
+              imageUrl:
+                matched?.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg',
+            };
+          });
+          const status = (d.status as Order['status']) || 'pending_payment';
+          return {
+            id: String(d.id || docSnap.id),
+            orderCode: String(d.orderCode || docSnap.id),
+            clientCode: typeof d.clientCode === 'string' ? d.clientCode : undefined,
+            customerName: String(d.customerName || 'Cliente'),
+            customerPhone: String(d.customerPhone || ''),
+            ruc: typeof d.ruc === 'string' ? d.ruc : undefined,
+            billingDate: typeof d.billingDate === 'string' ? d.billingDate : undefined,
+            managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+            customerEmail: typeof d.customerEmail === 'string' ? d.customerEmail : undefined,
+            shippingAddress: String(d.shippingAddress || ''),
+            notes: typeof d.notes === 'string' ? d.notes : undefined,
+            items,
+            totalCents: Number(d.totalCents || 0),
+            currency: (d.currency as Order['currency']) || loadedConfig.currency,
+            status,
+            paymentMethod: (d.paymentMethod as Order['paymentMethod']) || 'whatsapp_transfer',
+            paymentStatus: (d.paymentStatus as Order['paymentStatus']) || 'unpaid',
+            whatsappDispatched: false,
+            timeline: [
+              {
+                status,
+                label: ORDER_STATUS_META[status]?.label || status,
+                timestamp: timestampToIso(d.updatedAt),
+                note: 'Sincronizado desde Firestore',
+              },
+            ],
+            createdAt: timestampToIso(d.createdAt),
+            updatedAt: timestampToIso(d.updatedAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    } catch {
+      loadedOrders = [];
+    }
+  }
+
+  let loadedCustomers: CustomerProfile[] = [];
+  if (isSuperAdmin) {
+    try {
+      const custSnap = await getDocs(collection(db, 'customers'));
+      loadedCustomers = custSnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          clientCode: String(d.clientCode || docSnap.id),
+          customerName: String(d.customerName || 'Cliente'),
+          customerPhone: String(d.customerPhone || ''),
+          ruc: String(d.ruc || ''),
+          shippingAddress: typeof d.shippingAddress === 'string' ? d.shippingAddress : undefined,
+          customerEmail: typeof d.customerEmail === 'string' ? d.customerEmail : undefined,
+          createdAt: timestampToIso(d.createdAt),
+          updatedAt: timestampToIso(d.updatedAt),
+        };
+      });
+    } catch {
+      loadedCustomers = [];
+    }
+  }
+
+  return {
+    config: loadedConfig,
+    products: loadedProducts,
+    managers: loadedManagers,
+    orders: loadedOrders,
+    customers: loadedCustomers,
+  };
+}
+
+export async function loadAuthenticatedCatalogFromFirestore(
+  fallbackConfig: StoreConfig
+): Promise<{ config: StoreConfig; products: Product[] }> {
+  let loadedConfig: StoreConfig = fallbackConfig;
+  try {
+    const cfgSnap = await getDoc(doc(db, 'storeConfig', 'main'));
+    if (cfgSnap.exists()) {
+      const d = cfgSnap.data();
+      loadedConfig = {
+        storeName: String(d.storeName || fallbackConfig.storeName),
+        whatsappNumber: String(d.whatsappNumber || fallbackConfig.whatsappNumber),
+        currency: (d.currency as StoreConfig['currency']) || fallbackConfig.currency,
+        welcomeMessage: String(d.welcomeMessage || fallbackConfig.welcomeMessage),
+        paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+        bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+        bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+        bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+    }
+  } catch {
+    // Keep fallback config
+  }
+
+  let loadedProducts: Product[] = [];
+  try {
+    const prodSnap = await getDocs(
+      query(collection(db, 'products'), where('active', '==', true))
+    );
+    loadedProducts = prodSnap.docs.map((docSnap) => {
+      const d = docSnap.data();
+      return {
+        id: String(d.id || docSnap.id),
+        name: String(d.name || 'Producto'),
+        description: String(d.description || ''),
+        category: String(d.category || 'Catálogo'),
+        priceCents: Number(d.priceCents || 0),
+        currency: (d.currency as Product['currency']) || loadedConfig.currency,
+        imageUrl: String(
+          d.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+        ),
+        stock: Number(d.stock || 0),
+        active: d.active !== false,
+        sku: typeof d.sku === 'string' ? d.sku : undefined,
+        createdAt: timestampToIso(d.createdAt),
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+    });
+  } catch {
+    loadedProducts = [];
+  }
+
+  return { config: loadedConfig, products: loadedProducts };
+}
+
+

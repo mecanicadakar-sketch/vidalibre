@@ -202,7 +202,7 @@ function createInitialStore(): PersistedStore {
 
   return {
     config: {
-      storeName: 'Mercadía Studio',
+      storeName: 'Vida Libre Catalogo',
       whatsappNumber: process.env.WHATSAPP_BUSINESS_NUMBER || DEFAULT_ADMIN_WHATSAPP,
       currency: 'USD',
       welcomeMessage:
@@ -262,6 +262,11 @@ function loadStore(): PersistedStore {
     let migrated = false;
     if (loadedConfig.whatsappNumber === '+15550192834') {
       loadedConfig.whatsappNumber = DEFAULT_ADMIN_WHATSAPP;
+      loadedConfig.updatedAt = new Date().toISOString();
+      migrated = true;
+    }
+    if (loadedConfig.storeName === 'Mercadía Studio' || loadedConfig.storeName === 'Mercadía WhatsApp Commerce') {
+      loadedConfig.storeName = 'Vida Libre Catalogo';
       loadedConfig.updatedAt = new Date().toISOString();
       migrated = true;
     }
