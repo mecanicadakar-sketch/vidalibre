@@ -232,15 +232,35 @@ export default function App() {
       void fetchOrder();
     }
 
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (firebaseUser) {
-        void loadPublicCatalog();
+    let authSettled = false;
+    const authFallbackTimer = window.setTimeout(() => {
+      if (!authSettled) {
+        setAuthReady(true);
       }
-    });
+    }, 3500);
 
-    return () => unsub();
+    const unsub = onAuthStateChanged(
+      auth,
+      (firebaseUser) => {
+        authSettled = true;
+        window.clearTimeout(authFallbackTimer);
+        setUser(firebaseUser);
+        setAuthReady(true);
+        if (firebaseUser) {
+          void loadPublicCatalog();
+        }
+      },
+      () => {
+        authSettled = true;
+        window.clearTimeout(authFallbackTimer);
+        setAuthReady(true);
+      }
+    );
+
+    return () => {
+      window.clearTimeout(authFallbackTimer);
+      unsub();
+    };
   }, [loadPublicCatalog, pushToast]);
 
   // Real-time WebSocket Connection

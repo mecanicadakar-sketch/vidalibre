@@ -269,6 +269,13 @@ export function AdminDashboardView({
     setMgrActive(mgr.active);
   }, []);
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const productsRef = useRef(products);
+  productsRef.current = products;
+  const roleInfoRef = useRef(roleInfo);
+  roleInfoRef.current = roleInfo;
+
   const getAuthBearerToken = useCallback(async (): Promise<string | null> => {
     if (managerToken) return managerToken;
     if (user) return user.getIdToken();
@@ -281,8 +288,8 @@ export function AdminDashboardView({
       const fsData = await loadAdminDashboardFromFirestore({
         isSuperAdmin: isAdminRole,
         userEmail: user?.email || currentRole.email || null,
-        fallbackConfig: config,
-        fallbackProducts: products,
+        fallbackConfig: configRef.current,
+        fallbackProducts: productsRef.current,
       });
       setCustomers(fsData.customers);
       onSyncDashboardData({
@@ -309,7 +316,7 @@ export function AdminDashboardView({
           });
       }
     },
-    [user, config, products, onSyncDashboardData]
+    [user, onSyncDashboardData]
   );
 
   const fetchAdminDashboard = useCallback(async () => {
@@ -321,9 +328,9 @@ export function AdminDashboardView({
       });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
-        if (user && roleInfo) {
+        if (user && roleInfoRef.current) {
           setApiUnavailable(true);
-          await loadFirestoreDashboard(roleInfo);
+          await loadFirestoreDashboard(roleInfoRef.current);
         }
         return;
       }
@@ -376,19 +383,27 @@ export function AdminDashboardView({
           });
       }
     } catch {
-      if (user && roleInfo) {
+      if (user && roleInfoRef.current) {
         setApiUnavailable(true);
-        await loadFirestoreDashboard(roleInfo).catch(() => {});
+        await loadFirestoreDashboard(roleInfoRef.current).catch(() => {});
       }
     }
   }, [
     getAuthBearerToken,
     user,
-    roleInfo,
     loadFirestoreDashboard,
     onSyncDashboardData,
     populateManagerForm,
   ]);
+
+  const fetchAdminDashboardRef = useRef(fetchAdminDashboard);
+  fetchAdminDashboardRef.current = fetchAdminDashboard;
+  const loadFirestoreDashboardRef = useRef(loadFirestoreDashboard);
+  loadFirestoreDashboardRef.current = loadFirestoreDashboard;
+  const onManagerTokenChangeRef = useRef(onManagerTokenChange);
+  onManagerTokenChangeRef.current = onManagerTokenChange;
+  const populateManagerFormRef = useRef(populateManagerForm);
+  populateManagerFormRef.current = populateManagerForm;
 
   // Verify user role against /api/admin/me, with direct Firebase/Firestore fallback for static hosting
   useEffect(() => {
@@ -455,7 +470,11 @@ export function AdminDashboardView({
       setCheckingRole(true);
       setRoleDeniedEmail(null);
       try {
-        const idToken = await getAuthBearerToken();
+        const idToken = managerToken
+          ? managerToken
+          : user
+            ? await user.getIdToken()
+            : null;
         if (!idToken) {
           setRoleInfo(null);
           return;
@@ -469,7 +488,7 @@ export function AdminDashboardView({
           if (res.status === 401 || res.status === 403) {
             setRoleInfo(null);
             if (managerToken) {
-              onManagerTokenChange?.(null);
+              onManagerTokenChangeRef.current?.(null);
               setAuthError('La sesión del gerente expiró o fue desactivada. Inicia sesión nuevamente.');
             } else {
               setRoleDeniedEmail(user?.email || 'Cuenta actual');
@@ -486,9 +505,9 @@ export function AdminDashboardView({
               setAuthError(null);
               setRoleInfo(fsRole);
               if (fsRole.role === 'manager' && fsRole.manager) {
-                populateManagerForm(fsRole.manager);
+                populateManagerFormRef.current(fsRole.manager);
               }
-              await loadFirestoreDashboard(fsRole);
+              await loadFirestoreDashboardRef.current(fsRole);
               return;
             }
             setRoleInfo(null);
@@ -498,7 +517,7 @@ export function AdminDashboardView({
 
           setRoleInfo(null);
           if (managerToken) {
-            onManagerTokenChange?.(null);
+            onManagerTokenChangeRef.current?.(null);
           }
           setAuthError(
             'El acceso por usuario/clave requiere el servidor Node/Express activo.'
@@ -511,9 +530,9 @@ export function AdminDashboardView({
         setAuthError(null);
         setRoleInfo(info);
         if (info.role === 'manager' && info.manager) {
-          populateManagerForm(info.manager);
+          populateManagerFormRef.current(info.manager);
         }
-        await fetchAdminDashboard();
+        await fetchAdminDashboardRef.current();
       } catch {
         if (!cancelled) {
           if (user && !managerToken) {
@@ -523,9 +542,9 @@ export function AdminDashboardView({
               setAuthError(null);
               setRoleInfo(fsRole);
               if (fsRole.role === 'manager' && fsRole.manager) {
-                populateManagerForm(fsRole.manager);
+                populateManagerFormRef.current(fsRole.manager);
               }
-              await loadFirestoreDashboard(fsRole).catch(() => {});
+              await loadFirestoreDashboardRef.current(fsRole).catch(() => {});
               return;
             }
           }
@@ -543,16 +562,7 @@ export function AdminDashboardView({
     return () => {
       cancelled = true;
     };
-  }, [
-    authReady,
-    user,
-    managerToken,
-    getAuthBearerToken,
-    onManagerTokenChange,
-    fetchAdminDashboard,
-    loadFirestoreDashboard,
-    populateManagerForm,
-  ]);
+  }, [authReady, user, managerToken]);
 
   // Keep selectedOrder synced with live WebSocket updates
   useEffect(() => {
@@ -1153,6 +1163,11 @@ export function AdminDashboardView({
       }
 
       if (!createdProduct) {
+        const trimmedImg = newProdImg.trim();
+        if (trimmedImg && !trimmedImg.startsWith('/') && !trimmedImg.startsWith('https://')) {
+          setActionBanner('La imagen debe ser una URL HTTPS válida o una fotografía del catálogo.');
+          return;
+        }
         const now = new Date().toISOString();
         createdProduct = {
           id: `prod-${crypto.randomUUID().slice(0, 8)}`,
@@ -1161,7 +1176,7 @@ export function AdminDashboardView({
           category: newProdCategory.trim() || 'Catálogo',
           priceCents,
           currency: config.currency,
-          imageUrl: newProdImg.trim() || IMAGE_PRESETS[0].url,
+          imageUrl: trimmedImg || IMAGE_PRESETS[0].url,
           stock: Math.max(0, Math.floor(Number(newProdStock) || 0)),
           active: true,
           createdAt: now,
