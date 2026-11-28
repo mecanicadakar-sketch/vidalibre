@@ -10,6 +10,8 @@ import {
 } from 'firebase/firestore';
 import {
   Bell,
+  BellOff,
+  BellRing,
   Building2,
   Check,
   CheckCircle2,
@@ -30,6 +32,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Trash2,
   Upload,
   UserPlus,
@@ -63,7 +66,14 @@ import {
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
 } from '../lib/format.ts';
-import { enablePushNotifications } from '../lib/realtime.ts';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushSubscriptionStatus,
+  sendAdminTestPush,
+  syncExistingAdminPushSubscription,
+  type PushSystemStatus,
+} from '../lib/realtime.ts';
 import {
   deleteManagerFromFirestore,
   deleteProductFromFirestore,
@@ -175,6 +185,17 @@ export function AdminDashboardView({
   const [statusNote, setStatusNote] = useState('');
   const [updatingOrder, setUpdatingOrder] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PushSystemStatus | null>(null);
+  const [pushModalOpen, setPushModalOpen] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState<{
+    type: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<{
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+  } | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -550,6 +571,20 @@ export function AdminDashboardView({
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok || !contentType.includes('application/json')) {
           if (res.status === 401 || res.status === 403) {
+            if (user && !managerToken) {
+              const fsRole = await resolveViaFirestore();
+              if (cancelled) return;
+              if (fsRole) {
+                setApiUnavailable(true);
+                setAuthError(null);
+                setRoleInfo(fsRole);
+                if (fsRole.role === 'manager' && fsRole.manager) {
+                  populateManagerFormRef.current(fsRole.manager);
+                }
+                await loadFirestoreDashboardRef.current(fsRole);
+                return;
+              }
+            }
             setRoleInfo(null);
             if (managerToken) {
               onManagerTokenChangeRef.current?.(null);
@@ -755,18 +790,167 @@ export function AdminDashboardView({
     }
   }
 
+  const computeIsPushActive = useCallback((status: PushSystemStatus): boolean => {
+    if (status.permission !== 'granted' || !status.swRegistered) return false;
+    if (status.backendAvailable) {
+      return status.hasBrowserSubscription && status.serverSubscribed !== false;
+    }
+    return true;
+  }, []);
+
+  const refreshAdminPushStatus = useCallback(async () => {
+    const token = await getAuthBearerToken();
+    const status = await getPushSubscriptionStatus({ bearerToken: token });
+    setPushStatus(status);
+    setPushEnabled(computeIsPushActive(status));
+    return status;
+  }, [getAuthBearerToken, computeIsPushActive]);
+
+  useEffect(() => {
+    if (!roleInfo) {
+      setPushStatus(null);
+      setPushEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    const initPushState = async () => {
+      const token = await getAuthBearerToken();
+      if (!token || cancelled) return;
+      const status = await syncExistingAdminPushSubscription(token);
+      if (!cancelled) {
+        setPushStatus(status);
+        setPushEnabled(computeIsPushActive(status));
+      }
+    };
+    void initPushState();
+    return () => {
+      cancelled = true;
+    };
+  }, [roleInfo, apiUnavailable, getAuthBearerToken, computeIsPushActive]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(
+        e as unknown as {
+          prompt: () => Promise<void>;
+          userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+        }
+      );
+    };
+    const handleAppInstalled = () => setDeferredInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
+
+    const swContainer = 'serviceWorker' in navigator ? navigator.serviceWorker : null;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string } | undefined;
+      if (data?.type === 'VIDALIBRE_PUSH_SUBSCRIPTION_CHANGED') {
+        void (async () => {
+          const token = await getAuthBearerToken();
+          if (token) {
+            await enablePushNotifications({ role: 'admin', bearerToken: token });
+            await refreshAdminPushStatus();
+          }
+        })();
+      }
+    };
+    swContainer?.addEventListener('message', handleSwMessage);
+
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+      swContainer?.removeEventListener('message', handleSwMessage);
+    };
+  }, [getAuthBearerToken, refreshAdminPushStatus]);
+
   async function handleEnableAdminPush() {
     const idToken = await getAuthBearerToken();
     if (!idToken) return;
-    const res = await enablePushNotifications({
-      role: 'admin',
-      bearerToken: idToken,
-    });
-    if (res.granted) {
-      setPushEnabled(true);
-      setActionBanner('Notificaciones push activadas para este panel.');
-    } else {
-      setActionBanner(res.error || 'No se pudo activar el permiso push.');
+    setPushBusy(true);
+    setPushFeedback(null);
+    try {
+      const res = await enablePushNotifications({
+        role: 'admin',
+        bearerToken: idToken,
+      });
+      const status = await refreshAdminPushStatus();
+
+      if (res.granted && res.swRegistered && res.pushSubscribed) {
+        const msg =
+          'Service Worker registrado y notificaciones push del sistema activadas para este panel.';
+        setPushEnabled(true);
+        setPushFeedback({ type: 'ok', text: msg });
+        setActionBanner(msg);
+      } else if (res.granted && res.swRegistered && res.backendUnavailable) {
+        const msg =
+          'Service Worker registrado y permiso concedido para alertas locales. Para notificaciones push en segundo plano se requiere el servidor Node/Express activo.';
+        setPushEnabled(computeIsPushActive(status));
+        setPushFeedback({ type: 'ok', text: msg });
+        setActionBanner(msg);
+      } else {
+        const errMsg =
+          res.error || 'No se pudo completar la suscripción push en este navegador.';
+        setPushFeedback({ type: 'error', text: errMsg });
+        setActionBanner(errMsg);
+        setPushModalOpen(true);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleDisableAdminPush() {
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
+    setPushBusy(true);
+    setPushFeedback(null);
+    try {
+      const res = await disablePushNotifications({
+        role: 'admin',
+        bearerToken: idToken,
+      });
+      await refreshAdminPushStatus();
+      if (res.ok) {
+        const msg = 'Notificaciones push desactivadas en este dispositivo.';
+        setPushEnabled(false);
+        setPushFeedback({ type: 'ok', text: msg });
+        setActionBanner(msg);
+      } else {
+        setPushFeedback({
+          type: 'error',
+          text: res.error || 'No se pudo desactivar la suscripción.',
+        });
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleTestAdminPush() {
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
+    setPushBusy(true);
+    setPushFeedback(null);
+    try {
+      const res = await sendAdminTestPush(idToken);
+      setPushFeedback({
+        type: res.ok ? 'ok' : 'error',
+        text: res.message,
+      });
+      setActionBanner(res.message);
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleInstallAdminPwa() {
+    if (!deferredInstallPrompt) return;
+    await deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setDeferredInstallPrompt(null);
     }
   }
 
@@ -977,70 +1161,33 @@ export function AdminDashboardView({
     }
   }
 
-  async function syncManagerToFirestore(mgr: Manager, isNew: boolean) {
+  async function syncManagerToFirestore(mgr: Manager, _isNew: boolean) {
     if (!user) return;
+    if (isSuperAdmin) {
+      await syncManagerToFirestoreDoc(mgr);
+      return;
+    }
     try {
-      const cleanStrictPhone = mgr.whatsappNumber.replace(/[^0-9+\-\s]/g, '').trim().slice(0, 24);
-      const payload: Record<string, unknown> = {
-        id: mgr.id,
-        managerName: mgr.managerName.trim().slice(0, 120),
-        companyName: mgr.companyName.trim().slice(0, 120),
-        whatsappNumber: cleanStrictPhone.length >= 7 ? cleanStrictPhone : '+595975635770',
-        active: mgr.active,
-        updatedAt: serverTimestamp(),
-      };
-      const cleanUsername = mgr.username?.trim().toLowerCase().slice(0, 40);
-      if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
-        payload.username = cleanUsername;
-      }
-      if (mgr.ownerEmail && mgr.ownerEmail.trim()) {
-        payload.ownerEmail = mgr.ownerEmail.trim().toLowerCase().slice(0, 254);
-      }
-      if (mgr.companyRuc) payload.companyRuc = mgr.companyRuc.trim().slice(0, 32);
-      if (mgr.logoUrl !== undefined) payload.logoUrl = mgr.logoUrl ? mgr.logoUrl.trim().slice(0, 500) : '';
-      if (mgr.paymentAlias) payload.paymentAlias = mgr.paymentAlias.trim().slice(0, 120);
-      if (mgr.bankName) payload.bankName = mgr.bankName.trim().slice(0, 80);
-      if (mgr.bankAccountNumber) payload.bankAccountNumber = mgr.bankAccountNumber.trim().slice(0, 60);
-      if (mgr.bankAccountHolder) payload.bankAccountHolder = mgr.bankAccountHolder.trim().slice(0, 120);
-
       const docRef = doc(db, 'managers', mgr.id);
-      if (isSuperAdmin) {
-        if (isNew) {
-          await setDoc(docRef, {
-            ...payload,
-            createdAt: serverTimestamp(),
-          });
-        } else {
-          const snap = await getDoc(docRef);
-          if (snap.exists()) {
-            await updateDoc(docRef, payload);
-          } else {
-            await setDoc(docRef, {
-              ...payload,
-              createdAt: serverTimestamp(),
-            });
-          }
-        }
-      } else {
-        const snap = await getDoc(docRef);
-        if (snap.exists()) {
-          await updateDoc(docRef, {
-            managerName: mgr.managerName,
-            companyName: mgr.companyName,
-            whatsappNumber: mgr.whatsappNumber,
-            ...(mgr.companyRuc !== undefined ? { companyRuc: mgr.companyRuc || '' } : {}),
-            ...(mgr.logoUrl !== undefined ? { logoUrl: mgr.logoUrl || '' } : {}),
-            ...(mgr.paymentAlias !== undefined ? { paymentAlias: mgr.paymentAlias || '' } : {}),
-            ...(mgr.bankName !== undefined ? { bankName: mgr.bankName || '' } : {}),
-            ...(mgr.bankAccountNumber !== undefined
-              ? { bankAccountNumber: mgr.bankAccountNumber || '' }
-              : {}),
-            ...(mgr.bankAccountHolder !== undefined
-              ? { bankAccountHolder: mgr.bankAccountHolder || '' }
-              : {}),
-            updatedAt: serverTimestamp(),
-          });
-        }
+      const snap = await getDoc(docRef);
+      if (snap.exists()) {
+        const cleanStrictPhone = mgr.whatsappNumber.replace(/[^0-9+\-\s]/g, '').trim().slice(0, 24);
+        await updateDoc(docRef, {
+          managerName: mgr.managerName.trim().slice(0, 120),
+          companyName: mgr.companyName.trim().slice(0, 120),
+          whatsappNumber: cleanStrictPhone.length >= 7 ? cleanStrictPhone : '+595975635770',
+          ...(mgr.companyRuc !== undefined ? { companyRuc: mgr.companyRuc.trim().slice(0, 32) } : {}),
+          ...(mgr.logoUrl !== undefined ? { logoUrl: mgr.logoUrl.trim().slice(0, 500) } : {}),
+          ...(mgr.paymentAlias !== undefined ? { paymentAlias: mgr.paymentAlias.trim().slice(0, 120) } : {}),
+          ...(mgr.bankName !== undefined ? { bankName: mgr.bankName.trim().slice(0, 80) } : {}),
+          ...(mgr.bankAccountNumber !== undefined
+            ? { bankAccountNumber: mgr.bankAccountNumber.trim().slice(0, 60) }
+            : {}),
+          ...(mgr.bankAccountHolder !== undefined
+            ? { bankAccountHolder: mgr.bankAccountHolder.trim().slice(0, 120) }
+            : {}),
+          updatedAt: serverTimestamp(),
+        });
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `managers/${mgr.id}`);
@@ -1185,8 +1332,13 @@ export function AdminDashboardView({
       if (roleInfo) {
         await loadFirestoreDashboard(roleInfo);
       }
-    } catch {
-      setActionBanner('Error al guardar los datos del gerente.');
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : '';
+      setActionBanner(
+        detail.includes('Missing or insufficient permissions')
+          ? 'Firestore rechazó el guardado del gerente (verifica haber iniciado sesión con la cuenta Google de Administrador General).'
+          : 'Error al guardar los datos del gerente.'
+      );
     } finally {
       setSavingManager(false);
     }
@@ -1249,7 +1401,7 @@ export function AdminDashboardView({
         if (res.ok) {
           if (user) {
             try {
-              await deleteDoc(doc(db, 'managers', mgr.id));
+              await deleteManagerFromFirestore(mgr.id, mgr.ownerEmail);
             } catch {
               // Ignore if doc wasn't in Firestore
             }
@@ -1266,7 +1418,7 @@ export function AdminDashboardView({
     }
 
     if (!user) return;
-    await deleteManagerFromFirestore(mgr.id);
+    await deleteManagerFromFirestore(mgr.id, mgr.ownerEmail);
     if (editingManagerId === mgr.id) {
       populateManagerForm(null);
     }
@@ -1948,11 +2100,13 @@ export function AdminDashboardView({
             <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3.5 space-y-2">
               <p>
                 La cuenta actual (<span className="font-mono-num">{roleDeniedEmail}</span>) no está
-                autorizada como Administrador General ni como Gerente activo.
+                autorizada como Administrador General ni como Gerente activo en este entorno.
               </p>
               <p className="text-[11px] text-rose-700">
-                Si eres Gerente, pide al Administrador General que agregue tu correo{' '}
-                <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> en la pestaña Gerentes.
+                Si eres Gerente, pide al Administrador General (
+                <span className="font-mono-num">{ADMIN_EMAIL}</span>) que agregue y guarde tu correo{' '}
+                <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> en la pestaña{' '}
+                <strong>Gerentes</strong> (o presione <strong>Sincronizar con Firestore</strong> si lo cargó en otro sitio).
               </p>
               <button
                 type="button"
@@ -2068,15 +2222,33 @@ export function AdminDashboardView({
 
             <button
               type="button"
-              onClick={handleEnableAdminPush}
-              className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+              disabled={pushBusy}
+              onClick={() => {
+                if (pushEnabled) {
+                  setPushModalOpen(true);
+                  void refreshAdminPushStatus();
+                } else {
+                  void handleEnableAdminPush();
+                }
+              }}
+              className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-60 ${
                 pushEnabled
-                  ? 'border-emerald-800 bg-emerald-50 text-emerald-900'
+                  ? 'border-emerald-800 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
                   : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
               }`}
             >
-              <Bell className="w-3.5 h-3.5 shrink-0" />
-              <span>{pushEnabled ? 'Push activo' : 'Activar Push'}</span>
+              {pushEnabled ? (
+                <BellRing className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {pushBusy
+                  ? 'Configurando...'
+                  : pushEnabled
+                    ? 'Push activo'
+                    : 'Activar Push'}
+              </span>
             </button>
 
             {onOpenProfilePreferences && user && (
@@ -3903,10 +4075,27 @@ export function AdminDashboardView({
                   <div>
                     <p className="font-medium text-stone-900">Notificaciones Push Web</p>
                     <p className="text-xs text-stone-500">
-                      WebSocket + Service Worker VAPID
+                      {pushStatus?.hasBrowserSubscription
+                        ? `Service Worker activo (${pushStatus.activeSubscriptionsCount || 1} dispositivo suscrito)`
+                        : pushStatus?.swRegistered
+                          ? 'Service Worker registrado · Pendiente de suscripción'
+                          : 'WebSocket + Service Worker VAPID'}
                     </p>
                   </div>
-                  <span className="text-xs font-medium text-emerald-800">Operativo</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPushModalOpen(true);
+                      void refreshAdminPushStatus();
+                    }}
+                    className={`text-xs font-semibold px-3 py-1.5 rounded-lg border transition-colors ${
+                      pushEnabled
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    {pushEnabled ? 'Activo · Gestionar' : 'Configurar'}
+                  </button>
                 </div>
               </div>
             </div>
@@ -4107,6 +4296,182 @@ export function AdminDashboardView({
                 </div>
               );
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* System Push Notifications & Service Worker Modal */}
+      {pushModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-push-modal-title"
+        >
+          <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl border border-stone-200 shadow-xl p-5 sm:p-6 space-y-5 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <BellRing className="w-5 h-5 text-emerald-900" />
+                </div>
+                <div>
+                  <h3 id="admin-push-modal-title" className="text-base font-semibold text-stone-900">
+                    Notificaciones Push del Sistema
+                  </h3>
+                  <p className="text-xs text-stone-500">
+                    Recibe alertas de nuevos pedidos y pagos mediante Service Worker.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPushModalOpen(false)}
+                aria-label="Cerrar panel de notificaciones"
+                className="p-2 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-stone-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-stone-50 border border-stone-200 rounded-xl divide-y divide-stone-200 text-xs">
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <span className="text-stone-600">Service Worker (/sw.js)</span>
+                <span
+                  className={`font-semibold ${
+                    pushStatus?.swRegistered ? 'text-emerald-800' : 'text-amber-700'
+                  }`}
+                >
+                  {pushStatus?.swRegistered ? 'Registrado y listo' : 'Sin registrar'}
+                </span>
+              </div>
+
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <span className="text-stone-600">Permiso del navegador</span>
+                <span
+                  className={`font-semibold ${
+                    pushStatus?.permission === 'granted'
+                      ? 'text-emerald-800'
+                      : pushStatus?.permission === 'denied'
+                        ? 'text-rose-700'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  {pushStatus?.permission === 'granted'
+                    ? 'Concedido'
+                    : pushStatus?.permission === 'denied'
+                      ? 'Bloqueado'
+                      : pushStatus?.permission === 'unsupported'
+                        ? 'No compatible'
+                        : 'Pendiente'}
+                </span>
+              </div>
+
+              <div className="px-4 py-3 flex items-center justify-between gap-3">
+                <span className="text-stone-600">Suscripción en este dispositivo</span>
+                <span
+                  className={`font-semibold ${
+                    pushStatus?.hasBrowserSubscription && pushStatus?.serverSubscribed !== false
+                      ? 'text-emerald-800'
+                      : 'text-stone-700'
+                  }`}
+                >
+                  {pushStatus?.hasBrowserSubscription && pushStatus?.serverSubscribed
+                    ? `Activa (${pushStatus.activeSubscriptionsCount} dispositivo${pushStatus.activeSubscriptionsCount === 1 ? '' : 's'})`
+                    : pushStatus?.hasBrowserSubscription
+                      ? 'Activa en navegador'
+                      : pushStatus?.permission === 'granted' && !pushStatus?.backendAvailable
+                        ? 'Solo alertas locales'
+                        : 'No suscrito'}
+                </span>
+              </div>
+            </div>
+
+            {pushStatus?.needsStandaloneOnIOS && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900 flex items-start gap-2.5">
+                <Smartphone className="w-4 h-4 shrink-0 mt-0.5 text-amber-800" />
+                <p>
+                  En iPhone o iPad, Safari requiere instalar la app primero: pulsa{' '}
+                  <strong>Compartir</strong> y elige <strong>Agregar a pantalla de inicio</strong>{' '}
+                  para activar notificaciones push del sistema.
+                </p>
+              </div>
+            )}
+
+            {pushStatus?.permission === 'denied' && (
+              <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 text-xs text-rose-800">
+                Las notificaciones están bloqueadas para este sitio. Haz clic en el ícono de
+                candado o ajustes en la barra de direcciones, cambia <strong>Notificaciones</strong>{' '}
+                a <strong>Permitir</strong> y vuelve a intentarlo.
+              </div>
+            )}
+
+            {pushFeedback && (
+              <div
+                className={`text-xs rounded-xl px-3.5 py-2.5 border flex items-start gap-2 ${
+                  pushFeedback.type === 'ok'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {pushFeedback.type === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+                )}
+                <span>{pushFeedback.text}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={() => void handleEnableAdminPush()}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <BellRing className="w-4 h-4" />
+                {pushBusy
+                  ? 'Procesando suscripción...'
+                  : pushStatus?.hasBrowserSubscription
+                    ? 'Re-sincronizar suscripción push'
+                    : 'Activar notificaciones push'}
+              </button>
+
+              {pushStatus?.permission === 'granted' && (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={() => void handleTestAdminPush()}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  <Send className="w-4 h-4" />
+                  Enviar notificación de prueba
+                </button>
+              )}
+
+              {deferredInstallPrompt && (
+                <button
+                  type="button"
+                  onClick={() => void handleInstallAdminPwa()}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-stone-800 bg-white border border-stone-300 rounded-xl hover:bg-stone-50"
+                >
+                  <Smartphone className="w-4 h-4" />
+                  Instalar app en este dispositivo
+                </button>
+              )}
+
+              {(pushStatus?.hasBrowserSubscription || pushStatus?.serverSubscribed) && (
+                <button
+                  type="button"
+                  disabled={pushBusy}
+                  onClick={() => void handleDisableAdminPush()}
+                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-rose-700 bg-white border border-rose-200 rounded-xl hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <BellOff className="w-3.5 h-3.5" />
+                  Desactivar push en este dispositivo
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

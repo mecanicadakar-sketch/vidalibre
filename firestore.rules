@@ -88,6 +88,27 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidManagerAccess(data) {
+      return data.keys().hasAll(['id', 'managerId', 'ownerEmail', 'managerName', 'companyName', 'whatsappNumber', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.managerId)
+        && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')))
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
+        && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
+        && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
+        && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
+        && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'name', 'description', 'category', 'priceCents', 'currency', 'imageUrl', 'stock', 'active', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'name', 'description', 'category', 'priceCents', 'currency', 'imageUrl', 'stock', 'active', 'sku', 'createdAt', 'updatedAt'])
@@ -246,6 +267,24 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();
+    }
+
+    // 6c. Direct Email-Hash Manager Access Lookup (Zero-Index Single-Doc Get)
+    match /managerAccess/{emailHash} {
+      allow get: if isValidId(emailHash) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail == request.auth.token.email));
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(emailHash)
+        && isAdmin()
+        && isValidManagerAccess(incoming())
+        && incoming().id == emailHash
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(emailHash)
+        && isAdmin()
+        && isValidManagerAccess(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'updatedAt']);
+      allow delete: if isValidId(emailHash) && isAdmin();
     }
 
     // 7. Product Catalog (Authenticated Users Read, Admin Write)

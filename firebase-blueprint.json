@@ -425,6 +425,82 @@
         }
       },
       "required": ["clientCode", "ownerUid", "customerName", "customerPhone", "ruc", "createdAt", "updatedAt"]
+    },
+    "ManagerAccess": {
+      "title": "ManagerAccess",
+      "description": "Direct lookup record keyed by lowercase email SHA-256 hash enabling index-free manager login verification.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-z0-9._\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "managerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "companyName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "companyRuc": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 24,
+          "pattern": "^[0-9+\\-\\s]+$"
+        },
+        "paymentAlias": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "bankName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "bankAccountNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "bankAccountHolder": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "managerId", "ownerEmail", "managerName", "companyName", "whatsappNumber", "active", "updatedAt"]
     }
   },
   "firestore": {
@@ -439,6 +515,10 @@
     "/managers/{managerId}": {
       "schema": { "$ref": "#/entities/Manager" },
       "description": "Sales managers with company data, WhatsApp number, and collection details."
+    },
+    "/managerAccess/{emailHash}": {
+      "schema": { "$ref": "#/entities/ManagerAccess" },
+      "description": "Direct email-hash lookup records for manager Google Sign-In authorization."
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },

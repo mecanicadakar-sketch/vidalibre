@@ -123,6 +123,73 @@ export async function syncProductToFirestore(product: Product): Promise<void> {
   }
 }
 
+export async function hashEmailKey(email: string): Promise<string> {
+  const clean = email.trim().toLowerCase();
+  const bytes = new TextEncoder().encode(clean);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function syncManagerAccessRecord(manager: Manager): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const cleanEmail = manager.ownerEmail?.trim().toLowerCase().slice(0, 254);
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return;
+
+  const emailHash = await hashEmailKey(cleanEmail);
+  const docRef = doc(db, 'managerAccess', emailHash);
+  const payload: Record<string, unknown> = {
+    id: emailHash,
+    managerId: sanitizeId(manager.id),
+    ownerEmail: cleanEmail,
+    managerName: ensureMinLen(manager.managerName, 2, 120, 'Gerente'),
+    companyName: ensureMinLen(manager.companyName, 2, 120, 'Sucursal'),
+    whatsappNumber: sanitizeStrictPhone(manager.whatsappNumber, '+595975635770'),
+    active: Boolean(manager.active),
+    updatedAt: serverTimestamp(),
+  };
+  const cleanUsername = manager.username?.trim().toLowerCase().slice(0, 40);
+  if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+    payload.username = cleanUsername;
+  }
+  if (manager.companyRuc) payload.companyRuc = manager.companyRuc.trim().slice(0, 32);
+  if (manager.logoUrl !== undefined) {
+    payload.logoUrl = manager.logoUrl ? manager.logoUrl.trim().slice(0, 500) : '';
+  }
+  if (manager.paymentAlias) payload.paymentAlias = manager.paymentAlias.trim().slice(0, 120);
+  if (manager.bankName) payload.bankName = manager.bankName.trim().slice(0, 80);
+  if (manager.bankAccountNumber) {
+    payload.bankAccountNumber = manager.bankAccountNumber.trim().slice(0, 60);
+  }
+  if (manager.bankAccountHolder) {
+    payload.bankAccountHolder = manager.bankAccountHolder.trim().slice(0, 120);
+  }
+
+  try {
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      await updateDoc(docRef, payload);
+    } else {
+      await setDoc(docRef, payload);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `managerAccess/${emailHash}`);
+  }
+}
+
+export async function deleteManagerAccessRecord(email: string): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return;
+  try {
+    const emailHash = await hashEmailKey(cleanEmail);
+    await deleteDoc(doc(db, 'managerAccess', emailHash));
+  } catch {
+    // Non-fatal if record does not exist
+  }
+}
+
 export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void> {
   if (!hasVerifiedSession()) return;
   const docId = sanitizeId(manager.id);
@@ -138,8 +205,9 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
     baseFields.username = cleanUsername;
   }
-  if (manager.ownerEmail && manager.ownerEmail.trim()) {
-    baseFields.ownerEmail = manager.ownerEmail.trim().toLowerCase().slice(0, 254);
+  const cleanOwnerEmail = manager.ownerEmail?.trim().toLowerCase().slice(0, 254);
+  if (cleanOwnerEmail) {
+    baseFields.ownerEmail = cleanOwnerEmail;
   }
   if (manager.companyRuc) baseFields.companyRuc = manager.companyRuc.trim().slice(0, 32);
   if (manager.logoUrl !== undefined) {
@@ -150,9 +218,14 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   if (manager.bankAccountNumber) baseFields.bankAccountNumber = manager.bankAccountNumber.trim().slice(0, 60);
   if (manager.bankAccountHolder) baseFields.bankAccountHolder = manager.bankAccountHolder.trim().slice(0, 120);
 
+  let previousEmail: string | undefined;
   try {
     const snap = await getDoc(docRef);
     if (snap.exists()) {
+      const existingData = snap.data();
+      if (typeof existingData.ownerEmail === 'string') {
+        previousEmail = existingData.ownerEmail.trim().toLowerCase();
+      }
       await updateDoc(docRef, baseFields);
     } else {
       await setDoc(docRef, {
@@ -163,6 +236,17 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `managers/${docId}`);
+  }
+
+  if (previousEmail && previousEmail !== cleanOwnerEmail) {
+    await deleteManagerAccessRecord(previousEmail);
+  }
+  if (cleanOwnerEmail) {
+    await syncManagerAccessRecord({
+      ...manager,
+      id: docId,
+      ownerEmail: cleanOwnerEmail,
+    });
   }
 }
 
@@ -379,6 +463,37 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
 export async function findFirestoreManagerByEmail(email: string): Promise<Manager | null> {
   const cleanEmail = email.trim().toLowerCase();
   if (!cleanEmail) return null;
+
+  // 1. Direct single-document lookup by SHA-256 email hash (works without list indexes)
+  try {
+    const emailHash = await hashEmailKey(cleanEmail);
+    const accessSnap = await getDoc(doc(db, 'managerAccess', emailHash));
+    if (accessSnap.exists()) {
+      const d = accessSnap.data();
+      if (d.active === false) return null;
+      return {
+        id: String(d.managerId || d.id),
+        username: typeof d.username === 'string' ? d.username : undefined,
+        ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
+        managerName: String(d.managerName || 'Gerente'),
+        companyName: String(d.companyName || 'Sucursal'),
+        companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+        logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
+        whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+        paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+        bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+        bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+        bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+        active: Boolean(d.active),
+        createdAt: timestampToIso(d.updatedAt),
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+    }
+  } catch {
+    // Non-existent doc denies read to non-admin by design; fall back to managers query
+  }
+
+  // 2. Legacy /managers query fallback
   try {
     const q = query(collection(db, 'managers'), where('ownerEmail', '==', cleanEmail));
     const snap = await getDocs(q);
@@ -405,7 +520,8 @@ export async function findFirestoreManagerByEmail(email: string): Promise<Manage
       }
     }
     return null;
-  } catch {
+  } catch (err) {
+    console.warn('Firestore manager lookup error:', err);
     return null;
   }
 }
@@ -458,10 +574,22 @@ export async function deleteProductFromFirestore(productId: string): Promise<voi
   }
 }
 
-export async function deleteManagerFromFirestore(managerId: string): Promise<void> {
+export async function deleteManagerFromFirestore(
+  managerId: string,
+  ownerEmail?: string
+): Promise<void> {
   if (!hasVerifiedSession()) return;
   const docId = sanitizeId(managerId);
   try {
+    if (ownerEmail) {
+      await deleteManagerAccessRecord(ownerEmail);
+    } else {
+      const snap = await getDoc(doc(db, 'managers', docId));
+      const existingEmail = snap.exists() ? snap.data().ownerEmail : undefined;
+      if (typeof existingEmail === 'string' && existingEmail.trim()) {
+        await deleteManagerAccessRecord(existingEmail);
+      }
+    }
     await deleteDoc(doc(db, 'managers', docId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `managers/${docId}`);

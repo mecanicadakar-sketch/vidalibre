@@ -60,6 +60,7 @@ interface StoredPushSubscription {
   orderId?: string;
   subscription: webpush.PushSubscription;
   createdAt: string;
+  updatedAt?: string;
 }
 
 interface StoredWhatsAppCloudCredentials {
@@ -73,6 +74,7 @@ interface StoredWhatsAppCloudCredentials {
 interface PersistedStore {
   config: StoreConfig;
   whatsappCloud?: StoredWhatsAppCloudCredentials;
+  vapidKeys?: { publicKey: string; privateKey: string };
   managers: StoredManager[];
   products: Product[];
   orders: StoredOrder[];
@@ -107,19 +109,9 @@ const adminAuth = initFirebaseAdminAuth();
 const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
 const stripeClient = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
 
-// VAPID keys for Web Push
+// VAPID keys are resolved after loading persisted store so subscriptions survive restarts
 const envVapidPublic = (process.env.VAPID_PUBLIC_KEY || '').trim();
 const envVapidPrivate = (process.env.VAPID_PRIVATE_KEY || '').trim();
-const vapidKeys =
-  envVapidPublic && envVapidPrivate
-    ? { publicKey: envVapidPublic, privateKey: envVapidPrivate }
-    : webpush.generateVAPIDKeys();
-
-webpush.setVapidDetails(
-  process.env.VAPID_SUBJECT || `mailto:${ADMIN_BOOTSTRAP_EMAIL}`,
-  vapidKeys.publicKey,
-  vapidKeys.privateKey
-);
 
 const STATUS_LABELS: Record<OrderStatus, string> = {
   pending_payment: 'Pendiente de pago',
@@ -342,9 +334,22 @@ function loadStore(): PersistedStore {
           }
         : undefined;
 
+    const loadedVapid =
+      parsed.vapidKeys &&
+      typeof parsed.vapidKeys.publicKey === 'string' &&
+      typeof parsed.vapidKeys.privateKey === 'string' &&
+      parsed.vapidKeys.publicKey.trim() &&
+      parsed.vapidKeys.privateKey.trim()
+        ? {
+            publicKey: parsed.vapidKeys.publicKey.trim(),
+            privateKey: parsed.vapidKeys.privateKey.trim(),
+          }
+        : undefined;
+
     const loaded: PersistedStore = {
       config: loadedConfig,
       whatsappCloud: loadedWhatsappCloud,
+      vapidKeys: loadedVapid,
       managers: Array.isArray(parsed.managers) ? parsed.managers : [],
       products:
         Array.isArray(parsed.products) && parsed.products.length > 0
@@ -382,6 +387,26 @@ function saveStore() {
     console.error('Error saving store:', err);
   }
 }
+
+function resolveVapidKeys(): { publicKey: string; privateKey: string } {
+  if (envVapidPublic && envVapidPrivate) {
+    return { publicKey: envVapidPublic, privateKey: envVapidPrivate };
+  }
+  if (store.vapidKeys?.publicKey && store.vapidKeys?.privateKey) {
+    return store.vapidKeys;
+  }
+  const generated = webpush.generateVAPIDKeys();
+  store.vapidKeys = generated;
+  saveStore();
+  return generated;
+}
+
+const vapidKeys = resolveVapidKeys();
+webpush.setVapidDetails(
+  process.env.VAPID_SUBJECT || `mailto:${ADMIN_BOOTSTRAP_EMAIL}`,
+  vapidKeys.publicKey,
+  vapidKeys.privateKey
+);
 
 function sanitizeOrderForClient(order: StoredOrder): Order {
   const { accessToken: _omit, ...publicFields } = order;
@@ -1169,7 +1194,7 @@ async function dispatchPushNotification(params: {
   }
 
   // 2. Web Push (Service Worker) for backgrounded tabs / desktop OS notifications
-  const matchingSubs = store.pushSubscriptions.filter((sub) => {
+  const rawMatchingSubs = store.pushSubscriptions.filter((sub) => {
     if (params.role === 'admin') {
       return (
         (sub.role === 'admin' && (!sub.managerId || sub.managerId === params.managerId)) ||
@@ -1182,6 +1207,14 @@ async function dispatchPushNotification(params: {
     );
   });
 
+  const seenEndpoints = new Set<string>();
+  const matchingSubs = rawMatchingSubs.filter((sub) => {
+    const ep = sub.subscription?.endpoint;
+    if (!ep || seenEndpoints.has(ep)) return false;
+    seenEndpoints.add(ep);
+    return true;
+  });
+
   const staleIds: string[] = [];
   await Promise.all(
     matchingSubs.map(async (sub) => {
@@ -1192,7 +1225,7 @@ async function dispatchPushNotification(params: {
             title: params.title,
             body: params.body,
             url: params.url,
-            tag: params.orderId || 'mercadia-admin',
+            tag: params.orderId || 'vidalibre-admin',
           })
         );
       } catch (err: unknown) {
@@ -1238,6 +1271,13 @@ function transitionOrderStatus(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Ensure Service Worker script is never aggressively cached by browser/proxies
+  app.use('/sw.js', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    next();
+  });
 
   // Stripe Webhook requires raw body BEFORE express.json()
   app.post(
@@ -1441,7 +1481,7 @@ async function startServer() {
     res.json({ publicKey: vapidKeys.publicKey });
   });
 
-  // Subscribe browser to Web Push (verified Admin, verified User, OR verified Order Access Token)
+  // Subscribe browser to Web Push (verified Admin/Manager, verified User, OR verified Order Access Token)
   app.post('/api/push/subscribe', async (req: Request, res: Response) => {
     const body = req.body as {
       role?: 'admin' | 'customer' | 'user';
@@ -1450,10 +1490,39 @@ async function startServer() {
       subscription?: webpush.PushSubscription;
     };
 
-    if (!body.subscription || !body.subscription.endpoint) {
-      res.status(400).json({ error: 'Suscripción push inválida.' });
+    const rawSub = body.subscription;
+    if (
+      !rawSub ||
+      typeof rawSub.endpoint !== 'string' ||
+      !rawSub.keys ||
+      typeof rawSub.keys.p256dh !== 'string' ||
+      typeof rawSub.keys.auth !== 'string'
+    ) {
+      res.status(400).json({ error: 'Suscripción push inválida o incompleta.' });
       return;
     }
+
+    let endpointUrl: URL;
+    try {
+      endpointUrl = new URL(rawSub.endpoint.trim());
+    } catch {
+      res.status(400).json({ error: 'Endpoint de suscripción push inválido.' });
+      return;
+    }
+    if (endpointUrl.protocol !== 'https:') {
+      res.status(400).json({ error: 'El endpoint de suscripción push debe usar HTTPS.' });
+      return;
+    }
+
+    const cleanSubscription: webpush.PushSubscription = {
+      endpoint: endpointUrl.toString(),
+      expirationTime:
+        typeof rawSub.expirationTime === 'number' ? rawSub.expirationTime : null,
+      keys: {
+        p256dh: rawSub.keys.p256dh.trim(),
+        auth: rawSub.keys.auth.trim(),
+      },
+    };
 
     let subManagerId: string | undefined;
     let subUid: string | undefined;
@@ -1483,28 +1552,229 @@ async function startServer() {
       return;
     }
 
-    const exists = store.pushSubscriptions.some(
+    const now = new Date().toISOString();
+    const existingIndex = store.pushSubscriptions.findIndex(
       (s) =>
-        s.subscription.endpoint === body.subscription!.endpoint &&
+        s.subscription.endpoint === cleanSubscription.endpoint &&
         s.role === body.role &&
         s.uid === subUid &&
         s.managerId === subManagerId &&
         s.orderId === body.orderId
     );
-    if (!exists) {
+    if (existingIndex >= 0) {
+      store.pushSubscriptions[existingIndex] = {
+        ...store.pushSubscriptions[existingIndex],
+        subscription: cleanSubscription,
+        updatedAt: now,
+      };
+    } else {
       store.pushSubscriptions.push({
         id: `push_${crypto.randomUUID()}`,
         role: body.role,
         uid: subUid,
         managerId: subManagerId,
         orderId: body.orderId,
-        subscription: body.subscription,
-        createdAt: new Date().toISOString(),
+        subscription: cleanSubscription,
+        createdAt: now,
+        updatedAt: now,
       });
+    }
+    saveStore();
+
+    const activeCount =
+      body.role === 'admin'
+        ? store.pushSubscriptions.filter(
+            (s) =>
+              s.role === 'admin' &&
+              (subManagerId ? s.managerId === subManagerId : !s.managerId)
+          ).length
+        : 1;
+
+    res.json({ ok: true, activeSubscriptionsCount: activeCount });
+  });
+
+  // Unsubscribe browser from Web Push (scoped strictly to authenticated caller)
+  app.post('/api/push/unsubscribe', async (req: Request, res: Response) => {
+    const body = req.body as {
+      role?: 'admin' | 'customer' | 'user';
+      endpoint?: string;
+      orderId?: string;
+      accessToken?: string;
+    };
+    const targetEndpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+
+    if (body.role === 'admin') {
+      const staff = await verifyStaffBearer(req.headers.authorization);
+      if (!staff || staff.role === 'unauthorized') {
+        res.status(401).json({ error: 'No autorizado.' });
+        return;
+      }
+      const before = store.pushSubscriptions.length;
+      store.pushSubscriptions = store.pushSubscriptions.filter((s) => {
+        if (s.role !== 'admin') return true;
+        const belongsToStaff = staff.manager?.id
+          ? s.managerId === staff.manager.id
+          : !s.managerId && (s.uid === staff.uid || !s.uid);
+        if (!belongsToStaff) return true;
+        if (targetEndpoint && s.subscription.endpoint !== targetEndpoint) return true;
+        return false;
+      });
+      if (store.pushSubscriptions.length !== before) {
+        saveStore();
+      }
+      res.json({ ok: true, removed: before - store.pushSubscriptions.length });
+      return;
+    }
+
+    if (body.role === 'user') {
+      const verified = await verifyAnyUserBearer(req.headers.authorization);
+      if (!verified) {
+        res.status(401).json({ error: 'No autorizado.' });
+        return;
+      }
+      const before = store.pushSubscriptions.length;
+      store.pushSubscriptions = store.pushSubscriptions.filter((s) => {
+        if (s.role !== 'user' || s.uid !== verified.uid) return true;
+        if (targetEndpoint && s.subscription.endpoint !== targetEndpoint) return true;
+        return false;
+      });
+      if (store.pushSubscriptions.length !== before) {
+        saveStore();
+      }
+      res.json({ ok: true, removed: before - store.pushSubscriptions.length });
+      return;
+    }
+
+    if (body.role === 'customer') {
+      const order = store.orders.find((o) => o.id === body.orderId);
+      if (!order || !body.accessToken || !safeTokenEquals(order.accessToken, body.accessToken)) {
+        res.status(403).json({ error: 'Token de pedido inválido.' });
+        return;
+      }
+      const before = store.pushSubscriptions.length;
+      store.pushSubscriptions = store.pushSubscriptions.filter((s) => {
+        if (s.role !== 'customer' || s.orderId !== order.id) return true;
+        if (targetEndpoint && s.subscription.endpoint !== targetEndpoint) return true;
+        return false;
+      });
+      if (store.pushSubscriptions.length !== before) {
+        saveStore();
+      }
+      res.json({ ok: true, removed: before - store.pushSubscriptions.length });
+      return;
+    }
+
+    res.status(400).json({ error: 'Rol inválido.' });
+  });
+
+  // Admin/Manager push subscription diagnostics for the current staff account
+  app.get('/api/admin/push/status', requireStaff, (req: AuthedRequest, res: Response) => {
+    const staff = req.staffUser!;
+    const endpoint = typeof req.query.endpoint === 'string' ? req.query.endpoint.trim() : '';
+    const staffSubs = store.pushSubscriptions.filter((s) => {
+      if (s.role !== 'admin') return false;
+      return staff.manager?.id ? s.managerId === staff.manager.id : !s.managerId;
+    });
+    const currentEndpointSubscribed = endpoint
+      ? staffSubs.some((s) => s.subscription.endpoint === endpoint)
+      : false;
+
+    res.json({
+      vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+      activeSubscriptionsCount: staffSubs.length,
+      currentEndpointSubscribed,
+    });
+  });
+
+  // Send a test system push notification to the authenticated admin/manager devices
+  app.post('/api/admin/push/test', requireStaff, async (req: AuthedRequest, res: Response) => {
+    const staff = req.staffUser!;
+    const body = req.body as { endpoint?: string };
+    const preferredEndpoint = typeof body?.endpoint === 'string' ? body.endpoint.trim() : '';
+
+    const staffSubs = store.pushSubscriptions.filter((s) => {
+      if (s.role !== 'admin') return false;
+      return staff.manager?.id ? s.managerId === staff.manager.id : !s.managerId;
+    });
+
+    const targets = preferredEndpoint
+      ? staffSubs.filter((s) => s.subscription.endpoint === preferredEndpoint)
+      : staffSubs;
+
+    const effectiveTargets = targets.length > 0 ? targets : staffSubs;
+    const seenEndpoints = new Set<string>();
+    const uniqueTargets = effectiveTargets.filter((sub) => {
+      const ep = sub.subscription?.endpoint;
+      if (!ep || seenEndpoints.has(ep)) return false;
+      seenEndpoints.add(ep);
+      return true;
+    });
+
+    const title = `Notificación de prueba · ${store.config.storeName}`;
+    const messageBody = staff.manager
+      ? `Alertas push del sistema activas para ${staff.manager.companyName}.`
+      : 'Las notificaciones push del sistema están operativas en este dispositivo.';
+
+    const notification: RealtimeNotification = {
+      id: `notif_${crypto.randomUUID()}`,
+      title,
+      body: messageBody,
+      managerId: staff.manager?.id,
+      role: 'admin',
+      timestamp: new Date().toISOString(),
+      read: false,
+    };
+
+    broadcastEvent(
+      { role: 'admin', managerId: staff.manager?.id },
+      'notification:push',
+      notification
+    );
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const staleIds: string[] = [];
+
+    await Promise.all(
+      uniqueTargets.map(async (sub) => {
+        try {
+          await webpush.sendNotification(
+            sub.subscription,
+            JSON.stringify({
+              title,
+              body: messageBody,
+              url: '/?vista=admin',
+              tag: 'vidalibre-admin-test',
+            })
+          );
+          sentCount += 1;
+        } catch (err: unknown) {
+          failedCount += 1;
+          const statusCode =
+            typeof err === 'object' && err !== null && 'statusCode' in err
+              ? (err as { statusCode?: number }).statusCode
+              : undefined;
+          if (statusCode === 404 || statusCode === 410) {
+            staleIds.push(sub.id);
+          }
+        }
+      })
+    );
+
+    if (staleIds.length > 0) {
+      store.pushSubscriptions = store.pushSubscriptions.filter(
+        (sub) => !staleIds.includes(sub.id)
+      );
       saveStore();
     }
 
-    res.json({ ok: true });
+    res.json({
+      ok: sentCount > 0 || uniqueTargets.length === 0,
+      sentCount,
+      failedCount,
+      staleRemoved: staleIds.length,
+      registeredTargets: uniqueTargets.length,
+    });
   });
 
   // Public store config (with optional ?gerente=<managerId> attribution) & product catalog
