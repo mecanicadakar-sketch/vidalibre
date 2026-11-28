@@ -399,15 +399,6 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
     };
   }
 
-  await syncStoreConfigToFirestore(config);
-
-  let syncedProducts = 0;
-  for (const product of products) {
-    if (!isSameActiveAdmin()) break;
-    await syncProductToFirestore(product);
-    syncedProducts += 1;
-  }
-
   let syncedManagers = 0;
   if (isSameActiveAdmin()) {
     if (managers.length > 0) {
@@ -437,18 +428,43 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
     }
   }
 
+  try {
+    await syncStoreConfigToFirestore(config);
+  } catch (err) {
+    console.warn('No se pudo sincronizar storeConfig:', err);
+  }
+
+  let syncedProducts = 0;
+  for (const product of products) {
+    if (!isSameActiveAdmin()) break;
+    try {
+      await syncProductToFirestore(product);
+      syncedProducts += 1;
+    } catch (err) {
+      console.warn(`No se pudo sincronizar producto ${product.id}:`, err);
+    }
+  }
+
   let syncedOrders = 0;
   for (const order of orders) {
     if (!isSameActiveAdmin()) break;
-    await syncOrderToFirestore(order, adminUid);
-    syncedOrders += 1;
+    try {
+      await syncOrderToFirestore(order, adminUid);
+      syncedOrders += 1;
+    } catch (err) {
+      console.warn(`No se pudo sincronizar pedido ${order.id}:`, err);
+    }
   }
 
   let syncedCustomers = 0;
   for (const customer of customers) {
     if (!isSameActiveAdmin()) break;
-    await syncCustomerToFirestore(customer, adminUid);
-    syncedCustomers += 1;
+    try {
+      await syncCustomerToFirestore(customer, adminUid);
+      syncedCustomers += 1;
+    } catch (err) {
+      console.warn(`No se pudo sincronizar cliente ${customer.clientCode}:`, err);
+    }
   }
 
   return {
@@ -460,9 +476,20 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
   };
 }
 
-export async function findFirestoreManagerByEmail(email: string): Promise<Manager | null> {
+export interface ManagerLookupResult {
+  manager: Manager | null;
+  status: 'found' | 'inactive' | 'not_found' | 'unverified_email' | 'error';
+  detail?: string;
+}
+
+export async function lookupFirestoreManagerByEmail(email: string): Promise<ManagerLookupResult> {
   const cleanEmail = email.trim().toLowerCase();
-  if (!cleanEmail) return null;
+  if (!cleanEmail) return { manager: null, status: 'not_found' };
+  if (auth.currentUser && auth.currentUser.emailVerified === false) {
+    return { manager: null, status: 'unverified_email' };
+  }
+
+  let nonPermissionError: string | undefined;
 
   // 1. Direct single-document lookup by SHA-256 email hash (works without list indexes)
   try {
@@ -470,27 +497,35 @@ export async function findFirestoreManagerByEmail(email: string): Promise<Manage
     const accessSnap = await getDoc(doc(db, 'managerAccess', emailHash));
     if (accessSnap.exists()) {
       const d = accessSnap.data();
-      if (d.active === false) return null;
+      if (d.active === false) {
+        return { manager: null, status: 'inactive' };
+      }
       return {
-        id: String(d.managerId || d.id),
-        username: typeof d.username === 'string' ? d.username : undefined,
-        ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
-        managerName: String(d.managerName || 'Gerente'),
-        companyName: String(d.companyName || 'Sucursal'),
-        companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
-        logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
-        whatsappNumber: String(d.whatsappNumber || '+595975635770'),
-        paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
-        bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
-        bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
-        bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
-        active: Boolean(d.active),
-        createdAt: timestampToIso(d.updatedAt),
-        updatedAt: timestampToIso(d.updatedAt),
+        status: 'found',
+        manager: {
+          id: String(d.managerId || d.id),
+          username: typeof d.username === 'string' ? d.username : undefined,
+          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
+          managerName: String(d.managerName || 'Gerente'),
+          companyName: String(d.companyName || 'Sucursal'),
+          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
+          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+          active: Boolean(d.active),
+          createdAt: timestampToIso(d.updatedAt),
+          updatedAt: timestampToIso(d.updatedAt),
+        },
       };
     }
-  } catch {
-    // Non-existent doc denies read to non-admin by design; fall back to managers query
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.includes('Missing or insufficient permissions') && !msg.includes('permission-denied')) {
+      nonPermissionError = msg;
+    }
   }
 
   // 2. Legacy /managers query fallback
@@ -499,11 +534,15 @@ export async function findFirestoreManagerByEmail(email: string): Promise<Manage
     const snap = await getDocs(q);
     for (const docSnap of snap.docs) {
       const d = docSnap.data();
-      if (d.active !== false) {
-        return {
+      if (d.active === false) {
+        return { manager: null, status: 'inactive' };
+      }
+      return {
+        status: 'found',
+        manager: {
           id: String(d.id || docSnap.id),
           username: typeof d.username === 'string' ? d.username : undefined,
-          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
+          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
           managerName: String(d.managerName || 'Gerente'),
           companyName: String(d.companyName || 'Sucursal'),
           companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
@@ -516,14 +555,23 @@ export async function findFirestoreManagerByEmail(email: string): Promise<Manage
           active: Boolean(d.active),
           createdAt: timestampToIso(d.createdAt),
           updatedAt: timestampToIso(d.updatedAt),
-        };
-      }
+        },
+      };
     }
-    return null;
+    return { manager: null, status: nonPermissionError ? 'error' : 'not_found', detail: nonPermissionError };
   } catch (err) {
-    console.warn('Firestore manager lookup error:', err);
-    return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      manager: null,
+      status: nonPermissionError ? 'error' : 'not_found',
+      detail: nonPermissionError || msg,
+    };
   }
+}
+
+export async function findFirestoreManagerByEmail(email: string): Promise<Manager | null> {
+  const result = await lookupFirestoreManagerByEmail(email);
+  return result.manager;
 }
 
 export async function updateOrderStatusInFirestore(
@@ -665,38 +713,39 @@ export async function loadAdminDashboardFromFirestore(params: {
   }
 
   let loadedManagers: Manager[] = [];
-  try {
-    const mgrSnap = isSuperAdmin
-      ? await getDocs(collection(db, 'managers'))
-      : userEmail
-        ? await getDocs(
-            query(collection(db, 'managers'), where('ownerEmail', '==', userEmail.toLowerCase()))
-          )
-        : null;
-    if (mgrSnap && !mgrSnap.empty) {
-      loadedManagers = mgrSnap.docs.map((docSnap) => {
-        const d = docSnap.data();
-        return {
-          id: String(d.id || docSnap.id),
-          username: typeof d.username === 'string' ? d.username : undefined,
-          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
-          managerName: String(d.managerName || 'Gerente'),
-          companyName: String(d.companyName || 'Sucursal'),
-          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
-          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
-          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
-          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
-          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
-          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
-          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
-          active: d.active !== false,
-          createdAt: timestampToIso(d.createdAt),
-          updatedAt: timestampToIso(d.updatedAt),
-        };
-      });
+  if (isSuperAdmin) {
+    try {
+      const mgrSnap = await getDocs(collection(db, 'managers'));
+      if (!mgrSnap.empty) {
+        loadedManagers = mgrSnap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id || docSnap.id),
+            username: typeof d.username === 'string' ? d.username : undefined,
+            ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
+            managerName: String(d.managerName || 'Gerente'),
+            companyName: String(d.companyName || 'Sucursal'),
+            companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+            logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
+            whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+            paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+            bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+            bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+            bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+            active: d.active !== false,
+            createdAt: timestampToIso(d.createdAt),
+            updatedAt: timestampToIso(d.updatedAt),
+          };
+        });
+      }
+    } catch {
+      loadedManagers = [];
     }
-  } catch {
-    loadedManagers = [];
+  } else if (userEmail) {
+    const directMgr = await findFirestoreManagerByEmail(userEmail);
+    if (directMgr) {
+      loadedManagers = [directMgr];
+    }
   }
 
   const productLookup = new Map<string, Product>(loadedProducts.map((p) => [p.id, p]));

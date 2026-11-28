@@ -77,8 +77,8 @@ import {
 import {
   deleteManagerFromFirestore,
   deleteProductFromFirestore,
-  findFirestoreManagerByEmail,
   loadAdminDashboardFromFirestore,
+  lookupFirestoreManagerByEmail,
   syncAllCatalogCollectionsToFirestore,
   syncManagerToFirestoreDoc,
   syncOrderToFirestore,
@@ -86,6 +86,7 @@ import {
   syncStoreConfigToFirestore,
   updateOrderStatusInFirestore,
   type FirestoreSyncCounts,
+  type ManagerLookupResult,
 } from '../lib/firestoreSync.ts';
 
 interface AdminDashboardViewProps {
@@ -164,6 +165,10 @@ export function AdminDashboardView({
   const [roleInfo, setRoleInfo] = useState<AdminRoleInfo | null>(null);
   const [checkingRole, setCheckingRole] = useState(false);
   const [roleDeniedEmail, setRoleDeniedEmail] = useState<string | null>(null);
+  const [roleDeniedReason, setRoleDeniedReason] = useState<ManagerLookupResult['status'] | null>(
+    null
+  );
+  const [roleRetryTick, setRoleRetryTick] = useState(0);
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [firestoreSyncCounts, setFirestoreSyncCounts] = useState<FirestoreSyncCounts | null>(null);
   const [syncingFirestore, setSyncingFirestore] = useState(false);
@@ -496,14 +501,16 @@ export function AdminDashboardView({
       autoSyncedRef.current = false;
       setRoleInfo(null);
       setRoleDeniedEmail(null);
+      setRoleDeniedReason(null);
       setCheckingRole(false);
       return;
     }
 
     let cancelled = false;
+    let lastLookupReason: ManagerLookupResult['status'] | null = null;
     const resolveViaFirestore = async (): Promise<AdminRoleInfo | null> => {
       if (!user) return null;
-      const emailLower = (user.email || '').toLowerCase();
+      const emailLower = (user.email || '').trim().toLowerCase();
       const isBootstrap = emailLower === ADMIN_EMAIL;
       if (isBootstrap) {
         const adminRef = doc(db, 'admins', user.uid);
@@ -540,12 +547,13 @@ export function AdminDashboardView({
         // Continue to manager check
       }
 
-      const fsManager = await findFirestoreManagerByEmail(emailLower);
-      if (fsManager) {
+      const lookup = await lookupFirestoreManagerByEmail(emailLower);
+      lastLookupReason = lookup.status;
+      if (lookup.manager) {
         return {
           role: 'manager',
-          email: user.email || fsManager.ownerEmail || '',
-          manager: fsManager,
+          email: user.email || lookup.manager.ownerEmail || '',
+          manager: lookup.manager,
         };
       }
       return null;
@@ -554,6 +562,7 @@ export function AdminDashboardView({
     const verifyRole = async () => {
       setCheckingRole(true);
       setRoleDeniedEmail(null);
+      setRoleDeniedReason(null);
       try {
         const idToken = managerToken
           ? managerToken
@@ -591,6 +600,7 @@ export function AdminDashboardView({
               setAuthError('La sesión del gerente expiró o fue desactivada. Inicia sesión nuevamente.');
             } else {
               setRoleDeniedEmail(user?.email || 'Cuenta actual');
+              setRoleDeniedReason(lastLookupReason);
             }
             return;
           }
@@ -611,6 +621,7 @@ export function AdminDashboardView({
             }
             setRoleInfo(null);
             setRoleDeniedEmail(user.email || 'Cuenta actual');
+            setRoleDeniedReason(lastLookupReason);
             return;
           }
 
@@ -661,7 +672,7 @@ export function AdminDashboardView({
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, managerToken]);
+  }, [authReady, user, managerToken, roleRetryTick]);
 
   // Keep selectedOrder synced with live WebSocket updates
   useEffect(() => {
@@ -2103,18 +2114,45 @@ export function AdminDashboardView({
                 autorizada como Administrador General ni como Gerente activo en este entorno.
               </p>
               <p className="text-[11px] text-rose-700">
-                Si eres Gerente, pide al Administrador General (
-                <span className="font-mono-num">{ADMIN_EMAIL}</span>) que agregue y guarde tu correo{' '}
-                <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> en la pestaña{' '}
-                <strong>Gerentes</strong> (o presione <strong>Sincronizar con Firestore</strong> si lo cargó en otro sitio).
+                {roleDeniedReason === 'inactive' ? (
+                  <>
+                    El perfil de gerente asociado a{' '}
+                    <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> figura
+                    como <strong>pausado</strong> en Firestore. Pide al Administrador General (
+                    <span className="font-mono-num">{ADMIN_EMAIL}</span>) que lo active en la
+                    pestaña <strong>Gerentes</strong>.
+                  </>
+                ) : roleDeniedReason === 'unverified_email' ? (
+                  <>
+                    Tu cuenta de Google no reporta el correo como verificado ante Firebase Auth.
+                  </>
+                ) : (
+                  <>
+                    No existe aún un registro activo en Firestore para{' '}
+                    <span className="font-mono-num font-semibold">{roleDeniedEmail}</span>. El
+                    Administrador General (<span className="font-mono-num">{ADMIN_EMAIL}</span>) debe
+                    iniciar sesión en esta versión y guardar tu correo en la pestaña{' '}
+                    <strong>Gerentes</strong> (o presionar <strong>Sincronizar con Firestore</strong>{' '}
+                    en Configuración).
+                  </>
+                )}
               </p>
-              <button
-                type="button"
-                onClick={() => void handleLogout()}
-                className="underline font-medium"
-              >
-                Cerrar sesión e intentar con otra cuenta
-              </button>
+              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setRoleRetryTick((prev) => prev + 1)}
+                  className="underline font-semibold"
+                >
+                  Reintentar verificación
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="underline font-medium"
+                >
+                  Cerrar sesión e intentar con otra cuenta
+                </button>
+              </div>
             </div>
           )}
 

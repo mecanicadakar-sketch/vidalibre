@@ -28,7 +28,7 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedEmail() && request.auth.token.email == 'mecanicadakar@gmail.com';
+      return isVerifiedEmail() && request.auth.token.email.lower() == 'mecanicadakar@gmail.com';
     }
 
     function isAdmin() {
@@ -244,8 +244,8 @@ service cloud.firestore {
 
     // 6b. Managers Collection (General Admin + Self-Managed Profile)
     match /managers/{managerId} {
-      allow get: if isValidId(managerId) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail == request.auth.token.email));
-      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerEmail == request.auth.token.email);
+      allow get: if isValidId(managerId) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail.lower() == request.auth.token.email.lower()));
+      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerEmail.lower() == request.auth.token.email.lower());
       allow create: if isValidId(managerId)
         && isAdmin()
         && isValidManager(incoming())
@@ -260,7 +260,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            existing().ownerEmail == request.auth.token.email
+            existing().ownerEmail.lower() == request.auth.token.email.lower()
             && incoming().ownerEmail == existing().ownerEmail
             && incoming().active == existing().active
             && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
@@ -271,7 +271,7 @@ service cloud.firestore {
 
     // 6c. Direct Email-Hash Manager Access Lookup (Zero-Index Single-Doc Get)
     match /managerAccess/{emailHash} {
-      allow get: if isValidId(emailHash) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail == request.auth.token.email));
+      allow get: if isValidId(emailHash) && (isAdmin() || (isVerifiedEmail() && existing().ownerEmail.lower() == request.auth.token.email.lower()));
       allow list: if isBootstrappedAdmin();
       allow create: if isValidId(emailHash)
         && isAdmin()
