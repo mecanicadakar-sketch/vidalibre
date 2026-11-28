@@ -20,7 +20,10 @@ service cloud.firestore {
     }
 
     function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email is string;
     }
 
     function isValidId(id) {
@@ -41,6 +44,19 @@ service cloud.firestore {
       return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
     }
 
+    function isValidOptionalImageUrl(url) {
+      return url is string
+        && url.size() <= 80000
+        && (url == '' || url.matches('^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$'));
+    }
+
+    function isValidRequiredImageUrl(url) {
+      return url is string
+        && url.size() >= 1
+        && url.size() <= 80000
+        && url.matches('^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$');
+    }
+
     // 3. Entity Validation Blueprints
     function isValidAdminUser(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt'])
@@ -55,7 +71,7 @@ service cloud.firestore {
       return data.keys().hasAll(['storeName', 'whatsappNumber', 'currency', 'updatedAt'])
         && data.keys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
         && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
+        && (!('logoUrl' in data) || isValidOptionalImageUrl(data.logoUrl))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 20
         && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
         && isValidCurrency(data.currency)
@@ -76,7 +92,7 @@ service cloud.firestore {
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
         && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
+        && (!('logoUrl' in data) || isValidOptionalImageUrl(data.logoUrl))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
         && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
         && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
@@ -98,7 +114,7 @@ service cloud.firestore {
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
         && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
+        && (!('logoUrl' in data) || isValidOptionalImageUrl(data.logoUrl))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
         && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
         && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
@@ -118,7 +134,7 @@ service cloud.firestore {
         && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
         && data.priceCents is int && data.priceCents >= 0 && data.priceCents <= 100000000
         && isValidCurrency(data.currency)
-        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500
+        && isValidRequiredImageUrl(data.imageUrl)
         && data.stock is int && data.stock >= 0 && data.stock <= 1000000
         && data.active is bool
         && (!('sku' in data) || (data.sku is string && data.sku.size() <= 40))
@@ -287,13 +303,14 @@ service cloud.firestore {
     // 6c. Direct Email-Hash Manager Access Lookup (Zero-Index Single-Doc Get)
     match /managerAccess/{emailHash} {
       allow get: if isValidId(emailHash) && (
-        isAdmin() || (
+        (
           isVerifiedEmail()
           && resource != null
           && 'ownerEmail' in existing()
           && existing().ownerEmail is string
           && existing().ownerEmail.lower() == request.auth.token.email.lower()
         )
+        || isAdmin()
       );
       allow list: if isBootstrappedAdmin();
       allow create: if isValidId(emailHash)

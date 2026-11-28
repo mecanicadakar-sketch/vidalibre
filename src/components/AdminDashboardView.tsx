@@ -90,6 +90,12 @@ import {
   type ManagerAccessStatus,
   type ManagerLookupResult,
 } from '../lib/firestoreSync.ts';
+import {
+  compressImageFileToDataUrl,
+  isValidSafeImageUrl,
+  prepareProductImageBlob,
+  sanitizeSafeImageUrl,
+} from '../lib/imageUtils.ts';
 
 interface AdminDashboardViewProps {
   user: User | null;
@@ -700,6 +706,12 @@ export function AdminDashboardView({
   const isManager = roleInfo?.role === 'manager';
 
   useEffect(() => {
+    if (roleInfo?.role === 'manager' && (activeTab === 'catalog' || activeTab === 'settings')) {
+      setActiveTab('orders');
+    }
+  }, [roleInfo, activeTab]);
+
+  useEffect(() => {
     onActiveStaffManagerChange?.(roleInfo?.role === 'manager' ? roleInfo.manager : null);
   }, [roleInfo, onActiveStaffManagerChange]);
 
@@ -846,10 +858,14 @@ export function AdminDashboardView({
 
   async function handleLogout() {
     autoSyncedRef.current = false;
+    setActiveTab('orders');
     onManagerTokenChange?.(null);
     setRoleInfo(null);
     setAuthError(null);
     setRoleDeniedEmail(null);
+    setRoleDeniedReason(null);
+    setRoleDeniedDetail(null);
+    populateManagerForm(null);
     if (user) {
       await signOut(auth);
     }
@@ -1242,7 +1258,7 @@ export function AdminDashboardView({
           companyName: mgr.companyName.trim().slice(0, 120),
           whatsappNumber: cleanStrictPhone.length >= 7 ? cleanStrictPhone : '+595975635770',
           ...(mgr.companyRuc !== undefined ? { companyRuc: mgr.companyRuc.trim().slice(0, 32) } : {}),
-          ...(mgr.logoUrl !== undefined ? { logoUrl: mgr.logoUrl.trim().slice(0, 500) } : {}),
+          logoUrl: sanitizeSafeImageUrl(mgr.logoUrl, ''),
           ...(mgr.paymentAlias !== undefined ? { paymentAlias: mgr.paymentAlias.trim().slice(0, 120) } : {}),
           ...(mgr.bankName !== undefined ? { bankName: mgr.bankName.trim().slice(0, 80) } : {}),
           ...(mgr.bankAccountNumber !== undefined
@@ -1352,8 +1368,8 @@ export function AdminDashboardView({
         );
         return;
       }
-      if (normalizedLogo && !normalizedLogo.startsWith('/') && !normalizedLogo.startsWith('https://')) {
-        setActionBanner('El logo debe ser una URL HTTPS válida o una imagen subida al servidor.');
+      if (normalizedLogo && !isValidSafeImageUrl(normalizedLogo, true)) {
+        setActionBanner('El logo debe ser una imagen cargada desde tu dispositivo o una URL HTTPS válida.');
         return;
       }
       const now = new Date().toISOString();
@@ -1539,8 +1555,8 @@ export function AdminDashboardView({
 
       if (!createdProduct) {
         const trimmedImg = newProdImg.trim();
-        if (trimmedImg && !trimmedImg.startsWith('/') && !trimmedImg.startsWith('https://')) {
-          setActionBanner('La imagen debe ser una URL HTTPS válida o una fotografía del catálogo.');
+        if (trimmedImg && !isValidSafeImageUrl(trimmedImg, true)) {
+          setActionBanner('La imagen debe ser un archivo cargado, una URL HTTPS válida o una fotografía del catálogo.');
           return;
         }
         const now = new Date().toISOString();
@@ -1581,106 +1597,48 @@ export function AdminDashboardView({
     }
   }
 
-  async function prepareProductImageBlob(
-    file: File
-  ): Promise<{ blob: Blob; contentType: 'image/jpeg' | 'image/png' | 'image/webp' }> {
-    const allowedTypes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
-    const normalizedType = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
-    if (!allowedTypes.has(file.type)) {
-      throw new Error('Formato no compatible. Selecciona una imagen JPG, PNG o WebP.');
-    }
-    if (file.size > 12 * 1024 * 1024) {
-      throw new Error('La imagen supera los 12 MB permitidos.');
-    }
-
-    const shouldKeepOriginal =
-      file.size <= 512 * 1024 &&
-      (normalizedType === 'image/jpeg' ||
-        normalizedType === 'image/png' ||
-        normalizedType === 'image/webp');
-
-    if (shouldKeepOriginal) {
-      return {
-        blob: file,
-        contentType: normalizedType as 'image/jpeg' | 'image/png' | 'image/webp',
-      };
-    }
-
-    const objectUrl = URL.createObjectURL(file);
-    try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
-        el.src = objectUrl;
-      });
-
-      const maxSide = 1200;
-      const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
-      const targetWidth = Math.max(1, Math.round(img.width * scale));
-      const targetHeight = Math.max(1, Math.round(img.height * scale));
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        if (file.size <= 4 * 1024 * 1024) {
-          return {
-            blob: file,
-            contentType: normalizedType as 'image/jpeg' | 'image/png' | 'image/webp',
-          };
-        }
-        throw new Error('No se pudo procesar la imagen en este navegador.');
-      }
-      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-      const outputType: 'image/webp' | 'image/jpeg' =
-        normalizedType === 'image/png' ? 'image/webp' : 'image/jpeg';
-      const compressed = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((result) => resolve(result), outputType, 0.86)
-      );
-      if (!compressed || compressed.size > 4 * 1024 * 1024) {
-        throw new Error('La imagen comprimida sigue superando los 4 MB.');
-      }
-      return {
-        blob: compressed,
-        contentType: compressed.type === 'image/webp' ? 'image/webp' : 'image/jpeg',
-      };
-    } finally {
-      URL.revokeObjectURL(objectUrl);
-    }
-  }
-
   async function handleProductImageFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file || !user || !isSuperAdmin) return;
     setProdImgError(null);
     setUploadingProdImg(true);
     try {
-      const { blob, contentType } = await prepareProductImageBlob(file);
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/upload-image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': contentType,
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: blob,
+      if (!apiUnavailable) {
+        try {
+          const { blob, contentType } = await prepareProductImageBlob(file);
+          const idToken = await user.getIdToken();
+          const res = await fetch('/api/admin/upload-image', {
+            method: 'POST',
+            headers: {
+              'Content-Type': contentType,
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: blob,
+          });
+          const respType = res.headers.get('content-type') || '';
+          if (respType.includes('application/json')) {
+            const data = (await res.json()) as { imageUrl?: string; error?: string };
+            if (!res.ok || !data.imageUrl) {
+              setProdImgError(data.error || 'No se pudo subir la imagen al servidor.');
+              return;
+            }
+            setNewProdImg(data.imageUrl);
+            return;
+          }
+          setApiUnavailable(true);
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('Formato no compatible')) {
+            throw err;
+          }
+          setApiUnavailable(true);
+        }
+      }
+
+      const compressedDataUrl = await compressImageFileToDataUrl(file, {
+        maxSide: 560,
+        maxDataUrlLength: 65000,
       });
-      const respType = res.headers.get('content-type') || '';
-      if (!respType.includes('application/json')) {
-        setProdImgError(
-          'La carga directa de archivos requiere el servidor Node/Express. En hosting estático puedes pegar una URL HTTPS o elegir una fotografía del catálogo.'
-        );
-        return;
-      }
-      const data = (await res.json()) as { imageUrl?: string; error?: string };
-      if (!res.ok || !data.imageUrl) {
-        setProdImgError(data.error || 'No se pudo subir la imagen al servidor.');
-        return;
-      }
-      setNewProdImg(data.imageUrl);
+      setNewProdImg(compressedDataUrl);
     } catch (err) {
       setProdImgError(
         err instanceof Error ? err.message : 'No se pudo cargar el archivo de imagen.'
@@ -1730,33 +1688,45 @@ export function AdminDashboardView({
   }) {
     const { file, onSuccess, onError, setLoading } = params;
     if (!file) return;
-    const idToken = await getAuthBearerToken();
-    if (!idToken) return;
     onError(null);
     setLoading(true);
     try {
-      const { blob, contentType } = await prepareProductImageBlob(file);
-      const res = await fetch('/api/admin/upload-image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': contentType,
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: blob,
+      const idToken = await getAuthBearerToken();
+      if (!apiUnavailable && idToken) {
+        try {
+          const { blob, contentType } = await prepareProductImageBlob(file);
+          const res = await fetch('/api/admin/upload-image', {
+            method: 'POST',
+            headers: {
+              'Content-Type': contentType,
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: blob,
+          });
+          const respType = res.headers.get('content-type') || '';
+          if (respType.includes('application/json')) {
+            const data = (await res.json()) as { imageUrl?: string; error?: string };
+            if (!res.ok || !data.imageUrl) {
+              onError(data.error || 'No se pudo subir el logo al servidor.');
+              return;
+            }
+            onSuccess(data.imageUrl);
+            return;
+          }
+          setApiUnavailable(true);
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('Formato no compatible')) {
+            throw err;
+          }
+          setApiUnavailable(true);
+        }
+      }
+
+      const compressedDataUrl = await compressImageFileToDataUrl(file, {
+        maxSide: 280,
+        maxDataUrlLength: 65000,
       });
-      const respType = res.headers.get('content-type') || '';
-      if (!respType.includes('application/json')) {
-        onError(
-          'La carga directa de archivos requiere el servidor Node/Express. En hosting estático puedes pegar una URL HTTPS del logo.'
-        );
-        return;
-      }
-      const data = (await res.json()) as { imageUrl?: string; error?: string };
-      if (!res.ok || !data.imageUrl) {
-        onError(data.error || 'No se pudo subir el logo al servidor.');
-        return;
-      }
-      onSuccess(data.imageUrl);
+      onSuccess(compressedDataUrl);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'No se pudo procesar el archivo de logo.');
     } finally {
@@ -1820,8 +1790,8 @@ export function AdminDashboardView({
         setApiUnavailable(true);
       }
 
-      if (normalizedLogoUrl && !normalizedLogoUrl.startsWith('/') && !normalizedLogoUrl.startsWith('https://')) {
-        setActionBanner('El logo debe ser una URL HTTPS válida o una imagen subida al servidor.');
+      if (normalizedLogoUrl && !isValidSafeImageUrl(normalizedLogoUrl, true)) {
+        setActionBanner('El logo debe ser una imagen cargada desde tu dispositivo o una URL HTTPS válida.');
         return;
       }
       await syncStoreConfigToFirestore(nextCfg);
@@ -3052,16 +3022,25 @@ export function AdminDashboardView({
                     </button>
                     <input
                       type="text"
-                      value={mgrLogoUrl}
+                      value={mgrLogoUrl.startsWith('data:image/') ? '' : mgrLogoUrl}
                       onChange={(e) => {
                         setMgrLogoError(null);
                         setMgrLogoUrl(e.target.value);
                       }}
-                      placeholder="O pega URL HTTPS del logo (vacío = predeterminado)"
+                      placeholder={
+                        mgrLogoUrl.startsWith('data:image/')
+                          ? 'Logo cargado desde dispositivo (listo para guardar)'
+                          : 'O pega URL HTTPS del logo (vacío = predeterminado)'
+                      }
                       className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
                     />
                   </div>
                 </div>
+                {mgrLogoUrl.startsWith('data:image/') && (
+                  <p className="text-[11px] font-medium text-emerald-800">
+                    Imagen optimizada y lista para guardarse con este gerente.
+                  </p>
+                )}
                 {mgrLogoError && <p className="text-xs text-rose-700">{mgrLogoError}</p>}
               </div>
 
@@ -3070,9 +3049,13 @@ export function AdminDashboardView({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
                       <KeyRound className="w-4 h-4 text-emerald-900" />
-                      <span>Acceso del Gerente (Google y Usuario/Clave)</span>
+                      <span>
+                        {apiUnavailable
+                          ? 'Acceso del Gerente con Google'
+                          : 'Acceso del Gerente (Google y Usuario/Clave)'}
+                      </span>
                     </div>
-                    {mgrHasPassword && (
+                    {!apiUnavailable && mgrHasPassword && (
                       <span className="text-[11px] font-medium text-emerald-800">
                         Clave configurada
                       </span>
@@ -3085,6 +3068,8 @@ export function AdminDashboardView({
                     </label>
                     <input
                       type="email"
+                      name="mgr-google-email"
+                      autoComplete="off"
                       required={apiUnavailable || !mgrUsername.trim()}
                       maxLength={254}
                       value={mgrEmail}
@@ -3094,79 +3079,124 @@ export function AdminDashboardView({
                     />
                     <p className="text-[11px] text-stone-500 mt-1">
                       {apiUnavailable
-                        ? 'En hosting estático (Vercel), el gerente inicia sesión con «Continuar con Google» usando este correo.'
+                        ? 'El gerente inicia sesión en «Continuar con Google» usando exactamente este correo.'
                         : 'Permite que el gerente también ingrese con «Continuar con Google» en cualquier despliegue.'}
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-stone-700 mb-1">
-                        Usuario de acceso {!apiUnavailable && !mgrEmail.trim() ? '*' : '(opcional)'}
-                      </label>
-                      <input
-                        type="text"
-                        required={!apiUnavailable && !mgrEmail.trim()}
-                        minLength={3}
-                        maxLength={40}
-                        pattern="[a-zA-Z0-9._\-]+"
-                        value={mgrUsername}
-                        onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
-                        placeholder="ej. carlos.sur"
-                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                      />
-                    </div>
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="block text-xs font-medium text-stone-700">
-                          {editingManagerId && mgrHasPassword
-                            ? 'Nueva clave (opcional)'
-                            : !apiUnavailable && Boolean(mgrUsername.trim())
-                              ? 'Clave de acceso *'
-                              : 'Clave de acceso (opcional)'}
+                  {apiUnavailable ? (
+                    <details className="rounded-xl border border-stone-200 bg-stone-50/70 px-3 py-2">
+                      <summary className="text-[11px] font-medium text-stone-500 cursor-pointer hover:text-stone-800">
+                        Usuario y clave (opcional · solo activo cuando usas servidor Node/Express)
+                      </summary>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3">
+                        <div>
+                          <label className="block text-xs font-medium text-stone-700 mb-1">
+                            Usuario de acceso
+                          </label>
+                          <input
+                            type="text"
+                            name="mgr-access-username"
+                            autoComplete="off"
+                            minLength={3}
+                            maxLength={40}
+                            pattern="[a-zA-Z0-9._\-]+"
+                            value={mgrUsername}
+                            onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
+                            placeholder="ej. carlos.sur"
+                            className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-stone-700 mb-1">
+                            Clave (no aplica en Vercel)
+                          </label>
+                          <input
+                            type="password"
+                            name="mgr-access-password"
+                            autoComplete="new-password"
+                            minLength={6}
+                            maxLength={128}
+                            value={mgrPassword}
+                            onChange={(e) => setMgrPassword(e.target.value)}
+                            placeholder="Requiere Node/Express"
+                            className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl bg-white"
+                          />
+                        </div>
+                      </div>
+                    </details>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Usuario de acceso {!mgrEmail.trim() ? '*' : '(opcional)'}
                         </label>
-                        <button
-                          type="button"
-                          onClick={handleGenerateSuggestedPassword}
-                          className="text-[11px] font-medium text-emerald-900 hover:underline"
-                        >
-                          Sugerir clave
-                        </button>
-                      </div>
-                      <div className="relative">
                         <input
-                          type={showMgrFormPass ? 'text' : 'password'}
-                          required={
-                            !apiUnavailable &&
-                            Boolean(mgrUsername.trim()) &&
-                            (!editingManagerId || !mgrHasPassword)
-                          }
-                          minLength={6}
-                          maxLength={128}
-                          value={mgrPassword}
-                          onChange={(e) => setMgrPassword(e.target.value)}
-                          placeholder={
-                            editingManagerId && mgrHasPassword
-                              ? 'Dejar vacío para mantener'
-                              : 'Mín. 6 caracteres'
-                          }
-                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                          type="text"
+                          name="mgr-access-username"
+                          autoComplete="off"
+                          required={!mgrEmail.trim()}
+                          minLength={3}
+                          maxLength={40}
+                          pattern="[a-zA-Z0-9._\-]+"
+                          value={mgrUsername}
+                          onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
+                          placeholder="ej. carlos.sur"
+                          className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setShowMgrFormPass((prev) => !prev)}
-                          aria-label={showMgrFormPass ? 'Ocultar clave' : 'Mostrar clave'}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
-                        >
-                          {showMgrFormPass ? (
-                            <EyeOff className="w-4 h-4" />
-                          ) : (
-                            <Eye className="w-4 h-4" />
-                          )}
-                        </button>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-medium text-stone-700">
+                            {editingManagerId && mgrHasPassword
+                              ? 'Nueva clave (opcional)'
+                              : Boolean(mgrUsername.trim())
+                                ? 'Clave de acceso *'
+                                : 'Clave de acceso (opcional)'}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleGenerateSuggestedPassword}
+                            className="text-[11px] font-medium text-emerald-900 hover:underline"
+                          >
+                            Sugerir clave
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={showMgrFormPass ? 'text' : 'password'}
+                            name="mgr-access-password"
+                            autoComplete="new-password"
+                            required={
+                              Boolean(mgrUsername.trim()) && (!editingManagerId || !mgrHasPassword)
+                            }
+                            minLength={6}
+                            maxLength={128}
+                            value={mgrPassword}
+                            onChange={(e) => setMgrPassword(e.target.value)}
+                            placeholder={
+                              editingManagerId && mgrHasPassword
+                                ? 'Dejar vacío para mantener'
+                                : 'Mín. 6 caracteres'
+                            }
+                            className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowMgrFormPass((prev) => !prev)}
+                            aria-label={showMgrFormPass ? 'Ocultar clave' : 'Mostrar clave'}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                          >
+                            {showMgrFormPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  )}
                 </div>
               ) : (
                 <div className="pt-3 border-t border-stone-200 space-y-2">
@@ -3542,7 +3572,7 @@ export function AdminDashboardView({
                   <label className="block text-xs font-medium text-stone-700">
                     Imagen del producto *
                   </label>
-                  {newProdImg.startsWith('/uploads/') && (
+                  {(newProdImg.startsWith('/uploads/') || newProdImg.startsWith('data:image/')) && (
                     <span className="text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
                       Archivo cargado
                     </span>
@@ -3571,10 +3601,10 @@ export function AdminDashboardView({
                       className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold text-emerald-950 bg-white border border-emerald-800/30 rounded-xl hover:bg-emerald-50 flex items-center justify-center gap-2 disabled:opacity-50"
                     >
                       <Upload className="w-3.5 h-3.5 shrink-0" />
-                      {uploadingProdImg ? 'Subiendo imagen...' : 'Cargar archivo de imagen'}
+                      {uploadingProdImg ? 'Procesando imagen...' : 'Cargar archivo de imagen'}
                     </button>
                     <p className="text-[11px] text-stone-500">
-                      JPG, PNG o WebP desde tu equipo o celular (máx. 4 MB).
+                      JPG, PNG o WebP desde tu equipo o celular.
                     </p>
                   </div>
                 </div>
@@ -3601,7 +3631,8 @@ export function AdminDashboardView({
                     }}
                     className="w-full min-h-[40px] px-3 py-1.5 text-sm border border-stone-200 rounded-xl bg-white"
                   >
-                    {newProdImg.startsWith('/uploads/') && (
+                    {(newProdImg.startsWith('/uploads/') ||
+                      newProdImg.startsWith('data:image/')) && (
                       <option value={newProdImg}>Imagen cargada desde tu dispositivo</option>
                     )}
                     {newProdImg.startsWith('https://') && (
@@ -3803,16 +3834,25 @@ export function AdminDashboardView({
                       </button>
                       <input
                         type="text"
-                        value={cfgLogoUrl}
+                        value={cfgLogoUrl.startsWith('data:image/') ? '' : cfgLogoUrl}
                         onChange={(e) => {
                           setCfgLogoError(null);
                           setCfgLogoUrl(e.target.value);
                         }}
-                        placeholder="O pega URL HTTPS del logo (vacío = Vida Libre)"
+                        placeholder={
+                          cfgLogoUrl.startsWith('data:image/')
+                            ? 'Logo cargado desde dispositivo (listo para guardar)'
+                            : 'O pega URL HTTPS del logo (vacío = Vida Libre)'
+                        }
                         className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
                       />
                     </div>
                   </div>
+                  {cfgLogoUrl.startsWith('data:image/') && (
+                    <p className="text-[11px] font-medium text-emerald-800">
+                      Logo optimizado y listo para guardarse en la configuración.
+                    </p>
+                  )}
                   {cfgLogoError && <p className="text-xs text-rose-700">{cfgLogoError}</p>}
                 </div>
 

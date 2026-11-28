@@ -1386,7 +1386,11 @@ async function startServer() {
   }
 
   function isSafeProductImageUrl(rawUrl: string): boolean {
-    if (!rawUrl || rawUrl.length > 500 || /\s/.test(rawUrl)) return false;
+    if (!rawUrl || rawUrl.length > 80000 || /\s/.test(rawUrl)) return false;
+    if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(rawUrl)) {
+      return true;
+    }
+    if (rawUrl.length > 500) return false;
     if (rawUrl === '/brand-logo.png') return true;
     if (rawUrl.startsWith('/uploads/')) {
       return UPLOADED_IMAGE_FILENAME_RE.test(rawUrl.slice('/uploads/'.length));

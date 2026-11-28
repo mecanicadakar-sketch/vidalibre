@@ -21,6 +21,7 @@ import type {
 } from '../types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { ORDER_STATUS_META } from './format.ts';
+import { sanitizeSafeImageUrl } from './imageUtils.ts';
 
 export interface FirestoreSyncCounts {
   orders: number;
@@ -71,7 +72,7 @@ export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<v
   const docRef = doc(db, 'storeConfig', 'main');
   const payload: Record<string, unknown> = {
     storeName: ensureMinLen(config.storeName, 2, 80, 'Vida Libre Catalogo'),
-    logoUrl: config.logoUrl ? config.logoUrl.trim().slice(0, 500) : '',
+    logoUrl: sanitizeSafeImageUrl(config.logoUrl, ''),
     whatsappNumber: sanitizeStrictPhone(config.whatsappNumber, '+595975635770').slice(0, 20),
     currency: config.currency,
     updatedAt: serverTimestamp(),
@@ -99,7 +100,10 @@ export async function syncProductToFirestore(product: Product): Promise<void> {
     category: ensureMinLen(product.category, 2, 60, 'General'),
     priceCents: Math.max(0, Math.round(product.priceCents)),
     currency: product.currency,
-    imageUrl: product.imageUrl.trim().slice(0, 500) || '/src/assets/images/product_espresso_set_1795709295047.jpg',
+    imageUrl: sanitizeSafeImageUrl(
+      product.imageUrl,
+      '/src/assets/images/product_espresso_set_1795709295047.jpg'
+    ),
     stock: Math.max(0, Math.round(product.stock)),
     active: Boolean(product.active),
     updatedAt: serverTimestamp(),
@@ -156,7 +160,7 @@ export async function syncManagerAccessRecord(manager: Manager): Promise<void> {
   }
   if (manager.companyRuc) payload.companyRuc = manager.companyRuc.trim().slice(0, 32);
   if (manager.logoUrl !== undefined) {
-    payload.logoUrl = manager.logoUrl ? manager.logoUrl.trim().slice(0, 500) : '';
+    payload.logoUrl = sanitizeSafeImageUrl(manager.logoUrl, '');
   }
   if (manager.paymentAlias) payload.paymentAlias = manager.paymentAlias.trim().slice(0, 120);
   if (manager.bankName) payload.bankName = manager.bankName.trim().slice(0, 80);
@@ -212,7 +216,7 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   }
   if (manager.companyRuc) baseFields.companyRuc = manager.companyRuc.trim().slice(0, 32);
   if (manager.logoUrl !== undefined) {
-    baseFields.logoUrl = manager.logoUrl ? manager.logoUrl.trim().slice(0, 500) : '';
+    baseFields.logoUrl = sanitizeSafeImageUrl(manager.logoUrl, '');
   }
   if (manager.paymentAlias) baseFields.paymentAlias = manager.paymentAlias.trim().slice(0, 120);
   if (manager.bankName) baseFields.bankName = manager.bankName.trim().slice(0, 80);
@@ -512,24 +516,50 @@ export async function lookupFirestoreManagerByEmail(email: string): Promise<Mana
       if (d.active === false) {
         return { manager: null, status: 'inactive' };
       }
+      const managerId = String(d.managerId || d.id);
+      let resolvedData: Record<string, unknown> = d;
+      try {
+        const fullMgrSnap = await getDoc(doc(db, 'managers', managerId));
+        if (fullMgrSnap.exists()) {
+          const full = fullMgrSnap.data();
+          if (full.active === false) {
+            return { manager: null, status: 'inactive' };
+          }
+          resolvedData = { ...d, ...full };
+        }
+      } catch {
+        // Fallback to managerAccess payload if /managers/{managerId} is unreachable
+      }
       return {
         status: 'found',
         manager: {
-          id: String(d.managerId || d.id),
-          username: typeof d.username === 'string' ? d.username : undefined,
-          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
-          managerName: String(d.managerName || 'Gerente'),
-          companyName: String(d.companyName || 'Sucursal'),
-          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
-          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
-          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
-          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
-          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
-          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
-          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
-          active: Boolean(d.active),
-          createdAt: timestampToIso(d.updatedAt),
-          updatedAt: timestampToIso(d.updatedAt),
+          id: managerId,
+          username: typeof resolvedData.username === 'string' ? resolvedData.username : undefined,
+          ownerEmail:
+            typeof resolvedData.ownerEmail === 'string' ? resolvedData.ownerEmail : cleanEmail,
+          managerName: String(resolvedData.managerName || 'Gerente'),
+          companyName: String(resolvedData.companyName || 'Sucursal'),
+          companyRuc:
+            typeof resolvedData.companyRuc === 'string' ? resolvedData.companyRuc : undefined,
+          logoUrl:
+            typeof resolvedData.logoUrl === 'string' && resolvedData.logoUrl.trim()
+              ? resolvedData.logoUrl.trim()
+              : undefined,
+          whatsappNumber: String(resolvedData.whatsappNumber || '+595975635770'),
+          paymentAlias:
+            typeof resolvedData.paymentAlias === 'string' ? resolvedData.paymentAlias : undefined,
+          bankName: typeof resolvedData.bankName === 'string' ? resolvedData.bankName : undefined,
+          bankAccountNumber:
+            typeof resolvedData.bankAccountNumber === 'string'
+              ? resolvedData.bankAccountNumber
+              : undefined,
+          bankAccountHolder:
+            typeof resolvedData.bankAccountHolder === 'string'
+              ? resolvedData.bankAccountHolder
+              : undefined,
+          active: Boolean(resolvedData.active),
+          createdAt: timestampToIso(resolvedData.createdAt || resolvedData.updatedAt),
+          updatedAt: timestampToIso(resolvedData.updatedAt),
         },
       };
     }

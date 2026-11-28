@@ -38,7 +38,8 @@
         },
         "logoUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 80000,
+          "pattern": "(^$|^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$)"
         },
         "whatsappNumber": {
           "type": "string",
@@ -111,7 +112,8 @@
         },
         "imageUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 80000,
+          "pattern": "^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$"
         },
         "stock": {
           "type": "integer"
@@ -301,7 +303,8 @@
         },
         "logoUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 80000,
+          "pattern": "(^$|^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$)"
         },
         "whatsappNumber": {
           "type": "string",
@@ -468,7 +471,8 @@
         },
         "logoUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 80000,
+          "pattern": "(^$|^(https://[^\\s]+|/[^\\s]+|data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$)"
         },
         "whatsappNumber": {
           "type": "string",
