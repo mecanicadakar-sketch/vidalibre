@@ -200,6 +200,7 @@ export default function App() {
   // Live Toast Queue
   const [toasts, setToasts] = useState<ToastAlert[]>([]);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [backendAvailable, setBackendAvailable] = useState<boolean | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -249,6 +250,7 @@ export default function App() {
         setProducts(prodData.products);
         loadedFromApi = true;
       }
+      setBackendAvailable(loadedFromApi);
       if (intRes.ok && (intRes.headers.get('content-type') || '').includes('application/json')) {
         const intData = (await intRes.json()) as IntegrationsStatus;
         setIntegrations(intData);
@@ -267,6 +269,7 @@ export default function App() {
         setProducts((prev) => (prev.length > 0 ? prev : DEFAULT_FALLBACK_PRODUCTS));
       }
     } catch {
+      setBackendAvailable(false);
       let recovered = false;
       if (auth.currentUser) {
         const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG).catch(
@@ -322,28 +325,34 @@ export default function App() {
       setView('tracking');
 
       const fetchOrder = async () => {
-        if (sessionId) {
-          const verifyRes = await fetch(
-            `/api/payments/verify-session?orderId=${encodeURIComponent(pedidoId)}&token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(sessionId)}`
-          );
-          if (verifyRes.ok) {
-            const verified = (await verifyRes.json()) as { paid?: boolean; order?: Order };
-            if (verified.order) {
-              setCustomerOrder(verified.order);
-              if (verified.paid) {
-                pushToast('Pago verificado', `Tu pedido ${verified.order.orderCode} fue confirmado.`);
+        try {
+          if (sessionId) {
+            const verifyRes = await fetch(
+              `/api/payments/verify-session?orderId=${encodeURIComponent(pedidoId)}&token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(sessionId)}`
+            );
+            const verifyType = verifyRes.headers.get('content-type') || '';
+            if (verifyRes.ok && verifyType.includes('application/json')) {
+              const verified = (await verifyRes.json()) as { paid?: boolean; order?: Order };
+              if (verified.order) {
+                setCustomerOrder(verified.order);
+                if (verified.paid) {
+                  pushToast('Pago verificado', `Tu pedido ${verified.order.orderCode} fue confirmado.`);
+                }
+                return;
               }
-              return;
             }
           }
-        }
 
-        const res = await fetch(
-          `/api/orders/${encodeURIComponent(pedidoId)}?token=${encodeURIComponent(token)}`
-        );
-        if (res.ok) {
-          const data = (await res.json()) as { order: Order };
-          setCustomerOrder(data.order);
+          const res = await fetch(
+            `/api/orders/${encodeURIComponent(pedidoId)}?token=${encodeURIComponent(token)}`
+          );
+          const orderType = res.headers.get('content-type') || '';
+          if (res.ok && orderType.includes('application/json')) {
+            const data = (await res.json()) as { order: Order };
+            setCustomerOrder(data.order);
+          }
+        } catch {
+          // Ignore tracking fetch error on offline/static host
         }
       };
 
@@ -381,8 +390,9 @@ export default function App() {
     };
   }, [loadPublicCatalog, pushToast]);
 
-  // Real-time WebSocket Connection
+  // Real-time WebSocket Connection (only when Express backend API is available)
   useEffect(() => {
+    if (backendAvailable !== true) return;
     let closedByCleanup = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -464,7 +474,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [user, managerToken, customerOrder?.id, customerOrderToken, pushToast]);
+  }, [backendAvailable, user, managerToken, customerOrder?.id, customerOrderToken, pushToast]);
 
   const cartCount = useMemo(
     () => cart.reduce((sum, entry) => sum + entry.quantity, 0),

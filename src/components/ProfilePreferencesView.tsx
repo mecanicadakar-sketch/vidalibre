@@ -122,32 +122,38 @@ export function ProfilePreferencesView({
     setBanner(null);
 
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/profile/preferences', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-
       let serverPrefs: UserNotificationPreferences | null = null;
-      if (res.ok) {
-        const data = (await res.json()) as {
-          preferences: UserNotificationPreferences;
-          logs: NotificationDispatchLog[];
-          roleLabel?: string;
-        };
-        serverPrefs = data.preferences;
-        setLogs(data.logs || []);
-        if (data.roleLabel) setRoleLabel(data.roleLabel);
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/profile/preferences', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            preferences: UserNotificationPreferences;
+            logs: NotificationDispatchLog[];
+            roleLabel?: string;
+          };
+          serverPrefs = data.preferences;
+          setLogs(data.logs || []);
+          if (data.roleLabel) setRoleLabel(data.roleLabel);
+        }
+      } catch {
+        // Static hosting fallback: load from Firestore userProfiles
       }
 
       // Also check Firestore userProfiles/{uid} for cross-session persistence
       let fsPrefs: Partial<UserNotificationPreferences> | null = null;
-      try {
-        const snap = await getDoc(doc(db, 'userProfiles', user.uid));
-        if (snap.exists()) {
-          fsPrefs = snap.data() as Partial<UserNotificationPreferences>;
+      if (auth.currentUser?.uid === user.uid) {
+        try {
+          const snap = await getDoc(doc(db, 'userProfiles', user.uid));
+          if (snap.exists()) {
+            fsPrefs = snap.data() as Partial<UserNotificationPreferences>;
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.GET, `userProfiles/${user.uid}`);
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `userProfiles/${user.uid}`);
       }
 
       const resolved = serverPrefs;
@@ -254,49 +260,58 @@ export function ProfilePreferencesView({
     setBanner(null);
 
     try {
-      const idToken = await user.getIdToken();
       const payload = {
         displayName: displayName.trim().slice(0, 120),
         whatsappNumber: trimmedPhone.slice(0, 24),
         channels,
       };
-
-      const res = await fetch('/api/profile/preferences', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const data = (await res.json()) as {
-        preferences?: UserNotificationPreferences;
-        error?: string;
-      };
-      if (!res.ok || !data.preferences) {
-        setBanner({
-          type: 'error',
-          text: data.error || 'No se pudieron guardar las preferencias en el servidor.',
+      let serverUpdatedAt: string | null = null;
+      try {
+        const idToken = await user.getIdToken();
+        const res = await fetch('/api/profile/preferences', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(payload),
         });
-        return;
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            preferences?: UserNotificationPreferences;
+            error?: string;
+          };
+          if (!res.ok || !data.preferences) {
+            setBanner({
+              type: 'error',
+              text: data.error || 'No se pudieron guardar las preferencias en el servidor.',
+            });
+            return;
+          }
+          serverUpdatedAt = data.preferences.updatedAt;
+        }
+      } catch {
+        // Static hosting fallback: persist directly in Firestore
       }
 
       // Sync to Firestore /userProfiles/{uid}
-      try {
-        await setDoc(doc(db, 'userProfiles', user.uid), {
-          uid: user.uid,
-          email: user.email,
-          displayName: payload.displayName,
-          whatsappNumber: payload.whatsappNumber,
-          channels: payload.channels,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `userProfiles/${user.uid}`);
+      if (auth.currentUser?.uid === user.uid) {
+        try {
+          await setDoc(doc(db, 'userProfiles', user.uid), {
+            uid: user.uid,
+            email: user.email,
+            displayName: payload.displayName,
+            whatsappNumber: payload.whatsappNumber,
+            channels: payload.channels,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `userProfiles/${user.uid}`);
+        }
       }
 
-      setUpdatedAt(data.preferences.updatedAt);
+      setUpdatedAt(serverUpdatedAt || new Date().toISOString());
       setBanner({
         type: 'ok',
         text: 'Preferencias de notificación guardadas y aplicadas en todos los canales.',
@@ -322,7 +337,8 @@ export function ProfilePreferencesView({
         body: JSON.stringify({ topic: testTopic }),
       });
 
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         const data = (await res.json()) as {
           results: Record<NotificationChannel, 'sent' | 'logged' | 'skipped_by_preference'>;
           logs: NotificationDispatchLog[];
@@ -339,7 +355,17 @@ export function ProfilePreferencesView({
               ? `Prueba ejecutada según tus preferencias en: ${activeList.join(', ')}.`
               : 'Todos los canales están desactivados para esa categoría; no se enviaron alertas.',
         });
+      } else {
+        setBanner({
+          type: 'error',
+          text: 'El envío de prueba requiere el servidor Node/Express activo.',
+        });
       }
+    } catch {
+      setBanner({
+        type: 'error',
+        text: 'No se pudo conectar con el servidor para la alerta de prueba.',
+      });
     } finally {
       setTesting(false);
     }

@@ -122,6 +122,11 @@ export function PaymentModal({
           last4: digits.slice(-4),
         }),
       });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setErrorMsg('El pago en línea requiere el servidor Node/Express activo.');
+        return;
+      }
       const data = (await res.json()) as { order?: Order; error?: string };
       if (!res.ok || !data.order) {
         setErrorMsg(data.error || 'Pago rechazado.');

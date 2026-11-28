@@ -18,7 +18,7 @@ import type {
   Product,
   StoreConfig,
 } from '../types.ts';
-import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { ORDER_STATUS_META } from './format.ts';
 
 export interface FirestoreSyncCounts {
@@ -27,6 +27,10 @@ export interface FirestoreSyncCounts {
   managers: number;
   customers: number;
   syncedAt: string;
+}
+
+function hasVerifiedSession(): boolean {
+  return Boolean(auth.currentUser && auth.currentUser.uid && auth.currentUser.emailVerified);
 }
 
 function timestampToIso(value: unknown): string {
@@ -52,14 +56,20 @@ function sanitizeStrictPhone(raw: string, fallback = '+595975635770'): string {
   return cleaned.length >= 7 ? cleaned : fallback;
 }
 
+function ensureMinLen(raw: string, minLen: number, maxLen: number, fallback: string): string {
+  const trimmed = raw.trim().slice(0, maxLen);
+  return trimmed.length >= minLen ? trimmed : fallback;
+}
+
 function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 }
 
 export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docRef = doc(db, 'storeConfig', 'main');
   const payload: Record<string, unknown> = {
-    storeName: config.storeName.trim().slice(0, 80) || 'Vida Libre Catalogo',
+    storeName: ensureMinLen(config.storeName, 2, 80, 'Vida Libre Catalogo'),
     logoUrl: config.logoUrl ? config.logoUrl.trim().slice(0, 500) : '',
     whatsappNumber: sanitizeStrictPhone(config.whatsappNumber, '+595975635770').slice(0, 20),
     currency: config.currency,
@@ -79,12 +89,13 @@ export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<v
 }
 
 export async function syncProductToFirestore(product: Product): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docId = sanitizeId(product.id);
   const docRef = doc(db, 'products', docId);
   const baseFields: Record<string, unknown> = {
-    name: product.name.trim().slice(0, 120),
-    description: product.description.trim().slice(0, 600) || 'Producto del catálogo',
-    category: product.category.trim().slice(0, 60) || 'General',
+    name: ensureMinLen(product.name, 2, 120, 'Producto'),
+    description: ensureMinLen(product.description, 2, 600, 'Producto del catálogo'),
+    category: ensureMinLen(product.category, 2, 60, 'General'),
     priceCents: Math.max(0, Math.round(product.priceCents)),
     currency: product.currency,
     imageUrl: product.imageUrl.trim().slice(0, 500) || '/src/assets/images/product_espresso_set_1795709295047.jpg',
@@ -92,7 +103,7 @@ export async function syncProductToFirestore(product: Product): Promise<void> {
     active: Boolean(product.active),
     updatedAt: serverTimestamp(),
   };
-  if (product.sku) {
+  if (product.sku && product.sku.trim()) {
     baseFields.sku = product.sku.trim().slice(0, 40);
   }
 
@@ -113,17 +124,23 @@ export async function syncProductToFirestore(product: Product): Promise<void> {
 }
 
 export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docId = sanitizeId(manager.id);
   const docRef = doc(db, 'managers', docId);
   const baseFields: Record<string, unknown> = {
-    managerName: manager.managerName.trim().slice(0, 120) || 'Gerente',
-    companyName: manager.companyName.trim().slice(0, 120) || 'Sucursal',
+    managerName: ensureMinLen(manager.managerName, 2, 120, 'Gerente'),
+    companyName: ensureMinLen(manager.companyName, 2, 120, 'Sucursal'),
     whatsappNumber: sanitizeStrictPhone(manager.whatsappNumber, '+595975635770'),
     active: Boolean(manager.active),
     updatedAt: serverTimestamp(),
   };
-  if (manager.username) baseFields.username = manager.username.trim().toLowerCase().slice(0, 40);
-  if (manager.ownerEmail) baseFields.ownerEmail = manager.ownerEmail.trim().slice(0, 254);
+  const cleanUsername = manager.username?.trim().toLowerCase().slice(0, 40);
+  if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+    baseFields.username = cleanUsername;
+  }
+  if (manager.ownerEmail && manager.ownerEmail.trim()) {
+    baseFields.ownerEmail = manager.ownerEmail.trim().toLowerCase().slice(0, 254);
+  }
   if (manager.companyRuc) baseFields.companyRuc = manager.companyRuc.trim().slice(0, 32);
   if (manager.logoUrl !== undefined) {
     baseFields.logoUrl = manager.logoUrl ? manager.logoUrl.trim().slice(0, 500) : '';
@@ -153,6 +170,7 @@ export async function syncOrderToFirestore(
   order: Order,
   fallbackOwnerUid: string
 ): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docId = sanitizeId(order.id);
   const docRef = doc(db, 'orders', docId);
   const itemIds = order.items
@@ -228,6 +246,7 @@ export async function syncCustomerToFirestore(
   customer: CustomerProfile,
   fallbackOwnerUid: string
 ): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const code = customer.clientCode.trim().toUpperCase();
   if (!/^CLI-[A-Z0-9]{4,12}$/.test(code)) return;
 
@@ -283,52 +302,76 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
   customers: CustomerProfile[];
 }): Promise<FirestoreSyncCounts> {
   const { adminUid, config, products, managers, orders, customers } = params;
+  const isSameActiveAdmin = () =>
+    Boolean(auth.currentUser && auth.currentUser.uid === adminUid && auth.currentUser.emailVerified);
+
+  if (!isSameActiveAdmin()) {
+    return {
+      orders: 0,
+      products: 0,
+      managers: 0,
+      customers: 0,
+      syncedAt: new Date().toISOString(),
+    };
+  }
 
   await syncStoreConfigToFirestore(config);
 
+  let syncedProducts = 0;
   for (const product of products) {
+    if (!isSameActiveAdmin()) break;
     await syncProductToFirestore(product);
+    syncedProducts += 1;
   }
 
   let syncedManagers = 0;
-  if (managers.length > 0) {
-    for (const mgr of managers) {
-      await syncManagerToFirestoreDoc(mgr);
-      syncedManagers += 1;
+  if (isSameActiveAdmin()) {
+    if (managers.length > 0) {
+      for (const mgr of managers) {
+        if (!isSameActiveAdmin()) break;
+        await syncManagerToFirestoreDoc(mgr);
+        syncedManagers += 1;
+      }
+    } else {
+      // Ensure 'managers' collection exists in Firestore with the primary head-office profile
+      await syncManagerToFirestoreDoc({
+        id: 'mgr-casa-central',
+        ownerEmail: 'mecanicadakar@gmail.com',
+        managerName: 'Administrador General',
+        companyName: config.storeName || 'Vida Libre Catalogo',
+        logoUrl: config.logoUrl,
+        whatsappNumber: config.whatsappNumber || '+595975635770',
+        paymentAlias: config.paymentAlias,
+        bankName: config.bankName,
+        bankAccountNumber: config.bankAccountNumber,
+        bankAccountHolder: config.bankAccountHolder,
+        active: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      syncedManagers = 1;
     }
-  } else {
-    // Ensure 'managers' collection exists in Firestore with the primary head-office profile
-    await syncManagerToFirestoreDoc({
-      id: 'mgr-casa-central',
-      ownerEmail: 'mecanicadakar@gmail.com',
-      managerName: 'Administrador General',
-      companyName: config.storeName || 'Vida Libre Catalogo',
-      logoUrl: config.logoUrl,
-      whatsappNumber: config.whatsappNumber || '+595975635770',
-      paymentAlias: config.paymentAlias,
-      bankName: config.bankName,
-      bankAccountNumber: config.bankAccountNumber,
-      bankAccountHolder: config.bankAccountHolder,
-      active: true,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-    syncedManagers = 1;
   }
 
+  let syncedOrders = 0;
   for (const order of orders) {
+    if (!isSameActiveAdmin()) break;
     await syncOrderToFirestore(order, adminUid);
+    syncedOrders += 1;
   }
 
+  let syncedCustomers = 0;
   for (const customer of customers) {
+    if (!isSameActiveAdmin()) break;
     await syncCustomerToFirestore(customer, adminUid);
+    syncedCustomers += 1;
   }
 
   return {
-    orders: orders.length,
-    products: products.length,
+    orders: syncedOrders,
+    products: syncedProducts,
     managers: syncedManagers,
-    customers: customers.length,
+    customers: syncedCustomers,
     syncedAt: new Date().toISOString(),
   };
 }
@@ -371,6 +414,7 @@ export async function updateOrderStatusInFirestore(
   order: Order,
   nextStatus: Order['status']
 ): Promise<Order> {
+  if (!hasVerifiedSession()) return order;
   const docId = sanitizeId(order.id);
   const docRef = doc(db, 'orders', docId);
   try {
@@ -378,9 +422,7 @@ export async function updateOrderStatusInFirestore(
     const nextPaymentStatus =
       nextStatus === 'paid' && order.paymentStatus === 'unpaid' ? 'paid' : order.paymentStatus;
     if (snap.exists()) {
-      const existingData = snap.data();
       await updateDoc(docRef, {
-        ...existingData,
         status: nextStatus,
         paymentStatus: nextPaymentStatus,
         updatedAt: serverTimestamp(),
@@ -392,7 +434,7 @@ export async function updateOrderStatusInFirestore(
           status: nextStatus,
           paymentStatus: nextPaymentStatus,
         },
-        'admin'
+        auth.currentUser?.uid || 'admin'
       );
     }
     return {
@@ -407,6 +449,7 @@ export async function updateOrderStatusInFirestore(
 }
 
 export async function deleteProductFromFirestore(productId: string): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docId = sanitizeId(productId);
   try {
     await deleteDoc(doc(db, 'products', docId));
@@ -416,6 +459,7 @@ export async function deleteProductFromFirestore(productId: string): Promise<voi
 }
 
 export async function deleteManagerFromFirestore(managerId: string): Promise<void> {
+  if (!hasVerifiedSession()) return;
   const docId = sanitizeId(managerId);
   try {
     await deleteDoc(doc(db, 'managers', docId));

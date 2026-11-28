@@ -339,7 +339,14 @@ export function AdminDashboardView({
         whatsappLogs: [],
         notifications: [],
       });
-      if (user && isAdminRole && !autoSyncedRef.current) {
+      if (
+        user &&
+        auth.currentUser &&
+        auth.currentUser.uid === user.uid &&
+        auth.currentUser.emailVerified &&
+        isAdminRole &&
+        !autoSyncedRef.current
+      ) {
         autoSyncedRef.current = true;
         void syncAllCatalogCollectionsToFirestore({
           adminUid: user.uid,
@@ -406,7 +413,14 @@ export function AdminDashboardView({
         notifications: data.notifications,
       });
 
-      if (user && data.role === 'super_admin' && !autoSyncedRef.current) {
+      if (
+        user &&
+        auth.currentUser &&
+        auth.currentUser.uid === user.uid &&
+        auth.currentUser.emailVerified &&
+        data.role === 'super_admin' &&
+        !autoSyncedRef.current
+      ) {
         autoSyncedRef.current = true;
         void syncAllCatalogCollectionsToFirestore({
           adminUid: user.uid,
@@ -448,6 +462,7 @@ export function AdminDashboardView({
   useEffect(() => {
     if (!authReady && !managerToken) return;
     if (!managerToken && !user) {
+      autoSyncedRef.current = false;
       setRoleInfo(null);
       setRoleDeniedEmail(null);
       setCheckingRole(false);
@@ -720,6 +735,7 @@ export function AdminDashboardView({
   }
 
   async function handleLogout() {
+    autoSyncedRef.current = false;
     onManagerTokenChange?.(null);
     setRoleInfo(null);
     setAuthError(null);
@@ -776,7 +792,7 @@ export function AdminDashboardView({
           }
           setSelectedOrder(data.order);
           setStatusNote('');
-          if (user && isSuperAdmin) {
+          if (user && auth.currentUser?.uid === user.uid && isSuperAdmin) {
             void syncOrderToFirestore(data.order, user.uid).catch(() => {});
           }
           setActionBanner(
@@ -788,7 +804,7 @@ export function AdminDashboardView({
         setApiUnavailable(true);
       }
 
-      if (user && isSuperAdmin) {
+      if (user && auth.currentUser?.uid === user.uid && isSuperAdmin) {
         const updatedOrder = await updateOrderStatusInFirestore(order, nextStatus);
         setSelectedOrder(updatedOrder);
         setStatusNote('');
@@ -807,7 +823,7 @@ export function AdminDashboardView({
   }
 
   async function handleManualFirestoreSync() {
-    if (!user || !isSuperAdmin) return;
+    if (!user || !auth.currentUser || auth.currentUser.uid !== user.uid || !isSuperAdmin) return;
     setSyncingFirestore(true);
     setActionBanner(null);
     try {
@@ -1128,7 +1144,7 @@ export function AdminDashboardView({
         createdAt: existingMgr?.createdAt || now,
         updatedAt: now,
       };
-      await syncManagerToFirestoreDoc(savedManager);
+      await syncManagerToFirestore(savedManager, !isEditing);
       if (isSuperAdmin) {
         populateManagerForm(null);
       } else {
