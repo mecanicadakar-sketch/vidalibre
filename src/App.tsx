@@ -930,6 +930,7 @@ export default function App() {
           <AdminDashboardView
             user={user}
             authReady={authReady}
+            backendAvailable={backendAvailable}
             managerToken={managerToken}
             onManagerTokenChange={setManagerToken}
             products={products}

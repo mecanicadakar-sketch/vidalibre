@@ -81,6 +81,7 @@ import {
 interface AdminDashboardViewProps {
   user: User | null;
   authReady: boolean;
+  backendAvailable?: boolean | null;
   managerToken?: string | null;
   onManagerTokenChange?: (token: string | null) => void;
   products: Product[];
@@ -133,6 +134,7 @@ type AdminTab = 'orders' | 'whatsapp' | 'managers' | 'catalog' | 'settings';
 export function AdminDashboardView({
   user,
   authReady,
+  backendAvailable = null,
   managerToken,
   onManagerTokenChange,
   products,
@@ -155,8 +157,16 @@ export function AdminDashboardView({
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [firestoreSyncCounts, setFirestoreSyncCounts] = useState<FirestoreSyncCounts | null>(null);
   const [syncingFirestore, setSyncingFirestore] = useState(false);
-  const [apiUnavailable, setApiUnavailable] = useState(false);
+  const [apiUnavailable, setApiUnavailable] = useState(backendAvailable === false);
   const autoSyncedRef = useRef(false);
+
+  useEffect(() => {
+    if (backendAvailable === false) {
+      setApiUnavailable(true);
+    } else if (backendAvailable === true) {
+      setApiUnavailable(false);
+    }
+  }, [backendAvailable]);
 
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -970,22 +980,28 @@ export function AdminDashboardView({
   async function syncManagerToFirestore(mgr: Manager, isNew: boolean) {
     if (!user) return;
     try {
+      const cleanStrictPhone = mgr.whatsappNumber.replace(/[^0-9+\-\s]/g, '').trim().slice(0, 24);
       const payload: Record<string, unknown> = {
         id: mgr.id,
-        managerName: mgr.managerName,
-        companyName: mgr.companyName,
-        whatsappNumber: mgr.whatsappNumber,
+        managerName: mgr.managerName.trim().slice(0, 120),
+        companyName: mgr.companyName.trim().slice(0, 120),
+        whatsappNumber: cleanStrictPhone.length >= 7 ? cleanStrictPhone : '+595975635770',
         active: mgr.active,
         updatedAt: serverTimestamp(),
       };
-      if (mgr.username) payload.username = mgr.username;
-      if (mgr.ownerEmail) payload.ownerEmail = mgr.ownerEmail;
-      if (mgr.companyRuc) payload.companyRuc = mgr.companyRuc;
-      if (mgr.logoUrl !== undefined) payload.logoUrl = mgr.logoUrl || '';
-      if (mgr.paymentAlias) payload.paymentAlias = mgr.paymentAlias;
-      if (mgr.bankName) payload.bankName = mgr.bankName;
-      if (mgr.bankAccountNumber) payload.bankAccountNumber = mgr.bankAccountNumber;
-      if (mgr.bankAccountHolder) payload.bankAccountHolder = mgr.bankAccountHolder;
+      const cleanUsername = mgr.username?.trim().toLowerCase().slice(0, 40);
+      if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+        payload.username = cleanUsername;
+      }
+      if (mgr.ownerEmail && mgr.ownerEmail.trim()) {
+        payload.ownerEmail = mgr.ownerEmail.trim().toLowerCase().slice(0, 254);
+      }
+      if (mgr.companyRuc) payload.companyRuc = mgr.companyRuc.trim().slice(0, 32);
+      if (mgr.logoUrl !== undefined) payload.logoUrl = mgr.logoUrl ? mgr.logoUrl.trim().slice(0, 500) : '';
+      if (mgr.paymentAlias) payload.paymentAlias = mgr.paymentAlias.trim().slice(0, 120);
+      if (mgr.bankName) payload.bankName = mgr.bankName.trim().slice(0, 80);
+      if (mgr.bankAccountNumber) payload.bankAccountNumber = mgr.bankAccountNumber.trim().slice(0, 60);
+      if (mgr.bankAccountHolder) payload.bankAccountHolder = mgr.bankAccountHolder.trim().slice(0, 120);
 
       const docRef = doc(db, 'managers', mgr.id);
       if (isSuperAdmin) {
@@ -1117,6 +1133,13 @@ export function AdminDashboardView({
       }
 
       if (!user) return;
+      const cleanOwnerEmail = mgrEmail.trim().toLowerCase();
+      if (isSuperAdmin && (!cleanOwnerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanOwnerEmail))) {
+        setActionBanner(
+          'En hosting estático sin servidor Node/Express, ingresa un Email Google válido del gerente para que pueda iniciar sesión con Google.'
+        );
+        return;
+      }
       if (normalizedLogo && !normalizedLogo.startsWith('/') && !normalizedLogo.startsWith('https://')) {
         setActionBanner('El logo debe ser una URL HTTPS válida o una imagen subida al servidor.');
         return;
@@ -1830,6 +1853,82 @@ export function AdminDashboardView({
   }
 
   if ((!user && !managerToken) || !roleInfo) {
+    const managerCredentialsForm = (
+      <form onSubmit={handleManagerCredentialsLogin} className="space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+            <KeyRound className="w-4 h-4 text-emerald-900" />
+            <span>Ingreso para Gerentes (Usuario y Clave)</span>
+          </div>
+          {apiUnavailable && (
+            <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+              Requiere Node/Express
+            </span>
+          )}
+        </div>
+
+        {apiUnavailable && (
+          <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-xl p-3 leading-relaxed">
+            Este sitio está publicado en modo estático (sin servidor Node/Express). Para ingresar como{' '}
+            <strong className="font-semibold text-stone-900">Gerente</strong> aquí, usa{' '}
+            <strong className="font-semibold text-emerald-900">«Continuar con Google»</strong> con el correo Google asignado en tu ficha por el Administrador General.
+          </p>
+        )}
+
+        <div>
+          <label className="block text-xs font-medium text-stone-700 mb-1">
+            Usuario asignado
+          </label>
+          <input
+            type="text"
+            required
+            autoComplete="username"
+            value={mgrLoginUser}
+            onChange={(e) => setMgrLoginUser(e.target.value)}
+            placeholder="ej. carlos.sur"
+            className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-stone-700 mb-1">
+            Clave de acceso
+          </label>
+          <div className="relative">
+            <input
+              type={showMgrLoginPass ? 'text' : 'password'}
+              required
+              autoComplete="current-password"
+              value={mgrLoginPass}
+              onChange={(e) => setMgrLoginPass(e.target.value)}
+              placeholder="••••••••"
+              className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+            />
+            <button
+              type="button"
+              onClick={() => setShowMgrLoginPass((prev) => !prev)}
+              aria-label={showMgrLoginPass ? 'Ocultar clave' : 'Mostrar clave'}
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+            >
+              {showMgrLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          disabled={mgrLoggingIn}
+          className={`w-full min-h-[48px] py-3 px-4 text-sm font-semibold rounded-xl disabled:opacity-50 transition-colors ${
+            apiUnavailable
+              ? 'text-stone-700 bg-stone-100 border border-stone-200 hover:bg-stone-200'
+              : 'text-white bg-emerald-900 hover:bg-emerald-800'
+          }`}
+        >
+          {mgrLoggingIn ? 'Verificando acceso...' : 'Ingresar como Gerente'}
+        </button>
+      </form>
+    );
+
     return (
       <section className="max-w-lg mx-auto px-4 sm:px-6 py-12 sm:py-16">
         <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-8 space-y-6">
@@ -1851,6 +1950,10 @@ export function AdminDashboardView({
                 La cuenta actual (<span className="font-mono-num">{roleDeniedEmail}</span>) no está
                 autorizada como Administrador General ni como Gerente activo.
               </p>
+              <p className="text-[11px] text-rose-700">
+                Si eres Gerente, pide al Administrador General que agregue tu correo{' '}
+                <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> en la pestaña Gerentes.
+              </p>
               <button
                 type="button"
                 onClick={() => void handleLogout()}
@@ -1867,81 +1970,56 @@ export function AdminDashboardView({
             </p>
           )}
 
-          {/* Manager Credentials Login */}
-          <form onSubmit={handleManagerCredentialsLogin} className="space-y-3.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
-              <KeyRound className="w-4 h-4 text-emerald-900" />
-              <span>Ingreso para Gerentes (Usuario y Clave)</span>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">
-                Usuario asignado
-              </label>
-              <input
-                type="text"
-                required
-                autoComplete="username"
-                value={mgrLoginUser}
-                onChange={(e) => setMgrLoginUser(e.target.value)}
-                placeholder="ej. carlos.sur"
-                className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">
-                Clave de acceso
-              </label>
-              <div className="relative">
-                <input
-                  type={showMgrLoginPass ? 'text' : 'password'}
-                  required
-                  autoComplete="current-password"
-                  value={mgrLoginPass}
-                  onChange={(e) => setMgrLoginPass(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                />
+          {apiUnavailable ? (
+            <>
+              <div className="space-y-3">
+                <p className="text-xs font-semibold text-stone-900">
+                  Acceso con Google (Administrador General y Gerentes)
+                </p>
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Inicia sesión con la cuenta de Google autorizada del Administrador General o con el correo Google asignado a tu perfil de Gerente.
+                </p>
                 <button
                   type="button"
-                  onClick={() => setShowMgrLoginPass((prev) => !prev)}
-                  aria-label={showMgrLoginPass ? 'Ocultar clave' : 'Mostrar clave'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                  onClick={handleGoogleLogin}
+                  className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
                 >
-                  {showMgrLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  Continuar con Google
                 </button>
               </div>
-            </div>
 
-            <button
-              type="submit"
-              disabled={mgrLoggingIn}
-              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50 transition-colors"
-            >
-              {mgrLoggingIn ? 'Verificando acceso...' : 'Ingresar como Gerente'}
-            </button>
-          </form>
+              <details className="border-t border-stone-200 pt-4">
+                <summary className="text-xs font-medium text-stone-500 cursor-pointer hover:text-stone-800">
+                  ¿Tienes usuario y clave de gerente? (Requiere servidor Node/Express)
+                </summary>
+                <div className="pt-4">{managerCredentialsForm}</div>
+              </details>
+            </>
+          ) : (
+            <>
+              {managerCredentialsForm}
 
-          <div className="relative py-1">
-            <div className="border-t border-stone-200" />
-            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white px-3 text-[11px] uppercase tracking-wider text-stone-400">
-              Administrador General
-            </span>
-          </div>
+              <div className="relative py-1">
+                <div className="border-t border-stone-200" />
+                <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white px-3 text-[11px] uppercase tracking-wider text-stone-400">
+                  Acceso con Google
+                </span>
+              </div>
 
-          <div className="space-y-3">
-            <p className="text-xs text-stone-600 leading-relaxed">
-              Solo acceso autorizado a Administrador.
-            </p>
-            <button
-              type="button"
-              onClick={handleGoogleLogin}
-              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-stone-900 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
-            >
-              Continuar con Google
-            </button>
-          </div>
+              <div className="space-y-3">
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Para Administrador General o Gerentes que tengan su correo Google asignado.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-stone-900 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
+                >
+                  Continuar con Google
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </section>
     );
@@ -2723,7 +2801,7 @@ export function AdminDashboardView({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
                       <KeyRound className="w-4 h-4 text-emerald-900" />
-                      <span>Usuario y Clave de Acceso para el Gerente</span>
+                      <span>Acceso del Gerente (Google y Usuario/Clave)</span>
                     </div>
                     {mgrHasPassword && (
                       <span className="text-[11px] font-medium text-emerald-800">
@@ -2732,14 +2810,34 @@ export function AdminDashboardView({
                     )}
                   </div>
 
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Email Google del gerente {apiUnavailable ? '*' : '(recomendado)'}
+                    </label>
+                    <input
+                      type="email"
+                      required={apiUnavailable || !mgrUsername.trim()}
+                      maxLength={254}
+                      value={mgrEmail}
+                      onChange={(e) => setMgrEmail(e.target.value)}
+                      placeholder="gerente@gmail.com"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                    />
+                    <p className="text-[11px] text-stone-500 mt-1">
+                      {apiUnavailable
+                        ? 'En hosting estático (Vercel), el gerente inicia sesión con «Continuar con Google» usando este correo.'
+                        : 'Permite que el gerente también ingrese con «Continuar con Google» en cualquier despliegue.'}
+                    </p>
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-stone-700 mb-1">
-                        Usuario de acceso *
+                        Usuario de acceso {!apiUnavailable && !mgrEmail.trim() ? '*' : '(opcional)'}
                       </label>
                       <input
                         type="text"
-                        required={!mgrEmail.trim()}
+                        required={!apiUnavailable && !mgrEmail.trim()}
                         minLength={3}
                         maxLength={40}
                         pattern="[a-zA-Z0-9._\-]+"
@@ -2754,7 +2852,9 @@ export function AdminDashboardView({
                         <label className="block text-xs font-medium text-stone-700">
                           {editingManagerId && mgrHasPassword
                             ? 'Nueva clave (opcional)'
-                            : 'Clave de acceso *'}
+                            : !apiUnavailable && Boolean(mgrUsername.trim())
+                              ? 'Clave de acceso *'
+                              : 'Clave de acceso (opcional)'}
                         </label>
                         <button
                           type="button"
@@ -2767,7 +2867,11 @@ export function AdminDashboardView({
                       <div className="relative">
                         <input
                           type={showMgrFormPass ? 'text' : 'password'}
-                          required={Boolean(mgrUsername.trim()) && (!editingManagerId || !mgrHasPassword)}
+                          required={
+                            !apiUnavailable &&
+                            Boolean(mgrUsername.trim()) &&
+                            (!editingManagerId || !mgrHasPassword)
+                          }
                           minLength={6}
                           maxLength={128}
                           value={mgrPassword}
@@ -2793,20 +2897,6 @@ export function AdminDashboardView({
                         </button>
                       </div>
                     </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Email Google del gerente (opcional)
-                    </label>
-                    <input
-                      type="email"
-                      maxLength={254}
-                      value={mgrEmail}
-                      onChange={(e) => setMgrEmail(e.target.value)}
-                      placeholder="gerente@empresa.com"
-                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                    />
                   </div>
                 </div>
               ) : (
