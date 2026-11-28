@@ -53,6 +53,11 @@ export function PaymentModal({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ orderId: order.id, accessToken }),
         });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          if (active) setCheckoutMode('sandbox');
+          return;
+        }
         const data = (await res.json()) as {
           mode?: 'stripe' | 'sandbox';
           checkoutUrl?: string;
@@ -132,13 +137,16 @@ export function PaymentModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-stone-950/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-stone-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Pasarela de pago seguro"
     >
-      <div className="bg-white border border-stone-200 rounded-xl max-w-md w-full overflow-hidden">
-        <div className="px-6 py-5 border-b border-stone-200 flex items-center justify-between">
+      <div className="bg-white border border-stone-200 rounded-t-3xl sm:rounded-xl max-w-md w-full max-h-[94dvh] flex flex-col overflow-hidden">
+        <div className="sm:hidden pt-2.5 pb-1 flex justify-center shrink-0">
+          <div className="w-10 h-1.5 rounded-full bg-stone-300" />
+        </div>
+        <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-stone-200 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2.5">
             <Lock className="w-4 h-4 text-emerald-800" />
             <h3 className="text-base font-semibold text-stone-900">
@@ -149,13 +157,13 @@ export function PaymentModal({
             type="button"
             onClick={onClose}
             aria-label="Cerrar pago"
-            className="p-1.5 text-stone-500 hover:text-stone-900 rounded-lg hover:bg-stone-100"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-500 hover:text-stone-900 rounded-lg hover:bg-stone-100 -mr-2"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-5 sm:p-6 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-6 space-y-5 overflow-y-auto">
           <div className="bg-stone-50 border border-stone-200 rounded-lg p-4 flex items-center justify-between">
             <div>
               <p className="text-xs text-stone-500">Pedido {order.orderCode}</p>
@@ -203,7 +211,7 @@ export function PaymentModal({
                   required
                   value={cardHolder}
                   onChange={(e) => setCardHolder(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
                 />
               </div>
 
@@ -220,7 +228,7 @@ export function PaymentModal({
                     placeholder="4242 4242 4242 4242"
                     value={cardNumber}
                     onChange={(e) => setCardNumber(formatCardNumber(e.target.value))}
-                    className="w-full pl-10 pr-3.5 py-2.5 text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
+                    className="w-full min-h-[44px] pl-10 pr-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
                   />
                 </div>
               </div>
@@ -237,7 +245,7 @@ export function PaymentModal({
                     placeholder="MM/AA"
                     value={expiry}
                     onChange={(e) => setExpiry(formatExpiry(e.target.value))}
-                    className="w-full px-3.5 py-2.5 text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
                   />
                 </div>
                 <div>
@@ -252,7 +260,7 @@ export function PaymentModal({
                     placeholder="123"
                     value={cvc}
                     onChange={(e) => setCvc(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    className="w-full px-3.5 py-2.5 text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-lg font-mono-num focus:outline-none focus:border-emerald-800"
                   />
                 </div>
               </div>
@@ -266,7 +274,7 @@ export function PaymentModal({
               <button
                 type="submit"
                 disabled={processing}
-                className="w-full py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800 disabled:opacity-50 transition-colors"
+                className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800 disabled:opacity-50 transition-colors"
               >
                 {processing
                   ? 'Procesando autorización...'

@@ -2,11 +2,17 @@ import { useEffect, useState } from 'react';
 import { Calendar, FileText, Hash, Phone, Search, UserCheck, X } from 'lucide-react';
 import type { BillingProfile, CustomerProfile, Product } from '../types.ts';
 import { formatMoney } from '../lib/format.ts';
+import {
+  findLocalCustomerProfile,
+  saveLocalCustomerProfile,
+} from '../lib/localCustomerStore.ts';
+import { CustomerLocationPicker } from './CustomerLocationPicker.tsx';
 
 interface BillingSetupModalProps {
   open: boolean;
   initialProfile: BillingProfile | null;
   pendingProduct: { product: Product; quantity: number } | null;
+  mapsQuotaExceeded?: boolean;
   onClose: () => void;
   onSaveProfile: (profile: BillingProfile) => void;
 }
@@ -29,6 +35,7 @@ export function BillingSetupModal({
   open,
   initialProfile,
   pendingProduct,
+  mapsQuotaExceeded = false,
   onClose,
   onSaveProfile,
 }: BillingSetupModalProps) {
@@ -42,6 +49,13 @@ export function BillingSetupModal({
   const [ruc, setRuc] = useState(initialProfile?.ruc || '');
   const [shippingAddress, setShippingAddress] = useState(
     initialProfile?.shippingAddress || ''
+  );
+  const [locationUrl, setLocationUrl] = useState(initialProfile?.locationUrl || '');
+  const [locationLat, setLocationLat] = useState<number | undefined>(
+    initialProfile?.locationLat
+  );
+  const [locationLng, setLocationLng] = useState<number | undefined>(
+    initialProfile?.locationLng
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingCode, setLoadingCode] = useState(false);
@@ -65,10 +79,16 @@ export function BillingSetupModal({
       setCustomerPhone(initialProfile.customerPhone);
       setRuc(initialProfile.ruc);
       setShippingAddress(initialProfile.shippingAddress || '');
+      setLocationUrl(initialProfile.locationUrl || '');
+      setLocationLat(initialProfile.locationLat);
+      setLocationLng(initialProfile.locationLng);
       return;
     }
 
     setClientCode('');
+    setLocationUrl('');
+    setLocationLat(undefined);
+    setLocationLng(undefined);
     let cancelled = false;
     async function loadGeneratedMeta() {
       setLoadingCode(true);
@@ -76,7 +96,10 @@ export function BillingSetupModal({
       const fallbackDate = new Date().toISOString();
       try {
         const res = await fetch('/api/orders/new-code');
-        if (!res.ok) throw new Error('fallback');
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error('fallback');
+        }
         const data = (await res.json()) as { orderCode: string; billingDate: string };
         if (!cancelled) {
           setOrderCode(data.orderCode || fallbackCode);
@@ -108,21 +131,54 @@ export function BillingSetupModal({
     }
     setLookingUpClient(true);
     setErrorMessage(null);
+
+    const applyCustomer = (customer: CustomerProfile) => {
+      setClientCode(customer.clientCode);
+      setCustomerName(customer.customerName);
+      setCustomerPhone(customer.customerPhone);
+      setRuc(customer.ruc);
+      setShippingAddress(customer.shippingAddress || '');
+      setLocationUrl(customer.locationUrl || '');
+      setLocationLat(customer.locationLat);
+      setLocationLng(customer.locationLng);
+      setShowReturningLookup(false);
+    };
+
     try {
       const res = await fetch(`/api/customers/${encodeURIComponent(clean)}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json') || res.status >= 500) {
+        const local = findLocalCustomerProfile(clean);
+        if (local) {
+          applyCustomer(local);
+          return;
+        }
+        setErrorMessage(
+          'No encontramos ese N° de cliente guardado en este dispositivo. Completa tus datos debajo para generar uno nuevo.'
+        );
+        return;
+      }
       const data = (await res.json()) as { error?: string; customer?: CustomerProfile };
       if (!res.ok || !data.customer) {
+        const local = findLocalCustomerProfile(clean);
+        if (local) {
+          applyCustomer(local);
+          return;
+        }
         setErrorMessage(data.error || 'No encontramos un cliente con ese número.');
         return;
       }
-      setClientCode(data.customer.clientCode);
-      setCustomerName(data.customer.customerName);
-      setCustomerPhone(data.customer.customerPhone);
-      setRuc(data.customer.ruc);
-      setShippingAddress(data.customer.shippingAddress || '');
-      setShowReturningLookup(false);
+      saveLocalCustomerProfile(data.customer);
+      applyCustomer(data.customer);
     } catch {
-      setErrorMessage('Error de conexión al buscar tus datos de cliente.');
+      const local = findLocalCustomerProfile(clean);
+      if (local) {
+        applyCustomer(local);
+        return;
+      }
+      setErrorMessage(
+        'No encontramos ese N° de cliente en este dispositivo. Completa tus datos debajo para continuar.'
+      );
     } finally {
       setLookingUpClient(false);
     }
@@ -134,6 +190,7 @@ export function BillingSetupModal({
     const cleanPhone = customerPhone.trim();
     const cleanRuc = ruc.trim();
     const cleanAddress = shippingAddress.trim();
+    const cleanLocationUrl = locationUrl.trim();
 
     if (cleanName.length < 2) {
       setErrorMessage('Ingresa tu Nombre o Razón Social.');
@@ -148,6 +205,37 @@ export function BillingSetupModal({
       return;
     }
 
+    const completeLocalFallback = () => {
+      const now = new Date().toISOString();
+      const localCode =
+        clientCode.trim().toUpperCase() ||
+        `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      saveLocalCustomerProfile({
+        clientCode: localCode,
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        ruc: cleanRuc,
+        shippingAddress: cleanAddress || undefined,
+        locationUrl: cleanLocationUrl || undefined,
+        locationLat,
+        locationLng,
+        createdAt: now,
+        updatedAt: now,
+      });
+      onSaveProfile({
+        clientCode: localCode,
+        orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
+        billingDate,
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        ruc: cleanRuc,
+        shippingAddress: cleanAddress || undefined,
+        locationUrl: cleanLocationUrl || undefined,
+        locationLat,
+        locationLng,
+      });
+    };
+
     setSavingProfile(true);
     setErrorMessage(null);
     try {
@@ -160,14 +248,28 @@ export function BillingSetupModal({
           customerPhone: cleanPhone,
           ruc: cleanRuc,
           shippingAddress: cleanAddress || undefined,
+          locationUrl: cleanLocationUrl || undefined,
+          locationLat,
+          locationLng,
         }),
       });
-      const data = (await res.json()) as { error?: string; customer?: CustomerProfile };
-      if (!res.ok || !data.customer) {
-        setErrorMessage(data.error || 'No se pudieron registrar tus datos de cliente.');
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json') || res.status === 404 || res.status >= 500) {
+        completeLocalFallback();
         return;
       }
 
+      const data = (await res.json()) as { error?: string; customer?: CustomerProfile };
+      if (!res.ok || !data.customer) {
+        if (res.status >= 400 && res.status < 500 && data.error) {
+          setErrorMessage(data.error);
+          return;
+        }
+        completeLocalFallback();
+        return;
+      }
+
+      saveLocalCustomerProfile(data.customer);
       onSaveProfile({
         clientCode: data.customer.clientCode,
         orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -176,9 +278,12 @@ export function BillingSetupModal({
         customerPhone: data.customer.customerPhone,
         ruc: data.customer.ruc,
         shippingAddress: data.customer.shippingAddress,
+        locationUrl: data.customer.locationUrl || cleanLocationUrl || undefined,
+        locationLat: data.customer.locationLat ?? locationLat,
+        locationLng: data.customer.locationLng ?? locationLng,
       });
     } catch {
-      setErrorMessage('Error de conexión al asignar tu número de cliente.');
+      completeLocalFallback();
     } finally {
       setSavingProfile(false);
     }
@@ -191,16 +296,16 @@ export function BillingSetupModal({
       aria-modal="true"
       aria-label="Datos de facturación del pedido"
     >
-      <div className="bg-white border border-stone-200 w-full sm:max-w-lg rounded-t-3xl sm:rounded-xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white border border-stone-200 w-full sm:max-w-lg rounded-t-3xl sm:rounded-xl max-h-[94dvh] flex flex-col overflow-hidden">
         {/* Mobile grab handle */}
-        <div className="sm:hidden pt-3 pb-1 flex justify-center">
+        <div className="sm:hidden pt-2.5 pb-1 flex justify-center shrink-0">
           <div className="w-10 h-1.5 rounded-full bg-stone-300" />
         </div>
 
         {/* Header */}
-        <div className="px-5 sm:px-6 py-4 border-b border-stone-200 flex items-start justify-between gap-4">
+        <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-stone-200 flex items-start justify-between gap-3 shrink-0">
           <div>
-            <h2 className="text-lg font-semibold text-stone-900">
+            <h2 className="text-base sm:text-lg font-semibold text-stone-900">
               Datos de facturación
             </h2>
             <p className="text-xs text-stone-500 mt-0.5">
@@ -211,7 +316,7 @@ export function BillingSetupModal({
             type="button"
             onClick={onClose}
             aria-label="Cerrar ventana"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-500 hover:text-stone-900 rounded-lg hover:bg-stone-100 -mr-2"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-500 hover:text-stone-900 rounded-lg hover:bg-stone-100 -mr-2 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -221,34 +326,34 @@ export function BillingSetupModal({
         <form
           id="billing-setup-form"
           onSubmit={handleSubmit}
-          className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-4"
+          className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-4"
         >
           {/* Automatic Order Code, Date & Client Code */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-stone-50 border border-stone-200 rounded-xl p-3.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3 bg-stone-50 border border-stone-200 rounded-xl p-3 sm:p-3.5">
             <div>
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-stone-500">
-                <Hash className="w-3.5 h-3.5 text-emerald-800" />
-                <span>Código de pedido</span>
+                <Hash className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                <span>Código pedido</span>
               </div>
-              <p className="text-sm font-semibold text-stone-900 font-mono-num mt-1">
+              <p className="text-xs sm:text-sm font-semibold text-stone-900 font-mono-num mt-0.5 sm:mt-1 truncate">
                 {loadingCode ? 'Generando...' : orderCode}
               </p>
             </div>
             <div>
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-stone-500">
-                <Calendar className="w-3.5 h-3.5 text-emerald-800" />
-                <span>Fecha automática</span>
+                <Calendar className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                <span>Fecha</span>
               </div>
-              <p className="text-sm font-semibold text-stone-900 font-mono-num mt-1">
+              <p className="text-xs sm:text-sm font-semibold text-stone-900 font-mono-num mt-0.5 sm:mt-1 truncate">
                 {formatReadableDate(billingDate)}
               </p>
             </div>
-            <div>
+            <div className="col-span-2 sm:col-span-1 pt-1 sm:pt-0 border-t sm:border-t-0 border-stone-200/70">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-stone-500">
-                <UserCheck className="w-3.5 h-3.5 text-emerald-800" />
+                <UserCheck className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
                 <span>N° Cliente único</span>
               </div>
-              <p className="text-xs sm:text-sm font-semibold text-emerald-900 font-mono-num mt-1">
+              <p className="text-xs sm:text-sm font-semibold text-emerald-900 font-mono-num mt-0.5 sm:mt-1">
                 {clientCode || 'Se asignará al guardar'}
               </p>
             </div>
@@ -259,7 +364,7 @@ export function BillingSetupModal({
               <button
                 type="button"
                 onClick={() => setShowReturningLookup((prev) => !prev)}
-                className="text-xs font-medium text-emerald-900 hover:underline self-start"
+                className="text-xs font-medium text-emerald-900 hover:underline self-start py-1"
               >
                 {showReturningLookup
                   ? 'Ocultar acceso con N° de cliente'
@@ -274,13 +379,13 @@ export function BillingSetupModal({
                     onChange={(e) => setLookupCodeInput(e.target.value.toUpperCase())}
                     placeholder="Ej. CLI-7K9P2M"
                     maxLength={20}
-                    className="flex-1 min-h-[40px] px-3 py-2 text-sm font-mono-num uppercase bg-white border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
+                    className="flex-1 min-h-[44px] px-3 py-2 text-base sm:text-sm font-mono-num uppercase bg-white border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
                   />
                   <button
                     type="button"
                     disabled={lookingUpClient}
                     onClick={() => void handleLookupReturningClient()}
-                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-stone-900 rounded-lg hover:bg-stone-800 disabled:opacity-60 whitespace-nowrap"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-stone-900 rounded-lg hover:bg-stone-800 disabled:opacity-60 whitespace-nowrap"
                   >
                     <Search className="w-3.5 h-3.5" />
                     {lookingUpClient ? 'Cargando...' : 'Cargar datos'}
@@ -381,6 +486,18 @@ export function BillingSetupModal({
             />
           </div>
 
+          <CustomerLocationPicker
+            locationUrl={locationUrl}
+            locationLat={locationLat}
+            locationLng={locationLng}
+            quotaExceeded={mapsQuotaExceeded}
+            onChange={(next) => {
+              setLocationUrl(next.locationUrl);
+              setLocationLat(next.locationLat);
+              setLocationLng(next.locationLng);
+            }}
+          />
+
           {errorMessage && (
             <p className="text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5">
               {errorMessage}
@@ -389,7 +506,7 @@ export function BillingSetupModal({
         </form>
 
         {/* Sticky Bottom Action */}
-        <div className="px-5 sm:px-6 py-4 border-t border-stone-200 bg-stone-50">
+        <div className="px-4 sm:px-6 pt-3.5 pb-[calc(0.95rem+env(safe-area-inset-bottom))] sm:py-4 border-t border-stone-200 bg-stone-50 shrink-0">
           <button
             type="submit"
             form="billing-setup-form"

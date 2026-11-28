@@ -12,6 +12,7 @@ import {
   Bell,
   Building2,
   Check,
+  CheckCircle2,
   Copy,
   Database,
   Edit3,
@@ -27,10 +28,12 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Upload,
   UserPlus,
+  X,
 } from 'lucide-react';
 import type {
   AdminRoleInfo,
@@ -43,6 +46,7 @@ import type {
   Product,
   RealtimeNotification,
   StoreConfig,
+  WhatsAppCloudCredentialsStatus,
   WhatsAppMessageLog,
 } from '../types.ts';
 import {
@@ -88,6 +92,7 @@ interface AdminDashboardViewProps {
   liveNotifications: RealtimeNotification[];
   onRefreshPublicCatalog: () => void;
   onSelectManagerPreview: (managerId: string | null) => void;
+  onActiveStaffManagerChange?: (manager: Manager | null) => void;
   onOpenProfilePreferences?: () => void;
   onSyncDashboardData: (data: {
     orders: Order[];
@@ -139,6 +144,7 @@ export function AdminDashboardView({
   liveNotifications,
   onRefreshPublicCatalog,
   onSelectManagerPreview,
+  onActiveStaffManagerChange,
   onOpenProfilePreferences,
   onSyncDashboardData,
 }: AdminDashboardViewProps) {
@@ -155,6 +161,7 @@ export function AdminDashboardView({
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const orderInspectorRef = useRef<HTMLDivElement>(null);
   const [statusNote, setStatusNote] = useState('');
   const [updatingOrder, setUpdatingOrder] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
@@ -173,6 +180,7 @@ export function AdminDashboardView({
     senderCompany?: string;
     senderWhatsapp?: string;
   } | null>(null);
+  const [shareCatalogModalOpen, setShareCatalogModalOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Manager Username/Password Login state
@@ -191,6 +199,10 @@ export function AdminDashboardView({
   const [mgrEmail, setMgrEmail] = useState('');
   const [mgrCompany, setMgrCompany] = useState('');
   const [mgrRuc, setMgrRuc] = useState('');
+  const [mgrLogoUrl, setMgrLogoUrl] = useState('');
+  const [uploadingMgrLogo, setUploadingMgrLogo] = useState(false);
+  const [mgrLogoError, setMgrLogoError] = useState<string | null>(null);
+  const mgrLogoFileInputRef = useRef<HTMLInputElement>(null);
   const [mgrPhone, setMgrPhone] = useState('');
   const [mgrAlias, setMgrAlias] = useState('');
   const [mgrBankName, setMgrBankName] = useState('');
@@ -213,6 +225,10 @@ export function AdminDashboardView({
 
   // Store Config Form state (Super Admin)
   const [cfgName, setCfgName] = useState(config.storeName);
+  const [cfgLogoUrl, setCfgLogoUrl] = useState(config.logoUrl || '');
+  const [uploadingCfgLogo, setUploadingCfgLogo] = useState(false);
+  const [cfgLogoError, setCfgLogoError] = useState<string | null>(null);
+  const cfgLogoFileInputRef = useRef<HTMLInputElement>(null);
   const [cfgPhone, setCfgPhone] = useState(config.whatsappNumber);
   const [cfgCurrency, setCfgCurrency] = useState<CurrencyCode>(config.currency);
   const [cfgWelcome, setCfgWelcome] = useState(config.welcomeMessage);
@@ -222,8 +238,25 @@ export function AdminDashboardView({
   const [cfgBankHolder, setCfgBankHolder] = useState(config.bankAccountHolder || '');
   const [savingConfig, setSavingConfig] = useState(false);
 
+  // WhatsApp Cloud API Credentials state (Super Admin only, stored server-side)
+  const [waCloudStatus, setWaCloudStatus] = useState<WhatsAppCloudCredentialsStatus | null>(null);
+  const [waCloudToken, setWaCloudToken] = useState('');
+  const [showWaCloudToken, setShowWaCloudToken] = useState(false);
+  const [waCloudPhoneId, setWaCloudPhoneId] = useState('');
+  const [waCloudAccountId, setWaCloudAccountId] = useState('');
+  const [waCloudVerifyToken, setWaCloudVerifyToken] = useState('');
+  const [showWaCloudVerifyToken, setShowWaCloudVerifyToken] = useState(false);
+  const [savingWaCloud, setSavingWaCloud] = useState(false);
+  const [testingWaCloud, setTestingWaCloud] = useState(false);
+  const [deletingWaCloud, setDeletingWaCloud] = useState(false);
+  const [waCloudFeedback, setWaCloudFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   useEffect(() => {
     setCfgName(config.storeName);
+    setCfgLogoUrl(config.logoUrl || '');
     setCfgPhone(config.whatsappNumber);
     setCfgCurrency(config.currency);
     setCfgWelcome(config.welcomeMessage);
@@ -244,6 +277,9 @@ export function AdminDashboardView({
       setMgrEmail('');
       setMgrCompany('');
       setMgrRuc('');
+      setMgrLogoUrl('');
+      setMgrLogoError(null);
+      if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
       setMgrPhone('');
       setMgrAlias('');
       setMgrBankName('');
@@ -261,6 +297,9 @@ export function AdminDashboardView({
     setMgrEmail(mgr.ownerEmail || '');
     setMgrCompany(mgr.companyName);
     setMgrRuc(mgr.companyRuc || '');
+    setMgrLogoUrl(mgr.logoUrl || '');
+    setMgrLogoError(null);
+    if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
     setMgrPhone(mgr.whatsappNumber);
     setMgrAlias(mgr.paymentAlias || '');
     setMgrBankName(mgr.bankName || '');
@@ -576,6 +615,36 @@ export function AdminDashboardView({
   const isSuperAdmin = roleInfo?.role === 'super_admin';
   const isManager = roleInfo?.role === 'manager';
 
+  useEffect(() => {
+    onActiveStaffManagerChange?.(roleInfo?.role === 'manager' ? roleInfo.manager : null);
+  }, [roleInfo, onActiveStaffManagerChange]);
+
+  const loadWhatsAppCloudStatus = useCallback(async () => {
+    if (!user || !isSuperAdmin || apiUnavailable) return;
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/admin/whatsapp-cloud', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) return;
+      const data = (await res.json()) as { status?: WhatsAppCloudCredentialsStatus };
+      if (data.status) {
+        setWaCloudStatus(data.status);
+        setWaCloudPhoneId(data.status.phoneNumberId || '');
+        setWaCloudAccountId(data.status.businessAccountId || '');
+      }
+    } catch {
+      // Non-fatal if server unavailable
+    }
+  }, [user, isSuperAdmin, apiUnavailable]);
+
+  useEffect(() => {
+    if (isSuperAdmin && !apiUnavailable) {
+      void loadWhatsAppCloudStatus();
+    }
+  }, [isSuperAdmin, apiUnavailable, loadWhatsAppCloudStatus]);
+
   async function handleGoogleLogin() {
     setAuthError(null);
     onManagerTokenChange?.(null);
@@ -765,13 +834,65 @@ export function AdminDashboardView({
     }
   }
 
+  function buildCustomerOnlyCatalogUrl(targetManagerId?: string, selectedIds?: string[]): string {
+    const queryParams = new URLSearchParams({ catalogo: '1', solo: '1' });
+    if (targetManagerId) queryParams.set('gerente', targetManagerId);
+    if (selectedIds && selectedIds.length > 0) {
+      queryParams.set('productos', selectedIds.join(','));
+    }
+    return `${window.location.origin}/?${queryParams.toString()}`;
+  }
+
+  function buildCustomerOnlyWhatsappData(params: {
+    customerName?: string;
+    customerPhone?: string;
+    managerId?: string;
+    selectedIds?: string[];
+  }) {
+    const targetManagerId = isSuperAdmin ? params.managerId || undefined : roleInfo?.manager?.id;
+    const selectedMgr = targetManagerId
+      ? managers.find((m) => m.id === targetManagerId) ||
+        (roleInfo?.manager?.id === targetManagerId ? roleInfo.manager : undefined)
+      : undefined;
+    const ids = params.selectedIds || [];
+    const selectedProds =
+      ids.length > 0
+        ? products.filter((p) => ids.includes(p.id) && p.active)
+        : products.filter((p) => p.active && p.stock > 0);
+    const catalogUrl = buildCustomerOnlyCatalogUrl(targetManagerId, ids);
+    const brandTitle = selectedMgr
+      ? `${selectedMgr.companyName} (${selectedMgr.managerName})`
+      : config.storeName;
+    const greetingName = params.customerName?.trim() ? ` ${params.customerName.trim()}` : '';
+    const msgLines = [
+      `Hola${greetingName}, te compartimos el catálogo de *${brandTitle}*:`,
+      ...selectedProds
+        .slice(0, 12)
+        .map((p, idx) => `${idx + 1}. *${p.name}* — ${formatMoney(p.priceCents, p.currency)}`),
+      '',
+      `Explora y selecciona tus productos aquí:\n${catalogUrl}`,
+    ];
+    const phoneDigits = (params.customerPhone || '').replace(/[^\d]/g, '');
+    const whatsappUrl =
+      phoneDigits.length >= 7
+        ? `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msgLines.join('\n'))}`
+        : `https://wa.me/?text=${encodeURIComponent(msgLines.join('\n'))}`;
+    return {
+      whatsappUrl,
+      catalogUrl,
+      senderCompany: selectedMgr?.companyName || config.storeName,
+      senderWhatsapp: selectedMgr?.whatsappNumber || config.whatsappNumber,
+    };
+  }
+
   async function handleSendWhatsAppCatalog(e: React.FormEvent) {
     e.preventDefault();
     const idToken = await getAuthBearerToken();
     if (!idToken) return;
     setActionBanner(null);
+    const cleanDigits = waCustomerPhone.replace(/[^\d]/g, '');
     try {
-      if (!apiUnavailable) {
+      if (!apiUnavailable && cleanDigits.length >= 7) {
         const res = await fetch('/api/admin/whatsapp/send-catalog', {
           method: 'POST',
           headers: {
@@ -812,39 +933,18 @@ export function AdminDashboardView({
         setApiUnavailable(true);
       }
 
-      const targetManagerId = isSuperAdmin ? waManagerId || undefined : roleInfo?.manager?.id;
-      const selectedMgr = targetManagerId
-        ? managers.find((m) => m.id === targetManagerId)
-        : undefined;
-      const selectedProds =
-        waSelectedProductIds.length > 0
-          ? products.filter((p) => waSelectedProductIds.includes(p.id))
-          : products.filter((p) => p.active && p.stock > 0);
-      const queryParams = new URLSearchParams({ catalogo: '1' });
-      if (targetManagerId) queryParams.set('gerente', targetManagerId);
-      if (waSelectedProductIds.length > 0) {
-        queryParams.set('productos', waSelectedProductIds.join(','));
-      }
-      const catalogUrl = `${window.location.origin}/?${queryParams.toString()}`;
-      const brandTitle = selectedMgr
-        ? `${selectedMgr.companyName} (${selectedMgr.managerName})`
-        : config.storeName;
-      const msgLines = [
-        `Hola ${waCustomerName.trim() || ''}, te compartimos el catálogo de *${brandTitle}*:`,
-        ...selectedProds
-          .slice(0, 12)
-          .map((p, idx) => `${idx + 1}. *${p.name}* — ${formatMoney(p.priceCents, p.currency)}`),
-        '',
-        `Explora y confirma tu pedido aquí:\n${catalogUrl}`,
-      ];
-      const phoneDigits = waCustomerPhone.replace(/[^\d]/g, '');
-      const whatsappUrl = `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msgLines.join('\n'))}`;
+      const localResult = buildCustomerOnlyWhatsappData({
+        customerName: waCustomerName,
+        customerPhone: waCustomerPhone,
+        managerId: waManagerId,
+        selectedIds: waSelectedProductIds,
+      });
       setWaSendResult({
-        whatsappUrl,
-        catalogUrl,
+        whatsappUrl: localResult.whatsappUrl,
+        catalogUrl: localResult.catalogUrl,
         dispatchedViaCloudApi: false,
-        senderCompany: selectedMgr?.companyName || config.storeName,
-        senderWhatsapp: selectedMgr?.whatsappNumber || config.whatsappNumber,
+        senderCompany: localResult.senderCompany,
+        senderWhatsapp: localResult.senderWhatsapp,
       });
     } catch {
       setActionBanner('Error al preparar el catálogo para WhatsApp.');
@@ -865,6 +965,7 @@ export function AdminDashboardView({
       if (mgr.username) payload.username = mgr.username;
       if (mgr.ownerEmail) payload.ownerEmail = mgr.ownerEmail;
       if (mgr.companyRuc) payload.companyRuc = mgr.companyRuc;
+      if (mgr.logoUrl !== undefined) payload.logoUrl = mgr.logoUrl || '';
       if (mgr.paymentAlias) payload.paymentAlias = mgr.paymentAlias;
       if (mgr.bankName) payload.bankName = mgr.bankName;
       if (mgr.bankAccountNumber) payload.bankAccountNumber = mgr.bankAccountNumber;
@@ -896,6 +997,7 @@ export function AdminDashboardView({
             companyName: mgr.companyName,
             whatsappNumber: mgr.whatsappNumber,
             ...(mgr.companyRuc !== undefined ? { companyRuc: mgr.companyRuc || '' } : {}),
+            ...(mgr.logoUrl !== undefined ? { logoUrl: mgr.logoUrl || '' } : {}),
             ...(mgr.paymentAlias !== undefined ? { paymentAlias: mgr.paymentAlias || '' } : {}),
             ...(mgr.bankName !== undefined ? { bankName: mgr.bankName || '' } : {}),
             ...(mgr.bankAccountNumber !== undefined
@@ -935,6 +1037,7 @@ export function AdminDashboardView({
     try {
       const targetId = isManager ? roleInfo?.manager?.id || null : editingManagerId;
       const isEditing = Boolean(targetId);
+      const normalizedLogo = mgrLogoUrl.trim();
 
       if (!apiUnavailable) {
         const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
@@ -953,6 +1056,7 @@ export function AdminDashboardView({
             ownerEmail: isSuperAdmin ? mgrEmail.trim().toLowerCase() : undefined,
             companyName: mgrCompany,
             companyRuc: mgrRuc || undefined,
+            logoUrl: normalizedLogo,
             whatsappNumber: mgrPhone,
             paymentAlias: mgrAlias || undefined,
             bankName: mgrBankName || undefined,
@@ -974,16 +1078,22 @@ export function AdminDashboardView({
             await syncManagerToFirestore(data.manager, !isEditing);
           }
 
+          const saved = data.manager;
           if (isSuperAdmin) {
             populateManagerForm(null);
           } else {
-            populateManagerForm(data.manager);
+            populateManagerForm(saved);
+            setRoleInfo((prev) =>
+              prev && prev.role === 'manager' ? { ...prev, manager: saved } : prev
+            );
+            onActiveStaffManagerChange?.(saved);
           }
           setActionBanner(
             isEditing
-              ? `Datos y credenciales de "${data.manager.companyName}" actualizados.`
+              ? `Datos y marca de "${data.manager.companyName}" actualizados.`
               : `Gerente "${data.manager.managerName}" (${data.manager.companyName}) registrado${data.manager.username ? ` · Usuario: @${data.manager.username}` : ''}.`
           );
+          onRefreshPublicCatalog();
           await fetchAdminDashboard();
           return;
         }
@@ -991,6 +1101,10 @@ export function AdminDashboardView({
       }
 
       if (!user) return;
+      if (normalizedLogo && !normalizedLogo.startsWith('/') && !normalizedLogo.startsWith('https://')) {
+        setActionBanner('El logo debe ser una URL HTTPS válida o una imagen subida al servidor.');
+        return;
+      }
       const now = new Date().toISOString();
       const existingMgr = targetId ? managers.find((m) => m.id === targetId) : undefined;
       const savedManager: Manager = {
@@ -1004,6 +1118,7 @@ export function AdminDashboardView({
         managerName: mgrName.trim(),
         companyName: mgrCompany.trim(),
         companyRuc: mgrRuc.trim() || undefined,
+        logoUrl: normalizedLogo || undefined,
         whatsappNumber: mgrPhone.trim(),
         paymentAlias: mgrAlias.trim() || undefined,
         bankName: mgrBankName.trim() || undefined,
@@ -1018,6 +1133,10 @@ export function AdminDashboardView({
         populateManagerForm(null);
       } else {
         populateManagerForm(savedManager);
+        setRoleInfo((prev) =>
+          prev && prev.role === 'manager' ? { ...prev, manager: savedManager } : prev
+        );
+        onActiveStaffManagerChange?.(savedManager);
       }
       setActionBanner(
         mgrPassword
@@ -1347,14 +1466,58 @@ export function AdminDashboardView({
     }
   }
 
+  async function handleLogoFileUpload(params: {
+    file: File | undefined;
+    onSuccess: (url: string) => void;
+    onError: (msg: string | null) => void;
+    setLoading: (loading: boolean) => void;
+  }) {
+    const { file, onSuccess, onError, setLoading } = params;
+    if (!file) return;
+    const idToken = await getAuthBearerToken();
+    if (!idToken) return;
+    onError(null);
+    setLoading(true);
+    try {
+      const { blob, contentType } = await prepareProductImageBlob(file);
+      const res = await fetch('/api/admin/upload-image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: blob,
+      });
+      const respType = res.headers.get('content-type') || '';
+      if (!respType.includes('application/json')) {
+        onError(
+          'La carga directa de archivos requiere el servidor Node/Express. En hosting estático puedes pegar una URL HTTPS del logo.'
+        );
+        return;
+      }
+      const data = (await res.json()) as { imageUrl?: string; error?: string };
+      if (!res.ok || !data.imageUrl) {
+        onError(data.error || 'No se pudo subir el logo al servidor.');
+        return;
+      }
+      onSuccess(data.imageUrl);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'No se pudo procesar el archivo de logo.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleSaveConfig(e: React.FormEvent) {
     e.preventDefault();
     if (!user || !isSuperAdmin) return;
     setSavingConfig(true);
     setActionBanner(null);
     try {
+      const normalizedLogoUrl = cfgLogoUrl.trim();
       const nextCfg: StoreConfig = {
         storeName: cfgName,
+        logoUrl: normalizedLogoUrl || undefined,
         whatsappNumber: cfgPhone,
         currency: cfgCurrency,
         welcomeMessage: cfgWelcome,
@@ -1375,6 +1538,7 @@ export function AdminDashboardView({
           },
           body: JSON.stringify({
             storeName: cfgName,
+            logoUrl: normalizedLogoUrl,
             whatsappNumber: cfgPhone,
             currency: cfgCurrency,
             welcomeMessage: cfgWelcome,
@@ -1390,15 +1554,22 @@ export function AdminDashboardView({
             await syncStoreConfigToFirestore(nextCfg);
             onRefreshPublicCatalog();
             await fetchAdminDashboard();
-            setActionBanner('Configuración general, WhatsApp y datos de cobro guardados.');
+            setActionBanner('Configuración general, logo, WhatsApp y datos de cobro guardados.');
+          } else {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            setActionBanner(errData.error || 'No se pudo guardar la configuración.');
           }
           return;
         }
         setApiUnavailable(true);
       }
 
+      if (normalizedLogoUrl && !normalizedLogoUrl.startsWith('/') && !normalizedLogoUrl.startsWith('https://')) {
+        setActionBanner('El logo debe ser una URL HTTPS válida o una imagen subida al servidor.');
+        return;
+      }
       await syncStoreConfigToFirestore(nextCfg);
-      setActionBanner('Configuración general y datos de cobro guardados en Firestore.');
+      setActionBanner('Configuración general y logo guardados en Firestore.');
       if (roleInfo) {
         await loadFirestoreDashboard(roleInfo);
       }
@@ -1407,8 +1578,198 @@ export function AdminDashboardView({
     }
   }
 
+  async function handleSaveWhatsAppCloud(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user || !isSuperAdmin) return;
+    setWaCloudFeedback(null);
+
+    const trimmedToken = waCloudToken.trim();
+    const trimmedPhoneId = waCloudPhoneId.trim();
+    const trimmedAccountId = waCloudAccountId.trim();
+    const trimmedVerify = waCloudVerifyToken.trim();
+
+    if (!trimmedToken && !waCloudStatus?.hasAccessToken) {
+      setWaCloudFeedback({
+        type: 'error',
+        message: 'Ingresa el Token de acceso (Access Token) de WhatsApp Cloud API.',
+      });
+      return;
+    }
+    if (!/^\d{5,40}$/.test(trimmedPhoneId)) {
+      setWaCloudFeedback({
+        type: 'error',
+        message: 'El ID de número de teléfono debe contener solo dígitos (entre 5 y 40 números).',
+      });
+      return;
+    }
+    if (!/^\d{5,40}$/.test(trimmedAccountId)) {
+      setWaCloudFeedback({
+        type: 'error',
+        message:
+          'El ID de cuenta de WhatsApp Business debe contener solo dígitos (entre 5 y 40 números).',
+      });
+      return;
+    }
+
+    setSavingWaCloud(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/admin/whatsapp-cloud', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          ...(trimmedToken ? { accessToken: trimmedToken } : {}),
+          phoneNumberId: trimmedPhoneId,
+          businessAccountId: trimmedAccountId,
+          ...(trimmedVerify ? { verifyToken: trimmedVerify } : {}),
+        }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setApiUnavailable(true);
+        setWaCloudFeedback({
+          type: 'error',
+          message:
+            'El guardado de credenciales API requiere el servidor Node/Express activo (no disponible en hosting estático).',
+        });
+        return;
+      }
+      const data = (await res.json()) as {
+        status?: WhatsAppCloudCredentialsStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.status) {
+        setWaCloudFeedback({
+          type: 'error',
+          message: data.error || 'No se pudieron guardar las credenciales de WhatsApp Cloud.',
+        });
+        return;
+      }
+      setWaCloudStatus(data.status);
+      setWaCloudPhoneId(data.status.phoneNumberId);
+      setWaCloudAccountId(data.status.businessAccountId);
+      setWaCloudToken('');
+      setWaCloudVerifyToken('');
+      setShowWaCloudToken(false);
+      setShowWaCloudVerifyToken(false);
+      setWaCloudFeedback({
+        type: 'success',
+        message:
+          'Credenciales de WhatsApp Cloud API guardadas de forma segura en el servidor. El envío automatizado de pedidos está activo.',
+      });
+      setActionBanner('Credenciales de WhatsApp Cloud API actualizadas.');
+      onRefreshPublicCatalog();
+    } catch {
+      setWaCloudFeedback({
+        type: 'error',
+        message: 'Error de conexión al guardar las credenciales en el servidor.',
+      });
+    } finally {
+      setSavingWaCloud(false);
+    }
+  }
+
+  async function handleTestWhatsAppCloud() {
+    if (!user || !isSuperAdmin) return;
+    setWaCloudFeedback(null);
+    setTestingWaCloud(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/admin/whatsapp-cloud/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          ...(waCloudToken.trim() ? { accessToken: waCloudToken.trim() } : {}),
+          ...(waCloudPhoneId.trim() ? { phoneNumberId: waCloudPhoneId.trim() } : {}),
+          ...(waCloudAccountId.trim() ? { businessAccountId: waCloudAccountId.trim() } : {}),
+        }),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setApiUnavailable(true);
+        setWaCloudFeedback({
+          type: 'error',
+          message: 'La verificación de conexión requiere el servidor Node/Express activo.',
+        });
+        return;
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        verifiedName?: string | null;
+        displayPhoneNumber?: string | null;
+        accountName?: string | null;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setWaCloudFeedback({
+          type: 'error',
+          message: data.error || 'Meta rechazó las credenciales ingresadas.',
+        });
+        return;
+      }
+      const details = [
+        data.verifiedName ? `Nombre: ${data.verifiedName}` : null,
+        data.displayPhoneNumber ? `Número: ${data.displayPhoneNumber}` : null,
+        data.accountName ? `Cuenta: ${data.accountName}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      setWaCloudFeedback({
+        type: 'success',
+        message: details
+          ? `Conexión verificada con Meta Graph API (${details}).`
+          : 'Conexión verificada con Meta Graph API.',
+      });
+    } catch {
+      setWaCloudFeedback({
+        type: 'error',
+        message: 'No se pudo completar la prueba de conexión con Meta.',
+      });
+    } finally {
+      setTestingWaCloud(false);
+    }
+  }
+
+  async function handleDeleteWhatsAppCloud() {
+    if (!user || !isSuperAdmin) return;
+    setWaCloudFeedback(null);
+    setDeletingWaCloud(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/admin/whatsapp-cloud', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return;
+      const data = (await res.json()) as { status?: WhatsAppCloudCredentialsStatus };
+      if (res.ok && data.status) {
+        setWaCloudStatus(data.status);
+        setWaCloudPhoneId(data.status.phoneNumberId || '');
+        setWaCloudAccountId(data.status.businessAccountId || '');
+        setWaCloudToken('');
+        setWaCloudVerifyToken('');
+        setWaCloudFeedback({
+          type: 'success',
+          message: data.status.configured
+            ? 'Credenciales del panel eliminadas. Siguen activas las variables de entorno.'
+            : 'Credenciales eliminadas del servidor. Los envíos vuelven al modo enlace directo (wa.me).',
+        });
+        onRefreshPublicCatalog();
+      }
+    } finally {
+      setDeletingWaCloud(false);
+    }
+  }
+
   function buildManagerCatalogUrl(managerId: string): string {
-    return `${window.location.origin}/?catalogo=1&gerente=${encodeURIComponent(managerId)}`;
+    return `${window.location.origin}/?catalogo=1&solo=1&gerente=${encodeURIComponent(managerId)}`;
   }
 
   function handleCopyText(key: string, value: string) {
@@ -1585,72 +1946,83 @@ export function AdminDashboardView({
       ];
 
   return (
-    <section className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-8 space-y-6">
+    <section className="max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-24 md:pb-8 space-y-5 sm:space-y-6">
       {/* Workspace Header & Tab Switcher */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 border-b border-stone-200">
-        <div>
-          <p className="text-xs text-stone-500">
-            {isSuperAdmin
-              ? `Administrador General · ${roleInfo.email} · WhatsApp ${config.whatsappNumber}`
-              : `Gerente: ${roleInfo.manager?.managerName} · ${roleInfo.manager?.companyName} · ${roleInfo.email}`}{' '}
-            · {liveNotifications.length} eventos
-          </p>
-          <h1 className="text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5">
-            {isSuperAdmin ? 'Centro de Operaciones y Gerencias' : roleInfo.manager?.companyName}
-          </h1>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-xl overflow-x-auto max-w-full">
-            {availableTabs.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setActiveTab(tab.key)}
-                className={`min-h-[36px] px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                  activeTab === tab.key
-                    ? 'bg-white text-stone-900 shadow-xs'
-                    : 'text-stone-600 hover:text-stone-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+      <div className="flex flex-col gap-4 pb-5 sm:pb-6 border-b border-stone-200">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs text-stone-500 break-words">
+              {isSuperAdmin
+                ? `Administrador General · ${roleInfo.email} · WhatsApp ${config.whatsappNumber}`
+                : `Gerente: ${roleInfo.manager?.managerName} · ${roleInfo.manager?.companyName} · ${roleInfo.email}`}{' '}
+              · {liveNotifications.length} eventos
+            </p>
+            <h1 className="text-xl sm:text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5 truncate">
+              {isSuperAdmin ? 'Centro de Operaciones y Gerencias' : roleInfo.manager?.companyName}
+            </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={handleEnableAdminPush}
-            className={`min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
-              pushEnabled
-                ? 'border-emerald-800 bg-emerald-50 text-emerald-900'
-                : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
-            }`}
-          >
-            <Bell className="w-3.5 h-3.5" />
-            {pushEnabled ? 'Push activo' : 'Activar Push'}
-          </button>
-
-          {onOpenProfilePreferences && user && (
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={onOpenProfilePreferences}
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap shrink-0"
+              onClick={() => setShareCatalogModalOpen(true)}
+              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap"
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              Preferencias
+              <Send className="w-3.5 h-3.5 shrink-0" />
+              <span>Enviar catálogo</span>
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            aria-label="Cerrar sesión"
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap shrink-0"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Salir
-          </button>
+            <button
+              type="button"
+              onClick={handleEnableAdminPush}
+              className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                pushEnabled
+                  ? 'border-emerald-800 bg-emerald-50 text-emerald-900'
+                  : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
+              }`}
+            >
+              <Bell className="w-3.5 h-3.5 shrink-0" />
+              <span>{pushEnabled ? 'Push activo' : 'Activar Push'}</span>
+            </button>
+
+            {onOpenProfilePreferences && user && (
+              <button
+                type="button"
+                onClick={onOpenProfilePreferences}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span>Preferencias</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              aria-label="Cerrar sesión"
+              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span>Salir</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-xl overflow-x-auto max-w-full self-start w-full lg:w-auto">
+          {availableTabs.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setActiveTab(tab.key)}
+              className={`min-h-[40px] px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 flex-1 sm:flex-initial text-center ${
+                activeTab === tab.key
+                  ? 'bg-white text-stone-900 shadow-xs'
+                  : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -1671,28 +2043,28 @@ export function AdminDashboardView({
       {activeTab === 'orders' && (
         <div className="space-y-6">
           {/* 4-column KPI strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5">
               <p className="text-xs text-stone-500">Pedidos recibidos</p>
-              <p className="text-2xl font-semibold text-stone-900 font-mono-num mt-1">
+              <p className="text-xl sm:text-2xl font-semibold text-stone-900 font-mono-num mt-1 truncate">
                 {kpis.totalOrders}
               </p>
             </div>
-            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5">
               <p className="text-xs text-stone-500">Ingresos confirmados</p>
-              <p className="text-2xl font-semibold text-emerald-900 font-mono-num mt-1">
+              <p className="text-xl sm:text-2xl font-semibold text-emerald-900 font-mono-num mt-1 truncate">
                 {formatMoney(kpis.paidRevenueCents, config.currency)}
               </p>
             </div>
-            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5">
               <p className="text-xs text-stone-500">Por procesar</p>
-              <p className="text-2xl font-semibold text-stone-900 font-mono-num mt-1">
+              <p className="text-xl sm:text-2xl font-semibold text-stone-900 font-mono-num mt-1 truncate">
                 {kpis.pendingCount}
               </p>
             </div>
-            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+            <div className="bg-white border border-stone-200 rounded-2xl p-4 sm:p-5">
               <p className="text-xs text-stone-500">Entregados</p>
-              <p className="text-2xl font-semibold text-stone-900 font-mono-num mt-1">
+              <p className="text-xl sm:text-2xl font-semibold text-stone-900 font-mono-num mt-1 truncate">
                 {kpis.deliveredCount}
               </p>
             </div>
@@ -1741,8 +2113,18 @@ export function AdminDashboardView({
                       <button
                         key={order.id}
                         type="button"
-                        onClick={() => setSelectedOrder(order)}
-                        className={`w-full text-left px-5 py-4 flex items-center justify-between gap-4 transition-colors ${
+                        onClick={() => {
+                          setSelectedOrder(order);
+                          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+                            window.setTimeout(() => {
+                              orderInspectorRef.current?.scrollIntoView({
+                                behavior: 'smooth',
+                                block: 'start',
+                              });
+                            }, 50);
+                          }
+                        }}
+                        className={`w-full text-left px-4 sm:px-5 py-3.5 sm:py-4 flex items-center justify-between gap-3 sm:gap-4 transition-colors ${
                           selected ? 'bg-stone-100/80' : 'hover:bg-stone-50'
                         }`}
                       >
@@ -1789,7 +2171,10 @@ export function AdminDashboardView({
             </div>
 
             {/* Order Processing Inspector */}
-            <div className="lg:col-span-5 bg-white border border-stone-200 rounded-2xl p-6">
+            <div
+              ref={orderInspectorRef}
+              className="lg:col-span-5 bg-white border border-stone-200 rounded-2xl p-4 sm:p-6 scroll-mt-20"
+            >
               {!selectedOrder ? (
                 <div className="py-12 text-center">
                   <p className="text-sm font-medium text-stone-900">
@@ -1869,7 +2254,7 @@ export function AdminDashboardView({
                       value={statusNote}
                       onChange={(e) => setStatusNote(e.target.value)}
                       placeholder="Ej. Guía de envío #9042 o horario estimado"
-                      className="w-full min-h-[40px] px-3 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
+                      className="w-full min-h-[42px] px-3 py-2 text-base sm:text-xs border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
                     />
 
                     <div className="grid grid-cols-2 gap-2">
@@ -1887,9 +2272,9 @@ export function AdminDashboardView({
                           type="button"
                           disabled={updatingOrder || selectedOrder.status === targetStatus}
                           onClick={() => void handleUpdateOrderStatus(selectedOrder, targetStatus)}
-                          className={`min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl border transition-colors disabled:opacity-40 ${
+                          className={`min-h-[42px] px-3 py-2 text-xs font-medium rounded-xl border transition-colors disabled:opacity-40 ${
                             targetStatus === 'cancelled'
-                              ? 'border-rose-200 text-rose-700 hover:bg-rose-50'
+                              ? 'col-span-2 border-rose-200 text-rose-700 hover:bg-rose-50'
                               : 'border-stone-200 text-stone-800 hover:bg-stone-100'
                           }`}
                         >
@@ -1918,6 +2303,32 @@ export function AdminDashboardView({
                   ? 'Elige si envías el catálogo con el número del Administrador General o el de un Gerente para que reciba los pedidos y muestre sus datos de cobro.'
                   : `El catálogo incluirá el nombre de ${roleInfo.manager?.companyName}, tu número (${roleInfo.manager?.whatsappNumber}) y tus datos de cobro.`}
               </p>
+            </div>
+
+            <div
+              className={`rounded-xl px-3.5 py-2.5 border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                integrations.whatsappCloudConfigured
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-stone-50 border-stone-200 text-stone-700'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                {integrations.whatsappCloudConfigured
+                  ? 'WhatsApp Cloud API activo: los pedidos y catálogos con teléfono se envían automáticamente.'
+                  : 'Modo enlace directo (wa.me): configura la API de WhatsApp Cloud para envíos automáticos.'}
+              </span>
+              {isSuperAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="text-xs font-semibold underline hover:opacity-80"
+                >
+                  {integrations.whatsappCloudConfigured
+                    ? 'Ver credenciales'
+                    : 'Configurar API'}
+                </button>
+              )}
             </div>
 
             <form onSubmit={handleSendWhatsAppCatalog} className="space-y-4">
@@ -1960,15 +2371,14 @@ export function AdminDashboardView({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Número WhatsApp del cliente *
+                    WhatsApp del cliente (opcional)
                   </label>
                   <input
                     type="tel"
                     inputMode="tel"
-                    required
                     value={waCustomerPhone}
                     onChange={(e) => setWaCustomerPhone(e.target.value)}
-                    placeholder="+595 981 123 456"
+                    placeholder="+595 981 123 456 (opcional)"
                     className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
                   />
                 </div>
@@ -2012,13 +2422,40 @@ export function AdminDashboardView({
                 </div>
               </div>
 
-              <button
-                type="submit"
-                className="inline-flex items-center justify-center gap-2 w-full min-h-[48px] py-2.5 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
-              >
-                <Send className="w-4 h-4" />
-                Preparar y enviar por WhatsApp
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="submit"
+                  className="flex-1 inline-flex items-center justify-center gap-2 min-h-[48px] py-2.5 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+                >
+                  <Send className="w-4 h-4" />
+                  Enviar catálogo
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopyText(
+                      'wa-direct-catalog-link',
+                      buildCustomerOnlyCatalogUrl(
+                        isSuperAdmin ? waManagerId || undefined : roleInfo?.manager?.id,
+                        waSelectedProductIds
+                      )
+                    )
+                  }
+                  className="min-h-[48px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-stone-800 bg-stone-100 border border-stone-200 rounded-xl hover:bg-stone-200 transition-colors whitespace-nowrap"
+                >
+                  {copiedKey === 'wa-direct-catalog-link' ? (
+                    <Check className="w-4 h-4 text-emerald-800" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                  {copiedKey === 'wa-direct-catalog-link'
+                    ? 'Enlace copiado'
+                    : 'Copiar enlace solo cliente'}
+                </button>
+              </div>
+              <p className="text-[11px] text-stone-500">
+                El enlace enviado abre únicamente el catálogo para clientes (sin acceso a Panel Administrador ni de Gerencia).
+              </p>
             </form>
 
             {waSendResult && (
@@ -2161,7 +2598,7 @@ export function AdminDashboardView({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre de la empresa *
+                    Nombre de la empresa / marca *
                   </label>
                   <input
                     type="text"
@@ -2173,6 +2610,9 @@ export function AdminDashboardView({
                     placeholder="Ej. Dakar Repuestos Sur"
                     className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
                   />
+                  <p className="text-[11px] text-stone-500 mt-1">
+                    Reemplaza a «{config.storeName}» en el encabezado y catálogo del gerente.
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
@@ -2187,6 +2627,79 @@ export function AdminDashboardView({
                     className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
                   />
                 </div>
+              </div>
+
+              <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-stone-700">
+                    Logo de la empresa (opcional)
+                  </label>
+                  {mgrLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMgrLogoUrl('');
+                        setMgrLogoError(null);
+                        if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
+                      }}
+                      className="text-[11px] font-medium text-stone-600 hover:text-stone-900 underline"
+                    >
+                      Usar logo predeterminado
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <img
+                    src={mgrLogoUrl || config.logoUrl || '/brand-logo.png'}
+                    alt={mgrCompany || 'Logo de la empresa'}
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.src = '/brand-logo.png';
+                    }}
+                    className="w-14 h-14 object-contain rounded-xl bg-white border border-stone-200 p-1 shrink-0"
+                  />
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <input
+                      ref={mgrLogoFileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={(e) =>
+                        void handleLogoFileUpload({
+                          file: e.target.files?.[0],
+                          onSuccess: (url) => setMgrLogoUrl(url),
+                          onError: (msg) => setMgrLogoError(msg),
+                          setLoading: setUploadingMgrLogo,
+                        })
+                      }
+                      className="sr-only"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingMgrLogo}
+                      onClick={() => mgrLogoFileInputRef.current?.click()}
+                      className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-100 disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
+                      <span>
+                        {uploadingMgrLogo
+                          ? 'Subiendo logo...'
+                          : 'Subir logo desde dispositivo (JPG, PNG, WebP)'}
+                      </span>
+                    </button>
+                    <input
+                      type="text"
+                      value={mgrLogoUrl}
+                      onChange={(e) => {
+                        setMgrLogoError(null);
+                        setMgrLogoUrl(e.target.value);
+                      }}
+                      placeholder="O pega URL HTTPS del logo (vacío = predeterminado)"
+                      className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
+                    />
+                  </div>
+                </div>
+                {mgrLogoError && <p className="text-xs text-rose-700">{mgrLogoError}</p>}
               </div>
 
               {isSuperAdmin ? (
@@ -2434,26 +2947,36 @@ export function AdminDashboardView({
                   return (
                     <div key={mgr.id} className="py-4 space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-semibold text-stone-900">
-                              {mgr.companyName}
-                            </span>
-                            <span aria-hidden="true" className="text-stone-300">
-                              ·
-                            </span>
-                            <span className="text-xs text-stone-700">{mgr.managerName}</span>
-                            <span aria-hidden="true" className="text-stone-300">
-                              ·
-                            </span>
-                            <span
-                              className={`text-xs font-medium ${
-                                mgr.active ? 'text-emerald-800' : 'text-stone-400'
-                              }`}
-                            >
-                              {mgr.active ? 'Activo' : 'Pausado'}
-                            </span>
-                          </div>
+                        <div className="flex items-start gap-3 min-w-0">
+                          <img
+                            src={mgr.logoUrl || config.logoUrl || '/brand-logo.png'}
+                            alt={mgr.companyName}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.src = '/brand-logo.png';
+                            }}
+                            className="w-11 h-11 object-contain rounded-xl bg-stone-50 border border-stone-200 p-1 shrink-0 mt-0.5"
+                          />
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold text-stone-900">
+                                {mgr.companyName}
+                              </span>
+                              <span aria-hidden="true" className="text-stone-300">
+                                ·
+                              </span>
+                              <span className="text-xs text-stone-700">{mgr.managerName}</span>
+                              <span aria-hidden="true" className="text-stone-300">
+                                ·
+                              </span>
+                              <span
+                                className={`text-xs font-medium ${
+                                  mgr.active ? 'text-emerald-800' : 'text-stone-400'
+                                }`}
+                              >
+                                {mgr.active ? 'Activo' : 'Pausado'}
+                              </span>
+                            </div>
                           <p className="text-xs text-stone-600 font-mono-num">
                             WhatsApp: {mgr.whatsappNumber}
                             {mgr.companyRuc ? ` · RUC ${mgr.companyRuc}` : ''}
@@ -2472,6 +2995,7 @@ export function AdminDashboardView({
                               ) : null}
                             </p>
                           )}
+                          </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2775,142 +3299,449 @@ export function AdminDashboardView({
       {/* TAB 5: CONFIGURATION & INTEGRATIONS (SUPER ADMIN) */}
       {activeTab === 'settings' && isSuperAdmin && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl p-6">
-            <div className="flex items-center gap-2 mb-4">
-              <Settings className="w-4 h-4 text-emerald-900" />
-              <h2 className="text-lg font-semibold text-stone-900">
-                Configuración del Administrador General
-              </h2>
-            </div>
-
-            <form onSubmit={handleSaveConfig} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre de la tienda
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={cfgName}
-                    onChange={(e) => setCfgName(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    WhatsApp Administrador General
-                  </label>
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    required
-                    value={cfgPhone}
-                    onChange={(e) => setCfgPhone(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                  />
-                </div>
+          <div className="lg:col-span-7 space-y-6">
+            <div className="bg-white border border-stone-200 rounded-2xl p-6">
+              <div className="flex items-center gap-2 mb-4">
+                <Settings className="w-4 h-4 text-emerald-900" />
+                <h2 className="text-lg font-semibold text-stone-900">
+                  Configuración del Administrador General
+                </h2>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Moneda del catálogo
-                </label>
-                <select
-                  value={cfgCurrency}
-                  onChange={(e) => setCfgCurrency(e.target.value as CurrencyCode)}
-                  className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl bg-white"
-                >
-                  <option value="USD">USD — Dólar estadounidense</option>
-                  <option value="PYG">PYG — Guaraní paraguayo</option>
-                  <option value="MXN">MXN — Peso mexicano</option>
-                  <option value="EUR">EUR — Euro</option>
-                  <option value="COP">COP — Peso colombiano</option>
-                  <option value="ARS">ARS — Peso argentino</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-stone-700 mb-1">
-                  Mensaje de bienvenida en catálogo WhatsApp
-                </label>
-                <textarea
-                  rows={3}
-                  value={cfgWelcome}
-                  onChange={(e) => setCfgWelcome(e.target.value)}
-                  className="w-full px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                />
-              </div>
-
-              <div className="pt-3 border-t border-stone-200 space-y-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
-                  <Landmark className="w-4 h-4 text-emerald-900" />
-                  <span>Datos de cobro del Administrador General (opcional)</span>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Alias de transferencia
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={120}
-                    value={cfgAlias}
-                    onChange={(e) => setCfgAlias(e.target.value)}
-                    placeholder="Ej. +595975635770"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                  />
-                </div>
+              <form onSubmit={handleSaveConfig} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Banco
+                      Nombre de la tienda / empresa principal
                     </label>
                     <input
                       type="text"
-                      maxLength={80}
-                      value={cfgBankName}
-                      onChange={(e) => setCfgBankName(e.target.value)}
-                      placeholder="Ej. Banco Familiar / Itaú"
+                      required
+                      value={cfgName}
+                      onChange={(e) => setCfgName(e.target.value)}
                       className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      N° de cuenta bancaria
+                      WhatsApp Administrador General
                     </label>
                     <input
-                      type="text"
-                      maxLength={60}
-                      value={cfgBankAccount}
-                      onChange={(e) => setCfgBankAccount(e.target.value)}
-                      placeholder="Ej. 001-234567"
+                      type="tel"
+                      inputMode="tel"
+                      required
+                      value={cfgPhone}
+                      onChange={(e) => setCfgPhone(e.target.value)}
                       className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
                     />
                   </div>
                 </div>
+
+                <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-stone-700">
+                      Logo principal de la tienda (opcional)
+                    </label>
+                    {cfgLogoUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCfgLogoUrl('');
+                          setCfgLogoError(null);
+                          if (cfgLogoFileInputRef.current) cfgLogoFileInputRef.current.value = '';
+                        }}
+                        className="text-[11px] font-medium text-stone-600 hover:text-stone-900 underline"
+                      >
+                        Restaurar logo original
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <img
+                      src={cfgLogoUrl || '/brand-logo.png'}
+                      alt={cfgName}
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.src = '/brand-logo.png';
+                      }}
+                      className="w-14 h-14 object-contain rounded-xl bg-white border border-stone-200 p-1 shrink-0"
+                    />
+                    <div className="flex-1 min-w-0 space-y-2">
+                      <input
+                        ref={cfgLogoFileInputRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        onChange={(e) =>
+                          void handleLogoFileUpload({
+                            file: e.target.files?.[0],
+                            onSuccess: (url) => setCfgLogoUrl(url),
+                            onError: (msg) => setCfgLogoError(msg),
+                            setLoading: setUploadingCfgLogo,
+                          })
+                        }
+                        className="sr-only"
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingCfgLogo}
+                        onClick={() => cfgLogoFileInputRef.current?.click()}
+                        className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-100 disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
+                        <span>
+                          {uploadingCfgLogo
+                            ? 'Subiendo logo...'
+                            : 'Subir nuevo logo (JPG, PNG, WebP)'}
+                        </span>
+                      </button>
+                      <input
+                        type="text"
+                        value={cfgLogoUrl}
+                        onChange={(e) => {
+                          setCfgLogoError(null);
+                          setCfgLogoUrl(e.target.value);
+                        }}
+                        placeholder="O pega URL HTTPS del logo (vacío = Vida Libre)"
+                        className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
+                      />
+                    </div>
+                  </div>
+                  {cfgLogoError && <p className="text-xs text-rose-700">{cfgLogoError}</p>}
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Titular de la cuenta
+                    Moneda del catálogo
                   </label>
-                  <input
-                    type="text"
-                    maxLength={120}
-                    value={cfgBankHolder}
-                    onChange={(e) => setCfgBankHolder(e.target.value)}
-                    placeholder="Nombre o Razón Social"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                  <select
+                    value={cfgCurrency}
+                    onChange={(e) => setCfgCurrency(e.target.value as CurrencyCode)}
+                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl bg-white"
+                  >
+                    <option value="USD">USD — Dólar estadounidense</option>
+                    <option value="PYG">PYG — Guaraní paraguayo</option>
+                    <option value="MXN">MXN — Peso mexicano</option>
+                    <option value="EUR">EUR — Euro</option>
+                    <option value="COP">COP — Peso colombiano</option>
+                    <option value="ARS">ARS — Peso argentino</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    Mensaje de bienvenida en catálogo WhatsApp
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={cfgWelcome}
+                    onChange={(e) => setCfgWelcome(e.target.value)}
+                    className="w-full px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
                   />
                 </div>
+
+                <div className="pt-3 border-t border-stone-200 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+                    <Landmark className="w-4 h-4 text-emerald-900" />
+                    <span>Datos de cobro del Administrador General (opcional)</span>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Alias de transferencia
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={cfgAlias}
+                      onChange={(e) => setCfgAlias(e.target.value)}
+                      placeholder="Ej. +595975635770"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Banco
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={cfgBankName}
+                        onChange={(e) => setCfgBankName(e.target.value)}
+                        placeholder="Ej. Banco Familiar / Itaú"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        N° de cuenta bancaria
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={60}
+                        value={cfgBankAccount}
+                        onChange={(e) => setCfgBankAccount(e.target.value)}
+                        placeholder="Ej. 001-234567"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Titular de la cuenta
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={cfgBankHolder}
+                      onChange={(e) => setCfgBankHolder(e.target.value)}
+                      placeholder="Nombre o Razón Social"
+                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingConfig}
+                  className="min-h-[48px] px-5 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  {savingConfig ? 'Guardando...' : 'Guardar configuración'}
+                </button>
+              </form>
+            </div>
+
+            {/* WHATSAPP CLOUD API CREDENTIALS FORM */}
+            <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <MessageCircle className="w-4 h-4 text-emerald-900" />
+                    <h2 className="text-lg font-semibold text-stone-900">
+                      Credenciales API WhatsApp Cloud (Meta)
+                    </h2>
+                  </div>
+                  <p className="text-xs text-stone-500 mt-1">
+                    Conecta Meta for Developers para enviar pedidos confirmados, actualizaciones de estado y catálogos automáticamente desde el servidor.
+                  </p>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border shrink-0 ${
+                    waCloudStatus?.configured || integrations.whatsappCloudConfigured
+                      ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                      : 'bg-stone-100 text-stone-600 border-stone-200'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {waCloudStatus?.configured
+                    ? waCloudStatus.source === 'admin_panel'
+                      ? 'Activo (Panel Admin)'
+                      : 'Activo (Variables entorno)'
+                    : integrations.whatsappCloudConfigured
+                      ? 'Conectado'
+                      : 'Sin configurar'}
+                </span>
               </div>
 
-              <button
-                type="submit"
-                disabled={savingConfig}
-                className="min-h-[48px] px-5 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
-              >
-                {savingConfig ? 'Guardando...' : 'Guardar configuración'}
-              </button>
-            </form>
+              {apiUnavailable ? (
+                <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-xl p-3.5 leading-relaxed">
+                  Las credenciales privadas de WhatsApp Cloud API solo se almacenan en el servidor Node/Express y nunca en el navegador ni en la base pública. Inicia el servidor backend para configurar o probar estas credenciales.
+                </div>
+              ) : (
+                <form onSubmit={handleSaveWhatsAppCloud} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-medium text-stone-700">
+                        Token de acceso permanente / temporal (Access Token){' '}
+                        {waCloudStatus?.hasAccessToken ? '' : '*'}
+                      </label>
+                      {waCloudStatus?.hasAccessToken && waCloudStatus.maskedToken && (
+                        <span className="text-[11px] font-mono-num text-emerald-800">
+                          Guardado: {waCloudStatus.maskedToken}
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showWaCloudToken ? 'text' : 'password'}
+                        autoComplete="off"
+                        value={waCloudToken}
+                        onChange={(e) => setWaCloudToken(e.target.value)}
+                        placeholder={
+                          waCloudStatus?.hasAccessToken
+                            ? 'Deja vacío para conservar el token actual o pega uno nuevo'
+                            : 'EAAG...'
+                        }
+                        required={!waCloudStatus?.hasAccessToken}
+                        className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowWaCloudToken((prev) => !prev)}
+                        aria-label={showWaCloudToken ? 'Ocultar token' : 'Mostrar token'}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                      >
+                        {showWaCloudToken ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        ID de número de teléfono (Phone Number ID) *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="\d{5,40}"
+                        required
+                        value={waCloudPhoneId}
+                        onChange={(e) => setWaCloudPhoneId(e.target.value.replace(/[^\d]/g, ''))}
+                        placeholder="Ej. 104598234512345"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        ID de cuenta de WhatsApp Business (Account ID) *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="\d{5,40}"
+                        required
+                        value={waCloudAccountId}
+                        onChange={(e) => setWaCloudAccountId(e.target.value.replace(/[^\d]/g, ''))}
+                        placeholder="Ej. 109823451234567"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-medium text-stone-700">
+                        Token de verificación de Webhook (opcional)
+                      </label>
+                      {waCloudStatus?.verifyTokenConfigured && (
+                        <span className="text-[11px] text-emerald-800">Configurado</span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showWaCloudVerifyToken ? 'text' : 'password'}
+                        autoComplete="off"
+                        value={waCloudVerifyToken}
+                        onChange={(e) => setWaCloudVerifyToken(e.target.value)}
+                        placeholder={
+                          waCloudStatus?.verifyTokenConfigured
+                            ? 'Deja vacío para conservar el actual'
+                            : 'Ej. vidalibre_webhook_2026'
+                        }
+                        className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowWaCloudVerifyToken((prev) => !prev)}
+                        aria-label={
+                          showWaCloudVerifyToken
+                            ? 'Ocultar token de verificación'
+                            : 'Mostrar token de verificación'
+                        }
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                      >
+                        {showWaCloudVerifyToken ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2">
+                      <span className="truncate font-mono-num">
+                        URL Webhook: {`${window.location.origin}/api/whatsapp/webhook`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(
+                            'wa-webhook-url',
+                            `${window.location.origin}/api/whatsapp/webhook`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 font-medium text-stone-700 hover:text-stone-900 shrink-0"
+                      >
+                        {copiedKey === 'wa-webhook-url' ? (
+                          <Check className="w-3 h-3 text-emerald-800" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        {copiedKey === 'wa-webhook-url' ? 'Copiada' : 'Copiar URL'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {waCloudFeedback && (
+                    <div
+                      className={`text-xs rounded-xl px-3.5 py-2.5 border flex items-start gap-2 ${
+                        waCloudFeedback.type === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {waCloudFeedback.type === 'success' ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-800" />
+                      ) : (
+                        <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+                      )}
+                      <span>{waCloudFeedback.message}</span>
+                    </div>
+                  )}
+
+                  {waCloudStatus?.updatedAt && (
+                    <p className="text-[11px] text-stone-500">
+                      Última actualización: {formatDateTime(waCloudStatus.updatedAt)}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="submit"
+                      disabled={savingWaCloud}
+                      className="min-h-[44px] px-5 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {savingWaCloud ? 'Guardando credenciales...' : 'Guardar credenciales'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={testingWaCloud || (!waCloudToken.trim() && !waCloudStatus?.hasAccessToken)}
+                      onClick={() => void handleTestWhatsAppCloud()}
+                      className="min-h-[44px] px-4 py-2.5 text-sm font-medium text-emerald-900 border border-emerald-900 rounded-xl hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      {testingWaCloud ? 'Verificando...' : 'Probar conexión'}
+                    </button>
+
+                    {waCloudStatus?.source === 'admin_panel' && (
+                      <button
+                        type="button"
+                        disabled={deletingWaCloud}
+                        onClick={() => void handleDeleteWhatsAppCloud()}
+                        className="min-h-[44px] px-3.5 py-2.5 text-xs font-medium text-rose-700 border border-rose-200 rounded-xl hover:bg-rose-50 disabled:opacity-50 inline-flex items-center gap-1.5 ml-auto"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingWaCloud ? 'Eliminando...' : 'Eliminar credenciales'}
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
 
           <div className="lg:col-span-5 space-y-6">
@@ -2931,10 +3762,19 @@ export function AdminDashboardView({
                   <div>
                     <p className="font-medium text-stone-900">WhatsApp Cloud API</p>
                     <p className="text-xs text-stone-500">
-                      Webhook activo en <span className="font-mono-num">/api/whatsapp/webhook</span>
+                      {waCloudStatus?.configured && waCloudStatus.phoneNumberId
+                        ? `ID Teléfono: ${waCloudStatus.phoneNumberId}`
+                        : 'Webhook activo en '}
+                      {!(waCloudStatus?.configured && waCloudStatus.phoneNumberId) && (
+                        <span className="font-mono-num">/api/whatsapp/webhook</span>
+                      )}
                     </p>
                   </div>
-                  <span className="text-xs font-medium text-stone-700">
+                  <span
+                    className={`text-xs font-medium ${
+                      integrations.whatsappCloudConfigured ? 'text-emerald-800' : 'text-stone-700'
+                    }`}
+                  >
                     {integrations.whatsappCloudConfigured
                       ? 'Conectado'
                       : 'Modo enlace directo (wa.me)'}
@@ -3021,6 +3861,146 @@ export function AdminDashboardView({
                   : 'Sincronizar colecciones ahora'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {shareCatalogModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-stone-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enviar catálogo exclusivo para clientes"
+        >
+          <div className="bg-white border border-stone-200 w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl max-h-[94dvh] overflow-y-auto p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 space-y-5">
+            <div className="sm:hidden flex justify-center -mt-1 pb-1">
+              <div className="w-10 h-1.5 rounded-full bg-stone-300" />
+            </div>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-stone-900">
+                  Enviar catálogo (Solo cliente)
+                </h2>
+                <p className="text-xs text-stone-600 mt-1">
+                  El cliente solo podrá ver el catálogo y seleccionar productos para su pedido, sin acceso al Panel Administrador ni de Gerencia.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareCatalogModalOpen(false)}
+                aria-label="Cerrar ventana"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-400 hover:text-stone-800 rounded-xl hover:bg-stone-100 -mr-1 -mt-1 shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {isSuperAdmin && (
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Catálogo de
+                </label>
+                <select
+                  value={waManagerId}
+                  onChange={(e) => setWaManagerId(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl bg-white"
+                >
+                  <option value="">
+                    Catálogo General · {config.storeName}
+                  </option>
+                  {managers
+                    .filter((m) => m.active)
+                    .map((mgr) => (
+                      <option key={mgr.id} value={mgr.id}>
+                        {mgr.companyName} · {mgr.managerName}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  Nombre del cliente (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={waCustomerName}
+                  onChange={(e) => setWaCustomerName(e.target.value)}
+                  placeholder="Ej. María López"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-stone-700 mb-1">
+                  WhatsApp del cliente (opcional)
+                </label>
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  value={waCustomerPhone}
+                  onChange={(e) => setWaCustomerPhone(e.target.value)}
+                  placeholder="+595 981 123 456"
+                  className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                />
+              </div>
+            </div>
+
+            {(() => {
+              const shareData = buildCustomerOnlyWhatsappData({
+                customerName: waCustomerName,
+                customerPhone: waCustomerPhone,
+                managerId: waManagerId,
+                selectedIds: waSelectedProductIds,
+              });
+              return (
+                <div className="space-y-3">
+                  <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2">
+                    <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider">
+                      Enlace exclusivo para clientes
+                    </p>
+                    <p className="text-xs font-mono-num text-stone-800 break-all select-all">
+                      {shareData.catalogUrl}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <a
+                      href={shareData.whatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      Enviar por WhatsApp
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText('modal-catalog-link', shareData.catalogUrl)}
+                      className="min-h-[46px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-stone-800 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
+                    >
+                      {copiedKey === 'modal-catalog-link' ? (
+                        <Check className="w-4 h-4 text-emerald-800" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                      {copiedKey === 'modal-catalog-link' ? 'Copiado' : 'Copiar enlace'}
+                    </button>
+                  </div>
+
+                  <a
+                    href={shareData.catalogUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Probar vista solo catálogo (sin Admin ni Gerencia)
+                  </a>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

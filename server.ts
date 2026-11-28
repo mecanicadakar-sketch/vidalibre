@@ -30,6 +30,7 @@ import type {
   RealtimeNotification,
   StoreConfig,
   UserNotificationPreferences,
+  WhatsAppCloudCredentialsStatus,
   WhatsAppMessageLog,
 } from './src/types.ts';
 
@@ -61,8 +62,17 @@ interface StoredPushSubscription {
   createdAt: string;
 }
 
+interface StoredWhatsAppCloudCredentials {
+  accessToken?: string;
+  phoneNumberId?: string;
+  businessAccountId?: string;
+  verifyToken?: string;
+  updatedAt?: string;
+}
+
 interface PersistedStore {
   config: StoreConfig;
+  whatsappCloud?: StoredWhatsAppCloudCredentials;
   managers: StoredManager[];
   products: Product[];
   orders: StoredOrder[];
@@ -306,8 +316,35 @@ function loadStore(): PersistedStore {
       migrated = true;
     }
 
+    const loadedWhatsappCloud: StoredWhatsAppCloudCredentials | undefined =
+      parsed.whatsappCloud && typeof parsed.whatsappCloud === 'object'
+        ? {
+            accessToken:
+              typeof parsed.whatsappCloud.accessToken === 'string'
+                ? parsed.whatsappCloud.accessToken.trim()
+                : undefined,
+            phoneNumberId:
+              typeof parsed.whatsappCloud.phoneNumberId === 'string'
+                ? parsed.whatsappCloud.phoneNumberId.trim()
+                : undefined,
+            businessAccountId:
+              typeof parsed.whatsappCloud.businessAccountId === 'string'
+                ? parsed.whatsappCloud.businessAccountId.trim()
+                : undefined,
+            verifyToken:
+              typeof parsed.whatsappCloud.verifyToken === 'string'
+                ? parsed.whatsappCloud.verifyToken.trim()
+                : undefined,
+            updatedAt:
+              typeof parsed.whatsappCloud.updatedAt === 'string'
+                ? parsed.whatsappCloud.updatedAt
+                : undefined,
+          }
+        : undefined;
+
     const loaded: PersistedStore = {
       config: loadedConfig,
+      whatsappCloud: loadedWhatsappCloud,
       managers: Array.isArray(parsed.managers) ? parsed.managers : [],
       products:
         Array.isArray(parsed.products) && parsed.products.length > 0
@@ -365,6 +402,7 @@ function sanitizeManagerPublic(manager: Manager): PublicManagerProfile {
     managerName: manager.managerName,
     companyName: manager.companyName,
     companyRuc: manager.companyRuc,
+    logoUrl: manager.logoUrl,
     whatsappNumber: manager.whatsappNumber,
     paymentAlias: manager.paymentAlias,
     bankName: manager.bankName,
@@ -595,6 +633,7 @@ function buildWhatsAppOrderText(order: Order, trackingUrl: string): string {
     ...(order.ruc ? [`*RUC / Cédula:* ${order.ruc}`] : []),
     `*Teléfono:* ${order.customerPhone}`,
     `*Entrega:* ${order.shippingAddress}`,
+    ...(order.locationUrl ? [`*Ubicación Google Maps:* ${order.locationUrl}`] : []),
     '',
     '*Productos seleccionados:*',
     ...itemLines,
@@ -613,15 +652,74 @@ function buildWhatsAppOrderText(order: Order, trackingUrl: string): string {
   ].join('\n');
 }
 
+const META_GRAPH_ID_RE = /^\d{5,40}$/;
+
+function getActiveWhatsAppCloudConfig(): {
+  accessToken: string;
+  phoneNumberId: string;
+  businessAccountId: string;
+  verifyToken: string;
+  source: 'admin_panel' | 'env' | 'none';
+  updatedAt?: string;
+} {
+  const panel = store.whatsappCloud || {};
+  const hasPanelValues = Boolean(
+    panel.accessToken || panel.phoneNumberId || panel.businessAccountId || panel.verifyToken
+  );
+  const accessToken = (panel.accessToken || process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const phoneNumberId = (panel.phoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const businessAccountId = (
+    panel.businessAccountId ||
+    process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ||
+    ''
+  ).trim();
+  const verifyToken = (panel.verifyToken || process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+  const hasEnvValues = Boolean(
+    (process.env.WHATSAPP_ACCESS_TOKEN || '').trim() ||
+      (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim() ||
+      (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim()
+  );
+
+  return {
+    accessToken,
+    phoneNumberId,
+    businessAccountId,
+    verifyToken,
+    source: hasPanelValues ? 'admin_panel' : hasEnvValues ? 'env' : 'none',
+    updatedAt: panel.updatedAt,
+  };
+}
+
+function maskWhatsAppSecret(secret: string): string | null {
+  if (!secret) return null;
+  if (secret.length <= 6) return '••••';
+  return `••••${secret.slice(-4)}`;
+}
+
+function getSanitizedWhatsAppCloudStatus(): WhatsAppCloudCredentialsStatus {
+  const active = getActiveWhatsAppCloudConfig();
+  return {
+    configured: Boolean(active.accessToken && META_GRAPH_ID_RE.test(active.phoneNumberId)),
+    hasAccessToken: Boolean(active.accessToken),
+    maskedToken: maskWhatsAppSecret(active.accessToken),
+    phoneNumberId: active.phoneNumberId,
+    businessAccountId: active.businessAccountId,
+    verifyTokenConfigured: Boolean(active.verifyToken),
+    source: active.source,
+    updatedAt: active.updatedAt,
+  };
+}
+
 async function sendWhatsAppCloudMessage(
   recipientPhone: string,
   textBody: string
 ): Promise<{ sent: boolean; mode: 'cloud_api' | 'deep_link'; error?: string }> {
-  const token = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-  const phoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const active = getActiveWhatsAppCloudConfig();
+  const token = active.accessToken;
+  const phoneId = active.phoneNumberId;
   const cleanPhone = normalizePhone(recipientPhone);
 
-  if (!token || !phoneId || !cleanPhone) {
+  if (!token || !META_GRAPH_ID_RE.test(phoneId) || !cleanPhone) {
     return { sent: false, mode: 'deep_link' };
   }
 
@@ -640,6 +738,7 @@ async function sendWhatsAppCloudMessage(
           type: 'text',
           text: { preview_url: true, body: textBody },
         }),
+        signal: AbortSignal.timeout(12000),
       }
     );
 
@@ -1248,11 +1347,15 @@ async function startServer() {
 
   function isSafeProductImageUrl(rawUrl: string): boolean {
     if (!rawUrl || rawUrl.length > 500 || /\s/.test(rawUrl)) return false;
+    if (rawUrl === '/brand-logo.png') return true;
     if (rawUrl.startsWith('/uploads/')) {
       return UPLOADED_IMAGE_FILENAME_RE.test(rawUrl.slice('/uploads/'.length));
     }
-    if (rawUrl.startsWith('/src/assets/') && !rawUrl.includes('..')) {
-      return /^\/src\/assets\/[a-zA-Z0-9_./-]+$/.test(rawUrl);
+    if (
+      (rawUrl.startsWith('/src/assets/') || rawUrl.startsWith('/assets/')) &&
+      !rawUrl.includes('..')
+    ) {
+      return /^\/(?:src\/)?assets\/[a-zA-Z0-9_./-]+$/.test(rawUrl);
     }
     try {
       const parsed = new URL(rawUrl);
@@ -1285,7 +1388,7 @@ async function startServer() {
 
   app.post(
     '/api/admin/upload-image',
-    requireSuperAdmin,
+    requireStaff,
     express.raw({
       type: ['image/jpeg', 'image/png', 'image/webp'],
       limit: '4mb',
@@ -1327,9 +1430,7 @@ async function startServer() {
   // Public integration capabilities (no secrets exposed)
   app.get('/api/integrations/status', (_req: Request, res: Response) => {
     res.json({
-      whatsappCloudConfigured: Boolean(
-        process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID
-      ),
+      whatsappCloudConfigured: getSanitizedWhatsAppCloudStatus().configured,
       stripeConfigured: Boolean(stripeClient),
       webPushReady: true,
     });
@@ -1444,6 +1545,9 @@ async function startServer() {
       ruc?: string;
       shippingAddress?: string;
       customerEmail?: string;
+      locationUrl?: string;
+      locationLat?: number;
+      locationLng?: number;
     };
 
     const customerName = String(body.customerName || '').trim().slice(0, 120);
@@ -1455,6 +1559,22 @@ async function startServer() {
     const customerEmail = body.customerEmail
       ? String(body.customerEmail).trim().slice(0, 254)
       : undefined;
+    const rawLocationUrl = body.locationUrl ? String(body.locationUrl).trim().slice(0, 350) : '';
+    const locationUrl = /^https?:\/\//i.test(rawLocationUrl) ? rawLocationUrl : undefined;
+    const locationLat =
+      typeof body.locationLat === 'number' &&
+      Number.isFinite(body.locationLat) &&
+      body.locationLat >= -90 &&
+      body.locationLat <= 90
+        ? Number(body.locationLat.toFixed(6))
+        : undefined;
+    const locationLng =
+      typeof body.locationLng === 'number' &&
+      Number.isFinite(body.locationLng) &&
+      body.locationLng >= -180 &&
+      body.locationLng <= 180
+        ? Number(body.locationLng.toFixed(6))
+        : undefined;
 
     if (customerName.length < 2) {
       res.status(400).json({ error: 'Ingresa un Nombre o Razón Social válido.' });
@@ -1491,6 +1611,9 @@ async function startServer() {
         ruc,
         shippingAddress: shippingAddress || store.customers[existingIdx].shippingAddress,
         customerEmail: customerEmail || store.customers[existingIdx].customerEmail,
+        locationUrl: locationUrl || store.customers[existingIdx].locationUrl,
+        locationLat: locationLat ?? store.customers[existingIdx].locationLat,
+        locationLng: locationLng ?? store.customers[existingIdx].locationLng,
         updatedAt: now,
       };
       store.customers[existingIdx] = updated;
@@ -1507,6 +1630,9 @@ async function startServer() {
       ruc,
       shippingAddress,
       customerEmail,
+      locationUrl,
+      locationLat,
+      locationLng,
       createdAt: now,
       updatedAt: now,
     };
@@ -1580,6 +1706,9 @@ async function startServer() {
       ruc?: string;
       customerEmail?: string;
       shippingAddress?: string;
+      locationUrl?: string;
+      locationLat?: number;
+      locationLng?: number;
       notes?: string;
       paymentMethod?: PaymentMethod;
       items?: { productId: string; quantity: number }[];
@@ -1591,6 +1720,22 @@ async function startServer() {
     const customerEmail = body.customerEmail ? String(body.customerEmail).trim() : undefined;
     const rawAddress = String(body.shippingAddress || '').trim();
     const shippingAddress = rawAddress.length >= 4 ? rawAddress.slice(0, 300) : 'A coordinar por WhatsApp';
+    const rawLocationUrl = body.locationUrl ? String(body.locationUrl).trim().slice(0, 350) : '';
+    const locationUrl = /^https?:\/\//i.test(rawLocationUrl) ? rawLocationUrl : undefined;
+    const locationLat =
+      typeof body.locationLat === 'number' &&
+      Number.isFinite(body.locationLat) &&
+      body.locationLat >= -90 &&
+      body.locationLat <= 90
+        ? Number(body.locationLat.toFixed(6))
+        : undefined;
+    const locationLng =
+      typeof body.locationLng === 'number' &&
+      Number.isFinite(body.locationLng) &&
+      body.locationLng >= -180 &&
+      body.locationLng <= 180
+        ? Number(body.locationLng.toFixed(6))
+        : undefined;
     const notes = body.notes ? String(body.notes).trim().slice(0, 400) : undefined;
     const paymentMethod: PaymentMethod =
       body.paymentMethod === 'stripe_card' ||
@@ -1697,6 +1842,9 @@ async function startServer() {
       if (ruc) existingCustomer.ruc = ruc;
       existingCustomer.shippingAddress = shippingAddress;
       if (customerEmail) existingCustomer.customerEmail = customerEmail;
+      if (locationUrl) existingCustomer.locationUrl = locationUrl;
+      if (locationLat !== undefined) existingCustomer.locationLat = locationLat;
+      if (locationLng !== undefined) existingCustomer.locationLng = locationLng;
       existingCustomer.updatedAt = now;
     } else {
       resolvedClientCode = generateUniqueClientCode();
@@ -1708,6 +1856,9 @@ async function startServer() {
           ruc: ruc || 'Sin especificar',
           shippingAddress,
           customerEmail,
+          locationUrl,
+          locationLat,
+          locationLng,
           createdAt: now,
           updatedAt: now,
         },
@@ -1726,6 +1877,9 @@ async function startServer() {
       ruc,
       customerEmail,
       shippingAddress,
+      locationUrl,
+      locationLat,
+      locationLng,
       notes,
       items: verifiedItems,
       totalCents,
@@ -2033,11 +2187,11 @@ async function startServer() {
   // Meta WhatsApp Cloud API Webhook Verification
   app.get('/api/whatsapp/webhook', (req: Request, res: Response) => {
     const mode = req.query['hub.mode'];
-    const token = req.query['hub.verify_token'];
+    const token = typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
     const challenge = req.query['hub.challenge'];
-    const expected = (process.env.WHATSAPP_VERIFY_TOKEN || '').trim();
+    const expected = getActiveWhatsAppCloudConfig().verifyToken;
 
-    if (mode === 'subscribe' && expected && token === expected) {
+    if (mode === 'subscribe' && expected && token && safeTokenEquals(token, expected)) {
       res.status(200).send(challenge);
       return;
     }
@@ -2096,7 +2250,7 @@ async function startServer() {
         normalized.includes('hola')
       ) {
         const baseUrl = getBaseUrl(req);
-        const catalogUrl = `${baseUrl}/?catalogo=1`;
+        const catalogUrl = `${baseUrl}/?catalogo=1&solo=1`;
         const replyText = buildWhatsAppCatalogText(store.config, store.products, catalogUrl);
         await sendWhatsAppCloudMessage(msg.from, replyText);
       }
@@ -2217,6 +2371,12 @@ async function startServer() {
     const managerName = String(body.managerName || '').trim().slice(0, 120);
     const companyName = String(body.companyName || '').trim().slice(0, 120);
     const companyRuc = body.companyRuc ? String(body.companyRuc).trim().slice(0, 32) : undefined;
+    const rawLogoUrl = body.logoUrl !== undefined ? String(body.logoUrl).trim() : '';
+    if (rawLogoUrl && !isSafeProductImageUrl(rawLogoUrl)) {
+      res.status(400).json({ error: 'URL o archivo de logo inválido (usa HTTPS o sube una imagen).' });
+      return;
+    }
+    const logoUrl = rawLogoUrl || undefined;
     const usernameRaw = body.username ? normalizeManagerUsername(String(body.username)) : '';
     const username = usernameRaw || undefined;
     const password = body.password ? String(body.password) : '';
@@ -2294,6 +2454,7 @@ async function startServer() {
       managerName,
       companyName,
       companyRuc,
+      logoUrl,
       whatsappNumber,
       paymentAlias,
       bankName,
@@ -2407,6 +2568,16 @@ async function startServer() {
       return;
     }
 
+    let nextLogoUrl = current.logoUrl;
+    if (body.logoUrl !== undefined) {
+      const trimmedLogo = String(body.logoUrl).trim();
+      if (trimmedLogo && !isSafeProductImageUrl(trimmedLogo)) {
+        res.status(400).json({ error: 'URL o archivo de logo inválido (usa HTTPS o sube una imagen).' });
+        return;
+      }
+      nextLogoUrl = trimmedLogo || undefined;
+    }
+
     const updated: StoredManager = {
       ...current,
       username: nextUsername,
@@ -2418,6 +2589,7 @@ async function startServer() {
         body.companyRuc !== undefined
           ? String(body.companyRuc).trim().slice(0, 32) || undefined
           : current.companyRuc,
+      logoUrl: nextLogoUrl,
       whatsappNumber,
       paymentAlias:
         body.paymentAlias !== undefined
@@ -2584,7 +2756,7 @@ async function startServer() {
         : store.products.filter((p) => p.active);
 
     const baseUrl = getBaseUrl(req);
-    const catalogParams = new URLSearchParams({ catalogo: '1' });
+    const catalogParams = new URLSearchParams({ catalogo: '1', solo: '1' });
     if (selectedManager) {
       catalogParams.set('gerente', selectedManager.id);
     }
@@ -2779,8 +2951,19 @@ async function startServer() {
         ? body.currency
         : store.config.currency;
 
+    let nextStoreLogoUrl = store.config.logoUrl;
+    if (body.logoUrl !== undefined) {
+      const trimmedLogo = String(body.logoUrl).trim();
+      if (trimmedLogo && !isSafeProductImageUrl(trimmedLogo)) {
+        res.status(400).json({ error: 'URL o archivo de logo inválido (usa HTTPS o sube una imagen).' });
+        return;
+      }
+      nextStoreLogoUrl = trimmedLogo || undefined;
+    }
+
     store.config = {
       storeName: body.storeName ? String(body.storeName).trim().slice(0, 80) : store.config.storeName,
+      logoUrl: nextStoreLogoUrl,
       whatsappNumber: body.whatsappNumber
         ? String(body.whatsappNumber).trim().slice(0, 20)
         : store.config.whatsappNumber,
@@ -2811,6 +2994,185 @@ async function startServer() {
     store.products = store.products.map((p) => ({ ...p, currency }));
     saveStore();
     res.json({ config: store.config });
+  });
+
+  // --- WHATSAPP CLOUD API CREDENTIALS (SUPER ADMIN ONLY, SERVER-SIDE STORAGE) ---
+  app.get('/api/admin/whatsapp-cloud', requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json({ status: getSanitizedWhatsAppCloudStatus() });
+  });
+
+  app.put('/api/admin/whatsapp-cloud', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const body = req.body as {
+      accessToken?: string;
+      phoneNumberId?: string;
+      businessAccountId?: string;
+      verifyToken?: string;
+    };
+
+    const current = getActiveWhatsAppCloudConfig();
+    const rawToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : '';
+    const rawPhoneId = typeof body.phoneNumberId === 'string' ? body.phoneNumberId.trim() : '';
+    const rawAccountId =
+      typeof body.businessAccountId === 'string' ? body.businessAccountId.trim() : '';
+    const rawVerifyToken = typeof body.verifyToken === 'string' ? body.verifyToken.trim() : '';
+
+    if (rawToken) {
+      if (rawToken.length < 10 || rawToken.length > 512 || /[\s\r\n]/.test(rawToken)) {
+        res.status(400).json({
+          error: 'El Token de acceso debe tener entre 10 y 512 caracteres sin espacios.',
+        });
+        return;
+      }
+    }
+
+    const nextAccessToken = rawToken || store.whatsappCloud?.accessToken || current.accessToken;
+    if (!nextAccessToken) {
+      res.status(400).json({
+        error: 'Ingresa el Token de acceso (Access Token) de Meta WhatsApp Cloud.',
+      });
+      return;
+    }
+
+    if (!META_GRAPH_ID_RE.test(rawPhoneId)) {
+      res.status(400).json({
+        error: 'Ingresa un ID de número de teléfono válido (solo dígitos, 5 a 40 números).',
+      });
+      return;
+    }
+
+    if (!META_GRAPH_ID_RE.test(rawAccountId)) {
+      res.status(400).json({
+        error: 'Ingresa un ID de cuenta de WhatsApp Business válido (solo dígitos, 5 a 40 números).',
+      });
+      return;
+    }
+
+    if (rawVerifyToken) {
+      if (rawVerifyToken.length < 4 || rawVerifyToken.length > 120 || /[\s\r\n]/.test(rawVerifyToken)) {
+        res.status(400).json({
+          error: 'El Token de verificación de Webhook debe tener entre 4 y 120 caracteres sin espacios.',
+        });
+        return;
+      }
+    }
+
+    const nextVerifyToken =
+      rawVerifyToken || store.whatsappCloud?.verifyToken || current.verifyToken || undefined;
+
+    store.whatsappCloud = {
+      accessToken: nextAccessToken,
+      phoneNumberId: rawPhoneId,
+      businessAccountId: rawAccountId,
+      ...(nextVerifyToken ? { verifyToken: nextVerifyToken } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    saveStore();
+
+    res.json({ status: getSanitizedWhatsAppCloudStatus() });
+  });
+
+  app.post(
+    '/api/admin/whatsapp-cloud/test',
+    requireSuperAdmin,
+    async (req: AuthedRequest, res: Response) => {
+      const body = (req.body || {}) as {
+        accessToken?: string;
+        phoneNumberId?: string;
+        businessAccountId?: string;
+      };
+      const current = getActiveWhatsAppCloudConfig();
+      const token =
+        (typeof body.accessToken === 'string' && body.accessToken.trim()) || current.accessToken;
+      const phoneId =
+        (typeof body.phoneNumberId === 'string' && body.phoneNumberId.trim()) ||
+        current.phoneNumberId;
+      const accountId =
+        (typeof body.businessAccountId === 'string' && body.businessAccountId.trim()) ||
+        current.businessAccountId;
+
+      if (!token || token.length < 10 || token.length > 512 || /[\s\r\n]/.test(token)) {
+        res.status(400).json({ error: 'Token de acceso faltante o con formato inválido.' });
+        return;
+      }
+      if (!META_GRAPH_ID_RE.test(phoneId)) {
+        res.status(400).json({ error: 'ID de número de teléfono inválido (solo dígitos).' });
+        return;
+      }
+      if (accountId && !META_GRAPH_ID_RE.test(accountId)) {
+        res.status(400).json({ error: 'ID de cuenta de WhatsApp Business inválido (solo dígitos).' });
+        return;
+      }
+
+      try {
+        const phoneRes = await fetch(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneId)}?fields=verified_name,display_phone_number,quality_rating`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(10000),
+          }
+        );
+
+        const phoneData = (await phoneRes.json().catch(() => ({}))) as {
+          verified_name?: string;
+          display_phone_number?: string;
+          quality_rating?: string;
+          error?: { message?: string };
+        };
+
+        if (!phoneRes.ok) {
+          res.status(400).json({
+            error:
+              phoneData.error?.message ||
+              'Meta rechazó el Token o el ID de número de teléfono.',
+          });
+          return;
+        }
+
+        let accountName: string | undefined;
+        if (accountId) {
+          const accRes = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(accountId)}?fields=id,name`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${token}` },
+              signal: AbortSignal.timeout(10000),
+            }
+          );
+          const accData = (await accRes.json().catch(() => ({}))) as {
+            name?: string;
+            error?: { message?: string };
+          };
+          if (!accRes.ok) {
+            res.status(400).json({
+              error:
+                accData.error?.message ||
+                'El ID de número es válido, pero Meta rechazó el ID de cuenta (WABA ID).',
+            });
+            return;
+          }
+          accountName = accData.name;
+        }
+
+        res.json({
+          ok: true,
+          verifiedName: phoneData.verified_name || null,
+          displayPhoneNumber: phoneData.display_phone_number || null,
+          qualityRating: phoneData.quality_rating || null,
+          accountName: accountName || null,
+        });
+      } catch {
+        res.status(502).json({
+          error: 'No se pudo conectar con graph.facebook.com para verificar las credenciales.',
+        });
+      }
+    }
+  );
+
+  app.delete('/api/admin/whatsapp-cloud', requireSuperAdmin, (_req: AuthedRequest, res: Response) => {
+    delete store.whatsappCloud;
+    saveStore();
+    res.json({ status: getSanitizedWhatsAppCloudStatus() });
   });
 
   // --- USER PROFILE & NOTIFICATION PREFERENCES ENDPOINTS ---

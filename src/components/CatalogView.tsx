@@ -26,6 +26,9 @@ interface CatalogViewProps {
   onEditBilling: () => void;
   onOpenCart: () => void;
   onOpenCustomerPortal?: () => void;
+  catalogOnlyMode?: boolean;
+  canShareCatalog?: boolean;
+  onSendCatalog?: () => void;
 }
 
 function ProductImage({ src, alt }: { src: string; alt: string }) {
@@ -63,6 +66,13 @@ function formatShortDate(iso: string): string {
   }
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export function CatalogView({
   config,
   activeManager,
@@ -76,6 +86,9 @@ export function CatalogView({
   onEditBilling,
   onOpenCart,
   onOpenCustomerPortal,
+  catalogOnlyMode = false,
+  canShareCatalog = false,
+  onSendCatalog,
 }: CatalogViewProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,19 +100,20 @@ export function CatalogView({
     return ['Todos', ...unique];
   }, [products]);
 
+  const isSearching = searchQuery.trim().length > 0;
+
   const filteredProducts = useMemo(() => {
+    const q = normalizeSearchText(searchQuery.trim());
     return products.filter((product) => {
       if (highlightedIds && highlightedIds.length > 0 && !highlightedIds.includes(product.id)) {
         return false;
       }
       const matchesCategory =
         selectedCategory === 'Todos' || product.category === selectedCategory;
-      const q = searchQuery.trim().toLowerCase();
       const matchesQuery =
         !q ||
-        product.name.toLowerCase().includes(q) ||
-        product.description.toLowerCase().includes(q) ||
-        product.category.toLowerCase().includes(q);
+        normalizeSearchText(product.name).includes(q) ||
+        normalizeSearchText(product.description).includes(q);
       return matchesCategory && matchesQuery;
     });
   }, [products, selectedCategory, searchQuery, highlightedIds]);
@@ -127,53 +141,112 @@ export function CatalogView({
 
   return (
     <div className="pb-24 md:pb-12">
-      {/* Editorial Hero Split - Compact on mobile, full split on desktop */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-8 pb-8 sm:pb-12">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch bg-white border border-stone-200 rounded-2xl overflow-hidden">
-          <div className="lg:col-span-6 p-6 sm:p-8 md:p-12 flex flex-col justify-between order-2 lg:order-1">
-            <div>
-              <p className="text-xs font-medium text-stone-500 tracking-wide mb-3">
-                {displayCompany}
-                {activeManager ? ` · Gerente: ${activeManager.managerName}` : ' · Catálogo WhatsApp'}
-                {activeManager?.companyRuc ? ` · RUC ${activeManager.companyRuc}` : ''}
-              </p>
-              <h1 className="text-2xl sm:text-3xl md:text-5xl font-semibold text-stone-900 tracking-tight leading-[1.08] [text-wrap:balance] mb-4">
-                Selecciona tus productos y envía tu pedido por WhatsApp
-              </h1>
-              <p className="text-sm sm:text-base text-stone-600 leading-relaxed max-w-xl mb-6">
-                {config.welcomeMessage} Al elegir tu primer producto registrarás tus datos de facturación para habilitar tu orden.
-              </p>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-3">
-              <a
-                href="#catalogo-productos"
-                className="min-h-[44px] inline-flex items-center justify-center px-6 py-3 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                Explorar catálogo
-              </a>
-              <a
-                href={directWhatsappHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium text-stone-800 bg-stone-100 rounded-xl hover:bg-stone-200 transition-colors whitespace-nowrap shrink-0"
-              >
-                <MessageCircle className="w-4 h-4 text-emerald-800" />
-                Escribir por WhatsApp
-              </a>
-            </div>
-          </div>
-
-          <div className="lg:col-span-6 h-52 sm:h-72 lg:h-auto lg:min-h-[400px] bg-stone-100 order-1 lg:order-2">
-            <img
-              src="/src/assets/images/hero_boutique_showcase_1795709294969.jpg"
-              alt="Colección curada de objetos y accesorios en mesa de travertino"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
+      {/* Top Real-Time Catalog Search Bar */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4">
+        <div className="bg-white border border-stone-200 rounded-2xl p-2.5 sm:p-3 flex flex-col sm:flex-row sm:items-center gap-2.5 shadow-2xs">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-emerald-800 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar productos por nombre o descripción..."
+              aria-label="Buscar productos por nombre o descripción"
+              className="w-full min-h-[44px] pl-10 pr-10 py-2 text-base sm:text-sm bg-stone-50 border border-stone-200 rounded-xl text-stone-900 placeholder:text-stone-400 focus:outline-none focus:bg-white focus:border-emerald-800 transition-colors"
             />
+            {isSearching && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Limpiar búsqueda"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg hover:bg-stone-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+          <div className="flex items-center justify-between sm:justify-end gap-2 px-1.5 sm:px-2 shrink-0">
+            <span className="text-xs text-stone-500 font-mono-num whitespace-nowrap">
+              {isSearching
+                ? `${filteredProducts.length} resultado${filteredProducts.length === 1 ? '' : 's'}`
+                : `${products.length} productos`}
+            </span>
           </div>
         </div>
       </section>
+
+      {/* Editorial Hero Split - Hidden while actively searching so filtered products appear immediately */}
+      {!isSearching && (
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-1 sm:pt-3 pb-6 sm:pb-12">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-8 items-stretch bg-white border border-stone-200 rounded-2xl overflow-hidden">
+            <div className="lg:col-span-6 p-5 sm:p-8 md:p-12 flex flex-col justify-between order-2 lg:order-1">
+              <div>
+                <div className="flex items-center gap-2.5 mb-2.5 sm:mb-3">
+                  {(activeManager?.logoUrl || config.logoUrl) && (
+                    <img
+                      src={activeManager?.logoUrl || config.logoUrl}
+                      alt={displayCompany}
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
+                      className="w-7 h-7 object-contain rounded-lg border border-stone-200 bg-stone-50 p-0.5 shrink-0"
+                    />
+                  )}
+                  <p className="text-xs font-medium text-stone-500 tracking-wide">
+                    {displayCompany}
+                    {activeManager ? ` · Gerente: ${activeManager.managerName}` : ' · Catálogo WhatsApp'}
+                    {activeManager?.companyRuc ? ` · RUC ${activeManager.companyRuc}` : ''}
+                  </p>
+                </div>
+                <h1 className="text-2xl sm:text-3xl md:text-5xl font-semibold text-stone-900 tracking-tight leading-[1.1] [text-wrap:balance] mb-3 sm:mb-4">
+                  Selecciona tus productos y envía tu pedido por WhatsApp
+                </h1>
+                <p className="text-sm sm:text-base text-stone-600 leading-relaxed max-w-xl mb-5 sm:mb-6">
+                  {config.welcomeMessage} Al elegir tu primer producto registrarás tus datos de facturación para habilitar tu orden.
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3">
+                <a
+                  href="#catalogo-productos"
+                  className="min-h-[44px] inline-flex items-center justify-center px-6 py-3 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Explorar catálogo
+                </a>
+                <a
+                  href={directWhatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium text-stone-800 bg-stone-100 rounded-xl hover:bg-stone-200 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <MessageCircle className="w-4 h-4 text-emerald-800" />
+                  Escribir por WhatsApp
+                </a>
+                {canShareCatalog && !catalogOnlyMode && onSendCatalog && (
+                  <button
+                    type="button"
+                    onClick={onSendCatalog}
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Send className="w-4 h-4" />
+                    Enviar catálogo
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-6 h-44 sm:h-72 lg:h-auto lg:min-h-[400px] bg-stone-100 order-1 lg:order-2">
+              <img
+                src="/src/assets/images/hero_boutique_showcase_1795709294969.jpg"
+                alt="Colección curada de objetos y accesorios en mesa de travertino"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Catalog Filter & Grid Section */}
       <section id="catalogo-productos" className="max-w-7xl mx-auto px-4 sm:px-6 pb-8">
@@ -275,23 +348,11 @@ export function CatalogView({
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-stone-200">
           <div>
             <h2 className="text-xl sm:text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight">
-              Catálogo disponible
+              {isSearching ? 'Resultados de búsqueda' : 'Catálogo disponible'}
             </h2>
             <p className="text-xs sm:text-sm text-stone-500 mt-1">
               {filteredProducts.length} productos · Selección táctil y envío automático por WhatsApp
             </p>
-          </div>
-
-          <div className="relative w-full md:w-72">
-            <Search className="w-4 h-4 text-stone-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar producto..."
-              aria-label="Buscar producto"
-              className="w-full min-h-[44px] pl-10 pr-4 py-2.5 text-base sm:text-sm bg-white border border-stone-200 rounded-xl text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-emerald-800"
-            />
           </div>
         </div>
 
@@ -375,7 +436,7 @@ export function CatalogView({
                     <ProductImage src={product.imageUrl} alt={product.name} />
                   </button>
 
-                  <div className="p-5 sm:p-6 flex-1 flex flex-col justify-between gap-4">
+                  <div className="p-4 sm:p-6 flex-1 flex flex-col justify-between gap-3.5 sm:gap-4">
                     <div>
                       <div className="flex items-center justify-between gap-2 text-xs text-stone-500 mb-1.5">
                         <span className="truncate">{product.category}</span>
@@ -392,18 +453,18 @@ export function CatalogView({
                         }}
                         className="text-left block w-full"
                       >
-                        <h3 className="text-lg font-semibold text-stone-900 group-hover:text-emerald-900 transition-colors line-clamp-1">
+                        <h3 className="text-base sm:text-lg font-semibold text-stone-900 group-hover:text-emerald-900 transition-colors line-clamp-1">
                           {product.name}
                         </h3>
                       </button>
 
-                      <p className="text-sm text-stone-600 mt-1.5 line-clamp-2 leading-relaxed">
+                      <p className="text-sm text-stone-600 mt-1 line-clamp-2 leading-relaxed">
                         {product.description}
                       </p>
                     </div>
 
-                    <div className="pt-4 border-t border-stone-100 flex items-center justify-between gap-3">
-                      <span className="text-lg font-semibold text-stone-900 font-mono-num">
+                    <div className="pt-3.5 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2.5">
+                      <span className="text-base sm:text-lg font-semibold text-stone-900 font-mono-num">
                         {formatMoney(product.priceCents, product.currency)}
                       </span>
 
@@ -481,11 +542,11 @@ export function CatalogView({
           aria-modal="true"
           aria-label={selectedProduct.name}
         >
-          <div className="bg-white border border-stone-200 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto grid grid-cols-1 md:grid-cols-2">
-            <div className="aspect-[4/3] md:aspect-auto md:h-full bg-stone-100">
+          <div className="bg-white border border-stone-200 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full max-h-[94dvh] overflow-y-auto grid grid-cols-1 md:grid-cols-2">
+            <div className="aspect-[16/10] sm:aspect-[4/3] md:aspect-auto md:h-full bg-stone-100">
               <ProductImage src={selectedProduct.imageUrl} alt={selectedProduct.name} />
             </div>
-            <div className="p-5 sm:p-8 flex flex-col justify-between">
+            <div className="p-4 sm:p-8 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:pb-8 flex flex-col justify-between">
               <div>
                 <div className="flex items-start justify-between gap-4 mb-3">
                   <div className="text-xs text-stone-500">

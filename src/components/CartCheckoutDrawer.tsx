@@ -20,6 +20,11 @@ import type {
   StoreConfig,
 } from '../types.ts';
 import { formatDateTime, formatMoney } from '../lib/format.ts';
+import {
+  saveLocalCustomerOrder,
+  saveLocalCustomerProfile,
+} from '../lib/localCustomerStore.ts';
+import { CustomerLocationPicker } from './CustomerLocationPicker.tsx';
 
 export interface CartEntry {
   product: Product;
@@ -33,6 +38,7 @@ interface CartCheckoutDrawerProps {
   billingProfile: BillingProfile | null;
   activeManager?: PublicManagerProfile | null;
   storeConfig?: StoreConfig;
+  mapsQuotaExceeded?: boolean;
   onClose: () => void;
   onUpdateQty: (productId: string, quantity: number) => void;
   onRemoveItem: (productId: string) => void;
@@ -51,6 +57,7 @@ export function CartCheckoutDrawer({
   billingProfile,
   activeManager,
   storeConfig,
+  mapsQuotaExceeded = false,
   onClose,
   onUpdateQty,
   onRemoveItem,
@@ -61,6 +68,9 @@ export function CartCheckoutDrawer({
   const [ruc, setRuc] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
   const [shippingAddress, setShippingAddress] = useState('');
+  const [locationUrl, setLocationUrl] = useState('');
+  const [locationLat, setLocationLat] = useState<number | undefined>(undefined);
+  const [locationLng, setLocationLng] = useState<number | undefined>(undefined);
   const [notes, setNotes] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('whatsapp_transfer');
   const [submitting, setSubmitting] = useState(false);
@@ -78,6 +88,9 @@ export function CartCheckoutDrawer({
     if (billingProfile.customerEmail) {
       setCustomerEmail(billingProfile.customerEmail);
     }
+    setLocationUrl(billingProfile.locationUrl || '');
+    setLocationLat(billingProfile.locationLat);
+    setLocationLng(billingProfile.locationLng);
   }, [billingProfile]);
 
   if (!open) return null;
@@ -93,6 +106,7 @@ export function CartCheckoutDrawer({
 
     setSubmitting(true);
     setErrorMessage(null);
+    const cleanLocationUrl = locationUrl.trim() || undefined;
     try {
       const response = await fetch('/api/orders', {
         method: 'POST',
@@ -107,6 +121,9 @@ export function CartCheckoutDrawer({
           ruc: ruc || undefined,
           customerEmail: customerEmail || undefined,
           shippingAddress: shippingAddress || undefined,
+          locationUrl: cleanLocationUrl,
+          locationLat,
+          locationLng,
           notes: notes || undefined,
           paymentMethod,
           items: items.map((entry) => ({
@@ -115,6 +132,111 @@ export function CartCheckoutDrawer({
           })),
         }),
       });
+
+      const createLocalFallbackOrder = () => {
+        const now = new Date().toISOString();
+        const orderId = `ord_${Math.random().toString(36).slice(2, 10)}`;
+        const orderCode =
+          billingProfile?.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+        const clientCode =
+          billingProfile?.clientCode ||
+          `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+        const orderItems = items.map((entry) => ({
+          productId: entry.product.id,
+          name: entry.product.name,
+          quantity: entry.quantity,
+          unitPriceCents: entry.product.priceCents,
+          lineTotalCents: entry.product.priceCents * entry.quantity,
+          imageUrl: entry.product.imageUrl,
+        }));
+        const fallbackOrder: Order = {
+          id: orderId,
+          orderCode,
+          clientCode,
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          ruc: ruc.trim() || undefined,
+          billingDate: billingProfile?.billingDate || now,
+          managerId: activeManager?.id,
+          managerName: activeManager?.managerName,
+          managerCompany: activeManager?.companyName,
+          managerWhatsapp: activeManager?.whatsappNumber,
+          customerEmail: customerEmail.trim() || undefined,
+          shippingAddress: shippingAddress.trim() || 'A coordinar por WhatsApp',
+          locationUrl: cleanLocationUrl,
+          locationLat,
+          locationLng,
+          notes: notes.trim() || undefined,
+          items: orderItems,
+          totalCents: subtotalCents,
+          currency,
+          status: 'pending_payment',
+          paymentMethod,
+          paymentStatus: 'unpaid',
+          whatsappDispatched: false,
+          timeline: [
+            {
+              status: 'pending_payment',
+              label: 'Pendiente de pago',
+              timestamp: now,
+              note: 'Pedido preparado desde el catálogo',
+            },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        };
+        saveLocalCustomerProfile({
+          clientCode,
+          customerName: fallbackOrder.customerName,
+          customerPhone: fallbackOrder.customerPhone,
+          ruc: fallbackOrder.ruc || '',
+          shippingAddress: fallbackOrder.shippingAddress,
+          customerEmail: fallbackOrder.customerEmail,
+          locationUrl: cleanLocationUrl,
+          locationLat,
+          locationLng,
+          createdAt: now,
+          updatedAt: now,
+        });
+        saveLocalCustomerOrder(fallbackOrder, `local_${orderId}`);
+        const targetWa = (
+          activeManager?.whatsappNumber ||
+          storeConfig?.whatsappNumber ||
+          '+595975635770'
+        ).replace(/[^\d]/g, '');
+        const lines = [
+          `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
+          `• Cliente: ${fallbackOrder.customerName} (${clientCode})`,
+          fallbackOrder.ruc ? `• RUC / Doc: ${fallbackOrder.ruc}` : '',
+          `• Teléfono: ${fallbackOrder.customerPhone}`,
+          `• Dirección: ${fallbackOrder.shippingAddress}`,
+          cleanLocationUrl ? `• Ubicación Google Maps: ${cleanLocationUrl}` : '',
+          '',
+          '*Productos seleccionados:*',
+          ...orderItems.map(
+            (it) =>
+              `- ${it.quantity}× ${it.name} — ${formatMoney(it.lineTotalCents, currency)}`
+          ),
+          '',
+          `*Total: ${formatMoney(subtotalCents, currency)}*`,
+          fallbackOrder.notes ? `Nota: ${fallbackOrder.notes}` : '',
+        ].filter(Boolean);
+        const whatsappOrderUrl = `https://wa.me/${targetWa}?text=${encodeURIComponent(
+          lines.join('\n')
+        )}`;
+        onOrderCreated({
+          order: fallbackOrder,
+          accessToken: `local_${orderId}`,
+          trackingUrl: '',
+          whatsappOrderUrl,
+        });
+      };
+
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json') || response.status === 404 || response.status >= 500) {
+        createLocalFallbackOrder();
+        return;
+      }
 
       const data = (await response.json()) as {
         error?: string;
@@ -125,10 +247,30 @@ export function CartCheckoutDrawer({
       };
 
       if (!response.ok || !data.order || !data.accessToken) {
-        setErrorMessage(data.error || 'No se pudo confirmar el pedido.');
+        if (response.status >= 400 && response.status < 500 && data.error) {
+          setErrorMessage(data.error);
+          return;
+        }
+        createLocalFallbackOrder();
         return;
       }
 
+      if (data.order.clientCode) {
+        saveLocalCustomerProfile({
+          clientCode: data.order.clientCode,
+          customerName: data.order.customerName,
+          customerPhone: data.order.customerPhone,
+          ruc: data.order.ruc || '',
+          shippingAddress: data.order.shippingAddress,
+          customerEmail: data.order.customerEmail,
+          locationUrl: data.order.locationUrl,
+          locationLat: data.order.locationLat,
+          locationLng: data.order.locationLng,
+          createdAt: data.order.createdAt,
+          updatedAt: data.order.updatedAt,
+        });
+      }
+      saveLocalCustomerOrder(data.order, data.accessToken);
       onOrderCreated({
         order: data.order,
         accessToken: data.accessToken,
@@ -136,7 +278,79 @@ export function CartCheckoutDrawer({
         whatsappOrderUrl: data.whatsappOrderUrl || '',
       });
     } catch {
-      setErrorMessage('Error de conexión al enviar el pedido.');
+      const targetWa = (
+        activeManager?.whatsappNumber ||
+        storeConfig?.whatsappNumber ||
+        '+595975635770'
+      ).replace(/[^\d]/g, '');
+      const now = new Date().toISOString();
+      const orderId = `ord_${Math.random().toString(36).slice(2, 10)}`;
+      const orderCode =
+        billingProfile?.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+      const clientCode =
+        billingProfile?.clientCode ||
+        `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      const orderItems = items.map((entry) => ({
+        productId: entry.product.id,
+        name: entry.product.name,
+        quantity: entry.quantity,
+        unitPriceCents: entry.product.priceCents,
+        lineTotalCents: entry.product.priceCents * entry.quantity,
+        imageUrl: entry.product.imageUrl,
+      }));
+      const lines = [
+        `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
+        `• Cliente: ${customerName.trim()} (${clientCode})`,
+        ruc.trim() ? `• RUC / Doc: ${ruc.trim()}` : '',
+        `• Teléfono: ${customerPhone.trim()}`,
+        `• Dirección: ${shippingAddress.trim() || 'A coordinar por WhatsApp'}`,
+        cleanLocationUrl ? `• Ubicación Google Maps: ${cleanLocationUrl}` : '',
+        '',
+        '*Productos seleccionados:*',
+        ...orderItems.map(
+          (it) => `- ${it.quantity}× ${it.name} — ${formatMoney(it.lineTotalCents, currency)}`
+        ),
+        '',
+        `*Total: ${formatMoney(subtotalCents, currency)}*`,
+      ].filter(Boolean);
+      onOrderCreated({
+        order: {
+          id: orderId,
+          orderCode,
+          clientCode,
+          customerName: customerName.trim(),
+          customerPhone: customerPhone.trim(),
+          ruc: ruc.trim() || undefined,
+          billingDate: billingProfile?.billingDate || now,
+          managerId: activeManager?.id,
+          customerEmail: customerEmail.trim() || undefined,
+          shippingAddress: shippingAddress.trim() || 'A coordinar por WhatsApp',
+          locationUrl: cleanLocationUrl,
+          locationLat,
+          locationLng,
+          notes: notes.trim() || undefined,
+          items: orderItems,
+          totalCents: subtotalCents,
+          currency,
+          status: 'pending_payment',
+          paymentMethod,
+          paymentStatus: 'unpaid',
+          whatsappDispatched: false,
+          timeline: [
+            {
+              status: 'pending_payment',
+              label: 'Pendiente de pago',
+              timestamp: now,
+              note: 'Pedido preparado desde el catálogo',
+            },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        },
+        accessToken: `local_${orderId}`,
+        trackingUrl: '',
+        whatsappOrderUrl: `https://wa.me/${targetWa}?text=${encodeURIComponent(lines.join('\n'))}`,
+      });
     } finally {
       setSubmitting(false);
     }
@@ -144,20 +358,20 @@ export function CartCheckoutDrawer({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end md:items-stretch justify-end bg-stone-950/50 backdrop-blur-xs">
-      <div className="w-full md:max-w-lg bg-white rounded-t-3xl md:rounded-none max-h-[92vh] md:max-h-full md:h-full flex flex-col border-t md:border-t-0 md:border-l border-stone-200 overflow-hidden">
+      <div className="w-full md:max-w-lg bg-white rounded-t-3xl md:rounded-none max-h-[94dvh] md:max-h-full md:h-full flex flex-col border-t md:border-t-0 md:border-l border-stone-200 overflow-hidden">
         {/* Mobile grab handle */}
-        <div className="md:hidden pt-3 pb-1 flex justify-center">
+        <div className="md:hidden pt-2.5 pb-1 flex justify-center shrink-0">
           <div className="w-10 h-1.5 rounded-full bg-stone-300" />
         </div>
 
-        <div className="px-5 sm:px-6 py-4 border-b border-stone-200 flex items-center justify-between">
-          <div>
-            <h2 className="text-lg font-semibold text-stone-900">
+        <div className="px-4 sm:px-6 py-3 sm:py-4 border-b border-stone-200 flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-semibold text-stone-900 truncate">
               Resumen del pedido {billingProfile ? `· ${billingProfile.orderCode}` : ''}
             </h2>
-            <p className="text-xs text-stone-500 mt-0.5">
+            <p className="text-xs text-stone-500 mt-0.5 truncate">
               {billingProfile
-                ? `${billingProfile.clientCode ? `Cliente ${billingProfile.clientCode} · ` : ''}Fecha: ${formatDateTime(billingProfile.billingDate)}`
+                ? `${billingProfile.clientCode ? `Cliente ${billingProfile.clientCode} · ` : ''}${formatDateTime(billingProfile.billingDate)}`
                 : 'Envío inmediato al panel administrativo y WhatsApp'}
             </p>
           </div>
@@ -165,13 +379,13 @@ export function CartCheckoutDrawer({
             type="button"
             onClick={onClose}
             aria-label="Cerrar carrito"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-500 hover:text-stone-900 rounded-xl hover:bg-stone-100 -mr-2"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center text-stone-500 hover:text-stone-900 rounded-xl hover:bg-stone-100 -mr-2 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-6">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 sm:py-5 space-y-5 sm:space-y-6">
           {items.length === 0 ? (
             <div className="py-16 text-center">
               <p className="text-sm font-medium text-stone-900">Tu selección está vacía</p>
@@ -184,50 +398,60 @@ export function CartCheckoutDrawer({
               {/* Selected Items */}
               <div className="divide-y divide-stone-100 border border-stone-200 rounded-2xl">
                 {items.map(({ product, quantity }) => (
-                  <div key={product.id} className="p-3.5 sm:p-4 flex items-center gap-3 sm:gap-4">
-                    <img
-                      src={product.imageUrl}
-                      alt={product.name}
-                      referrerPolicy="no-referrer"
-                      className="w-14 h-12 object-cover rounded-lg bg-stone-100 shrink-0"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium text-stone-900 truncate">
-                        {product.name}
-                      </p>
-                      <p className="text-xs text-stone-500 font-mono-num mt-0.5">
-                        {formatMoney(product.priceCents, product.currency)} c/u
-                      </p>
+                  <div
+                    key={product.id}
+                    className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={product.imageUrl}
+                        alt={product.name}
+                        referrerPolicy="no-referrer"
+                        className="w-14 h-12 object-cover rounded-lg bg-stone-100 shrink-0"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-medium text-stone-900 truncate">
+                          {product.name}
+                        </p>
+                        <p className="text-xs text-stone-500 font-mono-num mt-0.5">
+                          {formatMoney(product.priceCents, product.currency)} c/u
+                        </p>
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateQty(product.id, quantity - 1)}
-                        aria-label="Reducir cantidad"
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100"
-                      >
-                        <Minus className="w-3.5 h-3.5" />
-                      </button>
-                      <span className="w-6 text-center text-xs font-mono-num font-semibold">
-                        {quantity}
+                    <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 pl-17 sm:pl-0">
+                      <span className="sm:hidden text-xs font-semibold text-stone-900 font-mono-num">
+                        {formatMoney(product.priceCents * quantity, product.currency)}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateQty(product.id, quantity + 1)}
-                        aria-label="Aumentar cantidad"
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveItem(product.id)}
-                        aria-label="Eliminar producto"
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center text-stone-400 hover:text-rose-700"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateQty(product.id, quantity - 1)}
+                          aria-label="Reducir cantidad"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100"
+                        >
+                          <Minus className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="w-7 text-center text-xs font-mono-num font-semibold">
+                          {quantity}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateQty(product.id, quantity + 1)}
+                          aria-label="Aumentar cantidad"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveItem(product.id)}
+                          aria-label="Eliminar producto"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center text-stone-400 hover:text-rose-700"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -316,6 +540,19 @@ export function CartCheckoutDrawer({
                     />
                   </div>
                 </div>
+
+                <CustomerLocationPicker
+                  compact
+                  locationUrl={locationUrl}
+                  locationLat={locationLat}
+                  locationLng={locationLng}
+                  quotaExceeded={mapsQuotaExceeded}
+                  onChange={(next) => {
+                    setLocationUrl(next.locationUrl);
+                    setLocationLat(next.locationLat);
+                    setLocationLng(next.locationLng);
+                  }}
+                />
 
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
@@ -516,7 +753,7 @@ export function CartCheckoutDrawer({
         </div>
 
         {items.length > 0 && (
-          <div className="px-5 sm:px-6 py-4 border-t border-stone-200 bg-stone-50 space-y-3">
+          <div className="px-4 sm:px-6 pt-3.5 pb-[calc(0.95rem+env(safe-area-inset-bottom))] sm:py-4 border-t border-stone-200 bg-stone-50 space-y-3 shrink-0">
             <div className="flex items-center justify-between text-sm">
               <span className="text-stone-600">Total del pedido</span>
               <span className="text-xl font-semibold text-stone-900 font-mono-num">

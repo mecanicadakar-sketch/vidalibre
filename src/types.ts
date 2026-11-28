@@ -58,6 +58,9 @@ export interface BillingProfile {
   ruc: string;
   shippingAddress?: string;
   customerEmail?: string;
+  locationUrl?: string;
+  locationLat?: number;
+  locationLng?: number;
 }
 
 export interface CustomerProfile {
@@ -67,6 +70,9 @@ export interface CustomerProfile {
   ruc: string;
   shippingAddress?: string;
   customerEmail?: string;
+  locationUrl?: string;
+  locationLat?: number;
+  locationLng?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -81,6 +87,9 @@ export interface Order {
   ruc?: string;
   customerEmail?: string;
   shippingAddress: string;
+  locationUrl?: string;
+  locationLat?: number;
+  locationLng?: number;
   notes?: string;
   items: OrderItem[];
   totalCents: number;
@@ -102,6 +111,7 @@ export interface Order {
 
 export interface StoreConfig {
   storeName: string;
+  logoUrl?: string;
   whatsappNumber: string;
   currency: CurrencyCode;
   welcomeMessage: string;
@@ -120,6 +130,7 @@ export interface Manager {
   managerName: string;
   companyName: string;
   companyRuc?: string;
+  logoUrl?: string;
   whatsappNumber: string;
   paymentAlias?: string;
   bankName?: string;
@@ -135,6 +146,7 @@ export interface PublicManagerProfile {
   managerName: string;
   companyName: string;
   companyRuc?: string;
+  logoUrl?: string;
   whatsappNumber: string;
   paymentAlias?: string;
   bankName?: string;
@@ -176,6 +188,17 @@ export interface IntegrationsStatus {
   whatsappCloudConfigured: boolean;
   stripeConfigured: boolean;
   webPushReady: boolean;
+}
+
+export interface WhatsAppCloudCredentialsStatus {
+  configured: boolean;
+  hasAccessToken: boolean;
+  maskedToken: string | null;
+  phoneNumberId: string;
+  businessAccountId: string;
+  verifyTokenConfigured: boolean;
+  source: 'admin_panel' | 'env' | 'none';
+  updatedAt?: string;
 }
 
 export type NotificationChannel = 'whatsapp' | 'browser' | 'email';

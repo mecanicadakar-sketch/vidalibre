@@ -60,6 +60,7 @@ export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<v
   const docRef = doc(db, 'storeConfig', 'main');
   const payload: Record<string, unknown> = {
     storeName: config.storeName.trim().slice(0, 80) || 'Vida Libre Catalogo',
+    logoUrl: config.logoUrl ? config.logoUrl.trim().slice(0, 500) : '',
     whatsappNumber: sanitizeStrictPhone(config.whatsappNumber, '+595975635770').slice(0, 20),
     currency: config.currency,
     updatedAt: serverTimestamp(),
@@ -124,6 +125,9 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   if (manager.username) baseFields.username = manager.username.trim().toLowerCase().slice(0, 40);
   if (manager.ownerEmail) baseFields.ownerEmail = manager.ownerEmail.trim().slice(0, 254);
   if (manager.companyRuc) baseFields.companyRuc = manager.companyRuc.trim().slice(0, 32);
+  if (manager.logoUrl !== undefined) {
+    baseFields.logoUrl = manager.logoUrl ? manager.logoUrl.trim().slice(0, 500) : '';
+  }
   if (manager.paymentAlias) baseFields.paymentAlias = manager.paymentAlias.trim().slice(0, 120);
   if (manager.bankName) baseFields.bankName = manager.bankName.trim().slice(0, 80);
   if (manager.bankAccountNumber) baseFields.bankAccountNumber = manager.bankAccountNumber.trim().slice(0, 60);
@@ -299,6 +303,7 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
       ownerEmail: 'mecanicadakar@gmail.com',
       managerName: 'Administrador General',
       companyName: config.storeName || 'Vida Libre Catalogo',
+      logoUrl: config.logoUrl,
       whatsappNumber: config.whatsappNumber || '+595975635770',
       paymentAlias: config.paymentAlias,
       bankName: config.bankName,
@@ -344,6 +349,7 @@ export async function findFirestoreManagerByEmail(email: string): Promise<Manage
           managerName: String(d.managerName || 'Gerente'),
           companyName: String(d.companyName || 'Sucursal'),
           companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
           whatsappNumber: String(d.whatsappNumber || '+595975635770'),
           paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
           bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
@@ -439,6 +445,7 @@ export async function loadAdminDashboardFromFirestore(params: {
       const d = cfgSnap.data();
       loadedConfig = {
         storeName: String(d.storeName || fallbackConfig.storeName),
+        logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
         whatsappNumber: String(d.whatsappNumber || fallbackConfig.whatsappNumber),
         currency: (d.currency as StoreConfig['currency']) || fallbackConfig.currency,
         welcomeMessage: String(d.welcomeMessage || fallbackConfig.welcomeMessage),
@@ -504,6 +511,7 @@ export async function loadAdminDashboardFromFirestore(params: {
           managerName: String(d.managerName || 'Gerente'),
           companyName: String(d.companyName || 'Sucursal'),
           companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
           whatsappNumber: String(d.whatsappNumber || '+595975635770'),
           paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
           bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
@@ -621,6 +629,7 @@ export async function loadAuthenticatedCatalogFromFirestore(
       const d = cfgSnap.data();
       loadedConfig = {
         storeName: String(d.storeName || fallbackConfig.storeName),
+        logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
         whatsappNumber: String(d.whatsappNumber || fallbackConfig.whatsappNumber),
         currency: (d.currency as StoreConfig['currency']) || fallbackConfig.currency,
         welcomeMessage: String(d.welcomeMessage || fallbackConfig.welcomeMessage),

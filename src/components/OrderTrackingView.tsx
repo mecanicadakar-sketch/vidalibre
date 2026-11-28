@@ -6,6 +6,7 @@ import {
   Clock,
   Copy,
   CreditCard,
+  MapPin,
   MessageCircle,
   Package,
   Truck,
@@ -160,6 +161,17 @@ export function OrderTrackingView({
             {order.customerName}
             {order.ruc ? ` · RUC ${order.ruc}` : ''} · {order.shippingAddress}
           </p>
+          {order.locationUrl && (
+            <a
+              href={order.locationUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-900 hover:underline"
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              Ver ubicación en Google Maps
+            </a>
+          )}
           {order.managerCompany && (
             <p className="text-xs text-stone-500 mt-1">
               Atendido por: <span className="font-medium text-stone-800">{order.managerCompany}</span>
@@ -237,10 +249,10 @@ export function OrderTrackingView({
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               {order.paymentDetails.paymentAlias && (
-                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-stone-50 border border-stone-200">
-                  <div>
+                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-stone-50 border border-stone-200 min-w-0">
+                  <div className="min-w-0">
                     <p className="text-stone-500">Alias</p>
-                    <p className="font-mono-num font-semibold text-stone-900 text-sm">
+                    <p className="font-mono-num font-semibold text-stone-900 text-sm break-all">
                       {order.paymentDetails.paymentAlias}
                     </p>
                   </div>
@@ -251,7 +263,7 @@ export function OrderTrackingView({
                       setCopiedField('alias');
                       setTimeout(() => setCopiedField(null), 1800);
                     }}
-                    className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 font-medium bg-white border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100"
+                    className="min-h-[40px] inline-flex items-center gap-1 px-3 py-1.5 font-medium bg-white border border-stone-200 rounded-lg text-stone-700 hover:bg-stone-100 shrink-0"
                   >
                     {copiedField === 'alias' ? (
                       <Check className="w-3.5 h-3.5 text-emerald-700" />
@@ -264,12 +276,12 @@ export function OrderTrackingView({
               )}
 
               {order.paymentDetails.bankAccountNumber && (
-                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-stone-50 border border-stone-200">
-                  <div>
+                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-stone-50 border border-stone-200 min-w-0">
+                  <div className="min-w-0">
                     <p className="text-stone-500">
                       N° de Cuenta {order.paymentDetails.bankName ? `(${order.paymentDetails.bankName})` : ''}
                     </p>
-                    <p className="font-mono-num font-semibold text-stone-900 text-sm">
+                    <p className="font-mono-num font-semibold text-stone-900 text-sm break-all">
                       {order.paymentDetails.bankAccountNumber}
                     </p>
                   </div>
@@ -303,11 +315,11 @@ export function OrderTrackingView({
 
       {/* Progress Stepper */}
       {order.status !== 'cancelled' && (
-        <div className="bg-white border border-stone-200 rounded-xl p-6 md:p-8">
-          <h2 className="text-sm font-semibold text-stone-900 mb-6">
+        <div className="bg-white border border-stone-200 rounded-2xl p-5 sm:p-6 md:p-8">
+          <h2 className="text-sm font-semibold text-stone-900 mb-4 sm:mb-6">
             Progreso del pedido
           </h2>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 sm:gap-4">
             {ORDERED_STEPS.map((step, index) => {
               const meta = ORDER_STATUS_META[step];
               const Icon = getStepIcon(step);
@@ -315,7 +327,9 @@ export function OrderTrackingView({
               return (
                 <div
                   key={step}
-                  className={`p-4 rounded-lg border ${
+                  className={`p-3.5 sm:p-4 rounded-xl border ${
+                    index === ORDERED_STEPS.length - 1 ? 'col-span-2 sm:col-span-1' : ''
+                  } ${
                     reached
                       ? 'border-emerald-800/30 bg-emerald-50/40'
                       : 'border-stone-200 bg-stone-50/60'

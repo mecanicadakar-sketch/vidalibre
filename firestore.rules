@@ -53,8 +53,9 @@ service cloud.firestore {
 
     function isValidStoreConfig(data) {
       return data.keys().hasAll(['storeName', 'whatsappNumber', 'currency', 'updatedAt'])
-        && data.keys().hasOnly(['storeName', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+        && data.keys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
         && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 20
         && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
         && isValidCurrency(data.currency)
@@ -68,13 +69,14 @@ service cloud.firestore {
 
     function isValidManager(data) {
       return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')))
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
         && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
         && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
         && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
@@ -216,7 +218,7 @@ service cloud.firestore {
         && isAdmin()
         && isValidStoreConfig(incoming())
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt']);
     }
 
     // 6b. Managers Collection (General Admin + Self-Managed Profile)
@@ -240,7 +242,7 @@ service cloud.firestore {
             existing().ownerEmail == request.auth.token.email
             && incoming().ownerEmail == existing().ownerEmail
             && incoming().active == existing().active
-            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();

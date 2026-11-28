@@ -36,6 +36,10 @@
           "minLength": 2,
           "maxLength": 80
         },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
         "whatsappNumber": {
           "type": "string",
           "minLength": 7,
@@ -294,6 +298,10 @@
         "companyRuc": {
           "type": "string",
           "maxLength": 32
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 500
         },
         "whatsappNumber": {
           "type": "string",

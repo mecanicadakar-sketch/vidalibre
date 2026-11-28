@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Bell,
+  Check,
+  Copy,
+  ExternalLink,
   History,
   LayoutGrid,
-  Package,
+  MessageCircle,
+  Send,
   Shield,
   ShoppingBag,
   User as UserIcon,
@@ -46,6 +50,84 @@ const DEFAULT_CONFIG: StoreConfig = {
   updatedAt: new Date().toISOString(),
 };
 
+const DEFAULT_FALLBACK_PRODUCTS: Product[] = [
+  {
+    id: 'prod-espresso-ceramica',
+    name: 'Set Pour-Over Cerámica Negra',
+    description:
+      'Dripper artesanal de gres mate y taza espresso torneada a mano con base de travertino natural.',
+    category: 'Mesa y Café',
+    priceCents: 6800,
+    currency: 'USD',
+    imageUrl: '/src/assets/images/product_espresso_set_1795709295047.jpg',
+    stock: 18,
+    active: true,
+    sku: 'MRC-CAF-01',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'prod-tote-piel-conac',
+    name: 'Bolso Tote Piel Coñac',
+    description:
+      'Cuero vacuno de grano completo curtido al vegetal, costuras reforzadas y herrajes en latón cepillado.',
+    category: 'Marroquinería',
+    priceCents: 18500,
+    currency: 'USD',
+    imageUrl: '/src/assets/images/product_leather_tote_1795709295600.jpg',
+    stock: 9,
+    active: true,
+    sku: 'MRC-MAR-02',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'prod-altavoz-acustico',
+    name: 'Altavoz Acústico Inalámbrico',
+    description:
+      'Tejido acústico gris carbón, dial rotativo en aluminio mecanizado y batería de 24 horas.',
+    category: 'Audio y Objeto',
+    priceCents: 24900,
+    currency: 'USD',
+    imageUrl: '/src/assets/images/product_acoustic_speaker_1795709296335.jpg',
+    stock: 12,
+    active: true,
+    sku: 'MRC-AUD-03',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'prod-serum-botanico',
+    name: 'Sérum Facial Botánico Ámbar',
+    description:
+      'Aceite prensado en frío de rosa mosqueta y espino amarillo en frasco gotero de vidrio ámbar 30 ml.',
+    category: 'Cuidado Personal',
+    priceCents: 5400,
+    currency: 'USD',
+    imageUrl: '/src/assets/images/product_botanical_serum_1795709296491.jpg',
+    stock: 25,
+    active: true,
+    sku: 'MRC-BOT-04',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    id: 'prod-manta-lino-belga',
+    name: 'Manta Lino Belga Avena',
+    description:
+      'Tejido lavado a la piedra 100 % lino europeo de alto gramaje con flecos naturales.',
+    category: 'Textil Hogar',
+    priceCents: 11200,
+    currency: 'USD',
+    imageUrl: '/src/assets/images/product_linen_throw_1795709297255.jpg',
+    stock: 14,
+    active: true,
+    sku: 'MRC-TEX-05',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  },
+];
+
 interface ToastAlert {
   id: string;
   title: string;
@@ -53,7 +135,17 @@ interface ToastAlert {
 }
 
 export default function App() {
+  const [catalogOnlyMode] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (
+      params.get('catalogo') === '1' ||
+      params.get('solo') === '1' ||
+      params.get('modo') === 'catalogo'
+    );
+  });
   const [view, setView] = useState<AppView>('catalog');
+  const [quickShareOpen, setQuickShareOpen] = useState(false);
+  const [quickShareCopied, setQuickShareCopied] = useState(false);
   const [config, setConfig] = useState<StoreConfig>(DEFAULT_CONFIG);
   const [activeManagerId, setActiveManagerId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -99,6 +191,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [managerToken, setManagerToken] = useState<string | null>(null);
+  const [staffManager, setStaffManager] = useState<Manager | null>(null);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [adminManagers, setAdminManagers] = useState<Manager[]>([]);
   const [adminLogs, setAdminLogs] = useState<WhatsAppMessageLog[]>([]);
@@ -106,7 +199,22 @@ export default function App() {
 
   // Live Toast Queue
   const [toasts, setToasts] = useState<ToastAlert[]>([]);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user && !managerToken) {
+      setStaffManager(null);
+    }
+  }, [user, managerToken]);
 
   const pushToast = useCallback((title: string, body: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -146,14 +254,20 @@ export default function App() {
         setIntegrations(intData);
       }
 
+      let loadedCatalogCount = 0;
       if (!loadedFromApi && auth.currentUser) {
         const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG);
         setConfig(fsCatalog.config);
         if (fsCatalog.products.length > 0) {
           setProducts(fsCatalog.products);
+          loadedCatalogCount = fsCatalog.products.length;
         }
       }
+      if (!loadedFromApi && loadedCatalogCount === 0) {
+        setProducts((prev) => (prev.length > 0 ? prev : DEFAULT_FALLBACK_PRODUCTS));
+      }
     } catch {
+      let recovered = false;
       if (auth.currentUser) {
         const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG).catch(
           () => null
@@ -162,8 +276,12 @@ export default function App() {
           setConfig(fsCatalog.config);
           if (fsCatalog.products.length > 0) {
             setProducts(fsCatalog.products);
+            recovered = true;
           }
         }
+      }
+      if (!recovered) {
+        setProducts((prev) => (prev.length > 0 ? prev : DEFAULT_FALLBACK_PRODUCTS));
       }
     } finally {
       setLoadingCatalog(false);
@@ -192,11 +310,11 @@ export default function App() {
       );
     }
 
-    if (vista === 'admin') {
+    if (!catalogOnlyMode && vista === 'admin') {
       setView('admin');
-    } else if (vista === 'perfil') {
+    } else if (!catalogOnlyMode && vista === 'perfil') {
       setView('profile');
-    } else if (vista === 'cliente' || clienteParam) {
+    } else if (!catalogOnlyMode && (vista === 'cliente' || clienteParam)) {
       if (clienteParam) setActiveClientCode(clienteParam);
       setView('customer');
     } else if (pedidoId && token) {
@@ -441,7 +559,16 @@ export default function App() {
     setCustomerWhatsappUrl(payload.whatsappOrderUrl);
     setView('tracking');
 
-    const newUrl = `/?pedido=${encodeURIComponent(payload.order.id)}&token=${encodeURIComponent(payload.accessToken)}`;
+    const urlParams = new URLSearchParams({
+      pedido: payload.order.id,
+      token: payload.accessToken,
+    });
+    if (catalogOnlyMode) {
+      urlParams.set('catalogo', '1');
+      urlParams.set('solo', '1');
+      if (activeManagerId) urlParams.set('gerente', activeManagerId);
+    }
+    const newUrl = `/?${urlParams.toString()}`;
     window.history.replaceState({}, '', newUrl);
 
     void loadPublicCatalog();
@@ -480,6 +607,9 @@ export default function App() {
       ruc: customer.ruc,
       shippingAddress: customer.shippingAddress,
       customerEmail: customer.customerEmail,
+      locationUrl: customer.locationUrl,
+      locationLat: customer.locationLat,
+      locationLng: customer.locationLng,
     };
   }
 
@@ -560,18 +690,45 @@ export default function App() {
     []
   );
 
-  const displayedStoreName = activeManager?.companyName || config.storeName;
-  const displayedWhatsapp = activeManager?.whatsappNumber || config.whatsappNumber;
+  const brandingManager: PublicManagerProfile | null = activeManager || staffManager;
+  const effectiveManagerId = activeManagerId || staffManager?.id || null;
+  const displayedStoreName = brandingManager?.companyName || config.storeName;
+  const displayedWhatsapp = brandingManager?.whatsappNumber || config.whatsappNumber;
+  const displayedLogoUrl = brandingManager?.logoUrl || config.logoUrl || '/brand-logo.png';
   const isVidaLibreBrand = /^vida\s+libre/i.test(displayedStoreName.trim());
   const vidaLibreSubtitle = isVidaLibreBrand
     ? displayedStoreName.trim().replace(/^vida\s+libre\s*/i, '').trim() || 'Catalogo'
     : '';
+  const clientOnlyCatalogUrl = (() => {
+    const shareParams = new URLSearchParams({ catalogo: '1', solo: '1' });
+    if (effectiveManagerId) shareParams.set('gerente', effectiveManagerId);
+    return `${window.location.origin}/?${shareParams.toString()}`;
+  })();
+  const clientOnlyShareWhatsappUrl = `https://wa.me/?text=${encodeURIComponent(
+    `Hola, te compartimos el catálogo de *${displayedStoreName}*. Ingresa para ver los productos y seleccionar tu pedido:\n${clientOnlyCatalogUrl}`
+  )}`;
 
   return (
     <div className="min-h-screen flex flex-col bg-stone-50 text-stone-900">
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
       {/* Compact Mobile Top App Bar (< md) & 3-Zone Desktop Top Bar (>= md) */}
       <header className="sticky top-0 z-40 min-h-16 md:min-h-0 bg-white/95 backdrop-blur-md border-b border-stone-200 flex items-center">
-        <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-2 md:py-3 flex items-center justify-between gap-4 md:gap-8">
+        <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-2 md:py-2.5 flex items-center justify-between gap-2 sm:gap-3 md:gap-6">
           {/* Zone 1: Brand logo + wordmark */}
           <button
             type="button"
@@ -579,32 +736,36 @@ export default function App() {
               setHighlightedProductIds(undefined);
               setView('catalog');
             }}
-            className="inline-flex items-center gap-3 font-display tracking-tight whitespace-nowrap shrink-0 text-left max-w-[64vw] sm:max-w-none"
+            className="inline-flex items-center gap-2 sm:gap-3 md:gap-4 font-display tracking-tight min-w-0 flex-1 md:flex-initial text-left"
           >
             <img
-              src="/brand-logo.png"
+              src={displayedLogoUrl}
               alt={displayedStoreName}
-              className="w-11 h-11 md:w-16 md:h-16 object-contain shrink-0"
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                e.currentTarget.src = '/brand-logo.png';
+              }}
+              className="w-11 h-11 sm:w-16 sm:h-16 md:w-24 md:h-24 lg:w-28 lg:h-28 object-contain shrink-0 rounded-xl"
             />
             {isVidaLibreBrand ? (
-              <span className="flex flex-col leading-none">
-                <span className="text-xl md:text-2xl font-bold tracking-tight">
+              <span className="flex flex-col leading-none min-w-0">
+                <span className="text-lg sm:text-2xl md:text-3xl font-bold tracking-tight whitespace-nowrap">
                   <span className="text-emerald-700">Vida</span>{' '}
                   <span className="text-orange-500">Libre</span>
                 </span>
-                <span className="text-[11px] md:text-xs font-semibold tracking-[0.22em] uppercase text-blue-600 mt-1">
+                <span className="text-[9px] sm:text-[11px] md:text-xs font-semibold tracking-[0.16em] sm:tracking-[0.22em] uppercase text-blue-600 mt-0.5 sm:mt-1 truncate">
                   {vidaLibreSubtitle}
                 </span>
               </span>
             ) : (
-              <span className="text-lg md:text-xl font-bold text-stone-900 truncate">
+              <span className="text-base sm:text-lg md:text-xl font-bold text-stone-900 truncate">
                 {displayedStoreName}
               </span>
             )}
           </button>
 
           {/* Zone 2: Desktop single-line nav links */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-stone-600">
+          <nav className="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-medium text-stone-600">
             <button
               type="button"
               onClick={() => setView('catalog')}
@@ -614,64 +775,87 @@ export default function App() {
             >
               Catálogo
             </button>
-            <button
-              type="button"
-              onClick={() => setView('customer')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
-                view === 'customer' ? 'text-stone-900 underline underline-offset-4' : ''
-              }`}
-            >
-              Panel Cliente
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('tracking')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
-                view === 'tracking' ? 'text-stone-900 underline underline-offset-4' : ''
-              }`}
-            >
-              Mi Pedido
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('profile')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
-                view === 'profile' ? 'text-stone-900 underline underline-offset-4' : ''
-              }`}
-            >
-              Mi Perfil
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('admin')}
-              className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
-                view === 'admin' ? 'text-stone-900 underline underline-offset-4' : ''
-              }`}
-            >
-              Panel Admin
-            </button>
+            {!catalogOnlyMode && (
+              <button
+                type="button"
+                onClick={() => setView('customer')}
+                className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
+                  view === 'customer' ? 'text-stone-900 underline underline-offset-4' : ''
+                }`}
+              >
+                Panel Cliente
+              </button>
+            )}
+            {(!catalogOnlyMode || Boolean(customerOrder)) && (
+              <button
+                type="button"
+                onClick={() => setView('tracking')}
+                className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
+                  view === 'tracking' ? 'text-stone-900 underline underline-offset-4' : ''
+                }`}
+              >
+                Mi Pedido
+              </button>
+            )}
+            {!catalogOnlyMode && (
+              <button
+                type="button"
+                onClick={() => setView('profile')}
+                className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
+                  view === 'profile' ? 'text-stone-900 underline underline-offset-4' : ''
+                }`}
+              >
+                Mi Perfil
+              </button>
+            )}
+            {!catalogOnlyMode && (
+              <button
+                type="button"
+                onClick={() => setView('admin')}
+                className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
+                  view === 'admin' ? 'text-stone-900 underline underline-offset-4' : ''
+                }`}
+              >
+                Panel Admin
+              </button>
+            )}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Primary Actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {!catalogOnlyMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickShareCopied(false);
+                  setQuickShareOpen(true);
+                }}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl md:rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Enviar catálogo</span>
+                <span className="sm:hidden">Enviar</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setCartOpen(true)}
-              className="min-h-[40px] inline-flex items-center gap-2 px-3.5 md:px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl md:rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[40px] inline-flex items-center gap-1.5 sm:gap-2 px-3 md:px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl md:rounded-lg hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="w-4 h-4" />
-              <span>Carrito ({cartCount})</span>
+              <span className="hidden xs:inline sm:inline">Carrito ({cartCount})</span>
+              <span className="xs:hidden sm:hidden font-mono-num">({cartCount})</span>
             </button>
           </div>
         </div>
       </header>
 
       {/* Main Viewport */}
-      <main className="flex-1">
-        {view === 'catalog' && (
+      <main className="flex-1 pb-20 md:pb-0">
+        {(view === 'catalog' || (catalogOnlyMode && view !== 'tracking')) && (
           <CatalogView
             config={config}
-            activeManager={activeManager}
+            activeManager={brandingManager}
             products={products}
             loading={loadingCatalog}
             highlightedIds={highlightedProductIds}
@@ -684,11 +868,17 @@ export default function App() {
               setBillingModalOpen(true);
             }}
             onOpenCart={() => setCartOpen(true)}
-            onOpenCustomerPortal={() => setView('customer')}
+            onOpenCustomerPortal={catalogOnlyMode ? undefined : () => setView('customer')}
+            catalogOnlyMode={catalogOnlyMode}
+            canShareCatalog={!catalogOnlyMode}
+            onSendCatalog={() => {
+              setQuickShareCopied(false);
+              setQuickShareOpen(true);
+            }}
           />
         )}
 
-        {view === 'customer' && (
+        {!catalogOnlyMode && view === 'customer' && (
           <CustomerPortalView
             initialClientCode={activeClientCode}
             activeSessionOrder={customerOrder}
@@ -707,14 +897,18 @@ export default function App() {
             whatsappOrderUrl={customerWhatsappUrl}
             onBackToCatalog={() => setView('catalog')}
             onOpenPayment={() => setPaymentModalOpen(true)}
-            onOpenCustomerPortal={(code) => {
-              if (code) setActiveClientCode(code);
-              setView('customer');
-            }}
+            onOpenCustomerPortal={
+              catalogOnlyMode
+                ? undefined
+                : (code) => {
+                    if (code) setActiveClientCode(code);
+                    setView('customer');
+                  }
+            }
           />
         )}
 
-        {view === 'profile' && (
+        {!catalogOnlyMode && view === 'profile' && (
           <ProfilePreferencesView
             user={user}
             authReady={authReady}
@@ -722,7 +916,7 @@ export default function App() {
           />
         )}
 
-        {view === 'admin' && (
+        {!catalogOnlyMode && view === 'admin' && (
           <AdminDashboardView
             user={user}
             authReady={authReady}
@@ -740,6 +934,7 @@ export default function App() {
               setActiveManagerId(managerId);
               setView('catalog');
             }}
+            onActiveStaffManagerChange={setStaffManager}
             onOpenProfilePreferences={() => setView('profile')}
             onSyncDashboardData={handleSyncDashboardData}
           />
@@ -759,64 +954,74 @@ export default function App() {
       {/* Mobile Fixed Thumb-Zone Bottom Tab Bar */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-stone-200 grid grid-cols-5 items-center"
+        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-16 pb-[env(safe-area-inset-bottom)] bg-white/95 backdrop-blur-md border-t border-stone-200 grid items-center ${
+          catalogOnlyMode ? (customerOrder ? 'grid-cols-3' : 'grid-cols-2') : 'grid-cols-5'
+        }`}
       >
         <button
           type="button"
           onClick={() => setView('catalog')}
-          className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-1 ${
+          className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
             view === 'catalog' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
           }`}
         >
           <LayoutGrid className="w-5 h-5" />
-          <span className="text-[11px] leading-none">Catálogo</span>
+          <span className="text-[10px] leading-none truncate max-w-full">Catálogo</span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setView('customer')}
-          className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-1 ${
-            view === 'customer' || view === 'tracking'
-              ? 'text-emerald-900 font-semibold'
-              : 'text-stone-500'
-          }`}
-        >
-          <History className="w-5 h-5" />
-          <span className="text-[11px] leading-none">Mis Pedidos</span>
-        </button>
+        {(!catalogOnlyMode || Boolean(customerOrder)) && (
+          <button
+            type="button"
+            onClick={() => setView(catalogOnlyMode ? 'tracking' : 'customer')}
+            className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
+              view === 'customer' || view === 'tracking'
+                ? 'text-emerald-900 font-semibold'
+                : 'text-stone-500'
+            }`}
+          >
+            <History className="w-5 h-5" />
+            <span className="text-[10px] leading-none truncate max-w-full">
+              {catalogOnlyMode ? 'Mi Pedido' : 'Pedidos'}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"
           onClick={() => setCartOpen(true)}
-          className="min-h-[44px] h-full flex flex-col items-center justify-center gap-1 text-stone-700"
+          className="min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 text-stone-700"
         >
           <ShoppingBag className="w-5 h-5 text-emerald-900" />
-          <span className="text-[11px] leading-none font-medium font-mono-num">
+          <span className="text-[10px] leading-none font-medium font-mono-num truncate max-w-full">
             Enviar ({cartCount})
           </span>
         </button>
 
-        <button
-          type="button"
-          onClick={() => setView('profile')}
-          className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-1 ${
-            view === 'profile' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
-          }`}
-        >
-          <UserIcon className="w-5 h-5" />
-          <span className="text-[11px] leading-none">Perfil</span>
-        </button>
+        {!catalogOnlyMode && (
+          <button
+            type="button"
+            onClick={() => setView('profile')}
+            className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
+              view === 'profile' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
+            }`}
+          >
+            <UserIcon className="w-5 h-5" />
+            <span className="text-[10px] leading-none truncate max-w-full">Perfil</span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setView('admin')}
-          className={`min-h-[44px] h-full flex flex-col items-center justify-center gap-1 ${
-            view === 'admin' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
-          }`}
-        >
-          <Shield className="w-5 h-5" />
-          <span className="text-[11px] leading-none">Admin</span>
-        </button>
+        {!catalogOnlyMode && (
+          <button
+            type="button"
+            onClick={() => setView('admin')}
+            className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
+              view === 'admin' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
+            }`}
+          >
+            <Shield className="w-5 h-5" />
+            <span className="text-[10px] leading-none truncate max-w-full">Admin</span>
+          </button>
+        )}
       </nav>
 
       {/* Billing Setup Modal (triggered on first product selection) */}
@@ -824,6 +1029,7 @@ export default function App() {
         open={billingModalOpen}
         initialProfile={billingProfile}
         pendingProduct={pendingProduct}
+        mapsQuotaExceeded={mapsQuotaExceeded}
         onClose={() => {
           setBillingModalOpen(false);
           setPendingProduct(null);
@@ -837,8 +1043,9 @@ export default function App() {
         currency={config.currency}
         items={cart}
         billingProfile={billingProfile}
-        activeManager={activeManager}
+        activeManager={brandingManager}
         storeConfig={config}
+        mapsQuotaExceeded={mapsQuotaExceeded}
         onClose={() => setCartOpen(false)}
         onUpdateQty={handleUpdateCartQty}
         onRemoveItem={(productId) =>
@@ -863,6 +1070,86 @@ export default function App() {
             );
           }}
         />
+      )}
+
+      {quickShareOpen && !catalogOnlyMode && (
+        <div
+          className="fixed inset-0 z-50 bg-stone-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enviar catálogo solo para clientes"
+        >
+          <div className="bg-white border border-stone-200 w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl max-h-[92dvh] overflow-y-auto p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 space-y-4">
+            <div className="sm:hidden flex justify-center -mt-1 pb-1">
+              <div className="w-10 h-1.5 rounded-full bg-stone-300" />
+            </div>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-stone-900">
+                  Enviar catálogo (Solo cliente)
+                </h2>
+                <p className="text-xs text-stone-600 mt-1">
+                  El cliente solo podrá ver el catálogo y seleccionar productos, sin acceso al Panel Administrador ni de Gerencia.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickShareOpen(false)}
+                aria-label="Cerrar ventana"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-stone-400 hover:text-stone-800 rounded-xl hover:bg-stone-100 -mr-1 -mt-1"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5">
+              <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider">
+                Enlace exclusivo para clientes
+              </p>
+              <p className="text-xs font-mono-num text-stone-800 break-all select-all">
+                {clientOnlyCatalogUrl}
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <a
+                href={clientOnlyShareWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+              >
+                <MessageCircle className="w-4 h-4" />
+                Enviar por WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(clientOnlyCatalogUrl);
+                  setQuickShareCopied(true);
+                  setTimeout(() => setQuickShareCopied(false), 2000);
+                }}
+                className="min-h-[46px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-stone-800 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
+              >
+                {quickShareCopied ? (
+                  <Check className="w-4 h-4 text-emerald-800" />
+                ) : (
+                  <Copy className="w-4 h-4" />
+                )}
+                {quickShareCopied ? 'Copiado' : 'Copiar enlace'}
+              </button>
+            </div>
+
+            <a
+              href={clientOnlyCatalogUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Probar vista solo catálogo
+            </a>
+          </div>
+        </div>
       )}
 
       {/* Real-time Push Toast Alerts */}

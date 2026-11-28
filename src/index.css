@@ -7,12 +7,14 @@
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   }
 
-  html {
+  html, body {
     font-family: var(--font-sans);
     background-color: #fafaf9;
     color: #1c1917;
     scroll-behavior: smooth;
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+    max-width: 100%;
   }
 
   h1, h2, h3, .font-display {

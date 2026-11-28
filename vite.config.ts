@@ -5,7 +5,15 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const defineEnv: Record<string, string> = {};
+  if (!process.env.VITE_GOOGLE_MAPS_API_KEY && process.env.GOOGLE_MAPS_API_KEY) {
+    defineEnv['import.meta.env.VITE_GOOGLE_MAPS_API_KEY'] = JSON.stringify(
+      process.env.GOOGLE_MAPS_API_KEY
+    );
+  }
+
   return {
+    define: Object.keys(defineEnv).length > 0 ? defineEnv : undefined,
     plugins: [
       react(),
       tailwindcss(),

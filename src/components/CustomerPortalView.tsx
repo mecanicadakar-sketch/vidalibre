@@ -25,6 +25,12 @@ import {
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
 } from '../lib/format.ts';
+import {
+  findLocalCustomerProfile,
+  getLocalOrdersForCustomer,
+  saveLocalCustomerOrder,
+  saveLocalCustomerProfile,
+} from '../lib/localCustomerStore.ts';
 
 interface CustomerPortalViewProps {
   initialClientCode?: string | null;
@@ -92,8 +98,40 @@ export function CustomerPortalView({
 
     setLoading(true);
     setErrorMsg(null);
+
+    const applyLocalFallback = () => {
+      const localCustomer = findLocalCustomerProfile(clean);
+      const localOrders = getLocalOrdersForCustomer(clean);
+      if (localCustomer) {
+        setCustomer(localCustomer);
+        setOrders(localOrders);
+        const totalSpentCents = localOrders
+          .filter((o) => o.status !== 'cancelled')
+          .reduce((acc, o) => acc + o.totalCents, 0);
+        setSummary({
+          orderCount: localOrders.length,
+          totalSpentCents,
+          currency: localOrders[0]?.currency || 'USD',
+          lastOrderAt: localOrders[0]?.createdAt || null,
+        });
+        setCodeInput(localCustomer.clientCode);
+        return true;
+      }
+      return false;
+    };
+
     try {
       const res = await fetch(`/api/customers/${encodeURIComponent(clean)}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json') || res.status >= 500) {
+        if (applyLocalFallback()) return;
+        setCustomer(null);
+        setOrders([]);
+        setSummary(null);
+        setErrorMsg('No encontramos pedidos guardados para ese N° de cliente en este dispositivo.');
+        return;
+      }
+
       const data = (await res.json()) as {
         error?: string;
         customer?: CustomerProfile;
@@ -102,6 +140,7 @@ export function CustomerPortalView({
       };
 
       if (!res.ok || !data.customer) {
+        if (applyLocalFallback()) return;
         setCustomer(null);
         setOrders([]);
         setSummary(null);
@@ -109,12 +148,20 @@ export function CustomerPortalView({
         return;
       }
 
+      saveLocalCustomerProfile(data.customer);
+      for (const ord of data.orders || []) {
+        saveLocalCustomerOrder(ord, ord.trackingToken);
+      }
       setCustomer(data.customer);
       setOrders(data.orders || []);
       setSummary(data.summary || null);
       setCodeInput(data.customer.clientCode);
     } catch {
-      setErrorMsg('Error de conexión al consultar tu historial de pedidos.');
+      if (applyLocalFallback()) return;
+      setCustomer(null);
+      setOrders([]);
+      setSummary(null);
+      setErrorMsg('No pudimos encontrar pedidos para ese número de cliente en este dispositivo.');
     } finally {
       setLoading(false);
     }
@@ -277,7 +324,7 @@ export function CustomerPortalView({
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => void lookupCustomer(customer.clientCode)}
@@ -365,7 +412,7 @@ export function CustomerPortalView({
                     onChange={(e) => setOrderSearch(e.target.value)}
                     placeholder="Buscar código o producto..."
                     aria-label="Buscar pedido en historial"
-                    className="w-full min-h-[40px] pl-8 pr-3 py-2 text-xs bg-stone-50 border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
+                    className="w-full min-h-[42px] pl-8 pr-3 py-2 text-base sm:text-xs bg-stone-50 border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
                   />
                 </div>
               </div>
