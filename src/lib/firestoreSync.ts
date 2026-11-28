@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   query,
   serverTimestamp,
@@ -491,10 +492,21 @@ export async function lookupFirestoreManagerByEmail(email: string): Promise<Mana
 
   let nonPermissionError: string | undefined;
 
-  // 1. Direct single-document lookup by SHA-256 email hash (works without list indexes)
+  // 1. Direct single-document lookup from server by SHA-256 email hash (works without list indexes)
   try {
     const emailHash = await hashEmailKey(cleanEmail);
-    const accessSnap = await getDoc(doc(db, 'managerAccess', emailHash));
+    const accessRef = doc(db, 'managerAccess', emailHash);
+    let accessSnap;
+    try {
+      accessSnap = await getDocFromServer(accessRef);
+    } catch (serverErr) {
+      const serverMsg = serverErr instanceof Error ? serverErr.message : String(serverErr);
+      if (serverMsg.includes('offline') || serverMsg.includes('unavailable')) {
+        accessSnap = await getDoc(accessRef);
+      } else {
+        throw serverErr;
+      }
+    }
     if (accessSnap.exists()) {
       const d = accessSnap.data();
       if (d.active === false) {
@@ -572,6 +584,25 @@ export async function lookupFirestoreManagerByEmail(email: string): Promise<Mana
 export async function findFirestoreManagerByEmail(email: string): Promise<Manager | null> {
   const result = await lookupFirestoreManagerByEmail(email);
   return result.manager;
+}
+
+export type ManagerAccessStatus = 'active' | 'inactive' | 'missing' | 'no_email' | 'error';
+
+export async function checkManagerAccessInFirestore(
+  ownerEmail?: string
+): Promise<ManagerAccessStatus> {
+  const cleanEmail = ownerEmail?.trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return 'no_email';
+  }
+  try {
+    const emailHash = await hashEmailKey(cleanEmail);
+    const snap = await getDocFromServer(doc(db, 'managerAccess', emailHash));
+    if (!snap.exists()) return 'missing';
+    return snap.data().active === false ? 'inactive' : 'active';
+  } catch {
+    return 'error';
+  }
 }
 
 export async function updateOrderStatusInFirestore(

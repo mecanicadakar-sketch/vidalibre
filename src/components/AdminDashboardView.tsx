@@ -75,6 +75,7 @@ import {
   type PushSystemStatus,
 } from '../lib/realtime.ts';
 import {
+  checkManagerAccessInFirestore,
   deleteManagerFromFirestore,
   deleteProductFromFirestore,
   loadAdminDashboardFromFirestore,
@@ -86,6 +87,7 @@ import {
   syncStoreConfigToFirestore,
   updateOrderStatusInFirestore,
   type FirestoreSyncCounts,
+  type ManagerAccessStatus,
   type ManagerLookupResult,
 } from '../lib/firestoreSync.ts';
 
@@ -168,7 +170,12 @@ export function AdminDashboardView({
   const [roleDeniedReason, setRoleDeniedReason] = useState<ManagerLookupResult['status'] | null>(
     null
   );
+  const [roleDeniedDetail, setRoleDeniedDetail] = useState<string | null>(null);
   const [roleRetryTick, setRoleRetryTick] = useState(0);
+  const [managerAccessMap, setManagerAccessMap] = useState<Record<string, ManagerAccessStatus>>(
+    {}
+  );
+  const [syncingManagerAccessId, setSyncingManagerAccessId] = useState<string | null>(null);
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [firestoreSyncCounts, setFirestoreSyncCounts] = useState<FirestoreSyncCounts | null>(null);
   const [syncingFirestore, setSyncingFirestore] = useState(false);
@@ -502,12 +509,14 @@ export function AdminDashboardView({
       setRoleInfo(null);
       setRoleDeniedEmail(null);
       setRoleDeniedReason(null);
+      setRoleDeniedDetail(null);
       setCheckingRole(false);
       return;
     }
 
     let cancelled = false;
     let lastLookupReason: ManagerLookupResult['status'] | null = null;
+    let lastLookupDetail: string | null = null;
     const resolveViaFirestore = async (): Promise<AdminRoleInfo | null> => {
       if (!user) return null;
       const emailLower = (user.email || '').trim().toLowerCase();
@@ -549,6 +558,7 @@ export function AdminDashboardView({
 
       const lookup = await lookupFirestoreManagerByEmail(emailLower);
       lastLookupReason = lookup.status;
+      lastLookupDetail = lookup.detail || null;
       if (lookup.manager) {
         return {
           role: 'manager',
@@ -563,6 +573,7 @@ export function AdminDashboardView({
       setCheckingRole(true);
       setRoleDeniedEmail(null);
       setRoleDeniedReason(null);
+      setRoleDeniedDetail(null);
       try {
         const idToken = managerToken
           ? managerToken
@@ -601,6 +612,7 @@ export function AdminDashboardView({
             } else {
               setRoleDeniedEmail(user?.email || 'Cuenta actual');
               setRoleDeniedReason(lastLookupReason);
+              setRoleDeniedDetail(lastLookupDetail);
             }
             return;
           }
@@ -622,6 +634,7 @@ export function AdminDashboardView({
             setRoleInfo(null);
             setRoleDeniedEmail(user.email || 'Cuenta actual');
             setRoleDeniedReason(lastLookupReason);
+            setRoleDeniedDetail(lastLookupDetail);
             return;
           }
 
@@ -715,6 +728,47 @@ export function AdminDashboardView({
       void loadWhatsAppCloudStatus();
     }
   }, [isSuperAdmin, apiUnavailable, loadWhatsAppCloudStatus]);
+
+  const refreshManagersFirebaseAccess = useCallback(async () => {
+    if (!user || !isSuperAdmin || managers.length === 0) return;
+    const entries = await Promise.all(
+      managers.map(async (m) => [m.id, await checkManagerAccessInFirestore(m.ownerEmail)] as const)
+    );
+    setManagerAccessMap(Object.fromEntries(entries));
+  }, [user, isSuperAdmin, managers]);
+
+  useEffect(() => {
+    if (isSuperAdmin && activeTab === 'managers' && managers.length > 0) {
+      void refreshManagersFirebaseAccess();
+    }
+  }, [isSuperAdmin, activeTab, managers, refreshManagersFirebaseAccess]);
+
+  async function handleSyncSingleManagerAccess(mgr: Manager) {
+    if (!user || !isSuperAdmin) return;
+    setSyncingManagerAccessId(mgr.id);
+    setActionBanner(null);
+    try {
+      await syncManagerToFirestoreDoc(mgr);
+      const status = await checkManagerAccessInFirestore(mgr.ownerEmail);
+      setManagerAccessMap((prev) => ({ ...prev, [mgr.id]: status }));
+      setActionBanner(
+        status === 'active'
+          ? `Acceso en Firebase verificado y activo para ${mgr.ownerEmail}.`
+          : status === 'inactive'
+            ? `Perfil sincronizado en Firebase (actualmente pausado para ${mgr.ownerEmail}).`
+            : `Asigna un correo Google válido a "${mgr.managerName}" para habilitar su acceso.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setActionBanner(
+        msg.includes('Missing or insufficient permissions')
+          ? 'Firebase rechazó la sincronización. Verifica estar conectado como Administrador General.'
+          : 'No se pudo sincronizar el acceso del gerente en Firebase.'
+      );
+    } finally {
+      setSyncingManagerAccessId(null);
+    }
+  }
 
   async function handleGoogleLogin() {
     setAuthError(null);
@@ -2137,6 +2191,11 @@ export function AdminDashboardView({
                   </>
                 )}
               </p>
+              {roleDeniedDetail && (
+                <p className="text-[11px] font-mono-num text-rose-700/90 bg-white/70 border border-rose-200 rounded-lg px-2.5 py-1.5 break-all">
+                  Detalle Firebase: {roleDeniedDetail}
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-3 pt-0.5">
                 <button
                   type="button"
@@ -3368,6 +3427,38 @@ export function AdminDashboardView({
                           <ExternalLink className="w-3.5 h-3.5" />
                           Ver catálogo como cliente
                         </button>
+                        {isSuperAdmin && (
+                          <>
+                            {managerAccessMap[mgr.id] === 'active' ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                Acceso Google activo en Firebase
+                              </span>
+                            ) : managerAccessMap[mgr.id] === 'missing' ||
+                              managerAccessMap[mgr.id] === 'inactive' ||
+                              managerAccessMap[mgr.id] === 'error' ? (
+                              <button
+                                type="button"
+                                disabled={syncingManagerAccessId === mgr.id}
+                                onClick={() => void handleSyncSingleManagerAccess(mgr)}
+                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`w-3.5 h-3.5 ${syncingManagerAccessId === mgr.id ? 'animate-spin' : ''}`}
+                                />
+                                {syncingManagerAccessId === mgr.id
+                                  ? 'Sincronizando...'
+                                  : managerAccessMap[mgr.id] === 'inactive'
+                                    ? 'Pausado en Firebase · Resincronizar'
+                                    : 'Sincronizar acceso en Firebase'}
+                              </button>
+                            ) : !mgr.ownerEmail ? (
+                              <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                                Sin correo Google asignado
+                              </span>
+                            ) : null}
+                          </>
+                        )}
                       </div>
                     </div>
                   );
