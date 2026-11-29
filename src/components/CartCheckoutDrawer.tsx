@@ -21,6 +21,10 @@ import type {
 } from '../types.ts';
 import { formatDateTime, formatMoney } from '../lib/format.ts';
 import {
+  createPublicCustomerInFirestore,
+  createPublicOrderInFirestore,
+} from '../lib/firestoreSync.ts';
+import {
   saveLocalCustomerOrder,
   saveLocalCustomerProfile,
 } from '../lib/localCustomerStore.ts';
@@ -107,6 +111,110 @@ export function CartCheckoutDrawer({
     setSubmitting(true);
     setErrorMessage(null);
     const cleanLocationUrl = locationUrl.trim() || undefined;
+    const completeFallbackOrder = async () => {
+      const now = new Date().toISOString();
+      const orderId = `ord_${Math.random().toString(36).slice(2, 10)}`;
+      const orderCode =
+        billingProfile?.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
+      const clientCode =
+        billingProfile?.clientCode ||
+        `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+      const orderItems = items.map((entry) => ({
+        productId: entry.product.id,
+        name: entry.product.name,
+        quantity: entry.quantity,
+        unitPriceCents: entry.product.priceCents,
+        lineTotalCents: entry.product.priceCents * entry.quantity,
+        imageUrl: entry.product.imageUrl,
+      }));
+      const fallbackOrder: Order = {
+        id: orderId,
+        orderCode,
+        clientCode,
+        customerName: customerName.trim(),
+        customerPhone: customerPhone.trim(),
+        ruc: ruc.trim() || undefined,
+        billingDate: billingProfile?.billingDate || now,
+        managerId: activeManager?.id,
+        managerUid: activeManager?.managerUid,
+        managerName: activeManager?.managerName,
+        managerCompany: activeManager?.companyName,
+        managerWhatsapp: activeManager?.whatsappNumber,
+        customerEmail: customerEmail.trim() || undefined,
+        shippingAddress: shippingAddress.trim() || 'A coordinar por WhatsApp',
+        locationUrl: cleanLocationUrl,
+        locationLat,
+        locationLng,
+        notes: notes.trim() || undefined,
+        items: orderItems,
+        totalCents: subtotalCents,
+        currency,
+        status: 'pending_payment',
+        paymentMethod,
+        paymentStatus: 'unpaid',
+        whatsappDispatched: false,
+        timeline: [
+          {
+            status: 'pending_payment',
+            label: 'Pendiente de pago',
+            timestamp: now,
+            note: 'Pedido registrado desde el catálogo',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const customerProfile = {
+        clientCode,
+        customerName: fallbackOrder.customerName,
+        customerPhone: fallbackOrder.customerPhone,
+        ruc: fallbackOrder.ruc || '',
+        shippingAddress: fallbackOrder.shippingAddress,
+        customerEmail: fallbackOrder.customerEmail,
+        locationUrl: cleanLocationUrl,
+        locationLat,
+        locationLng,
+        createdAt: now,
+        updatedAt: now,
+      };
+      saveLocalCustomerProfile(customerProfile);
+      saveLocalCustomerOrder(fallbackOrder, `local_${orderId}`);
+      await createPublicOrderInFirestore(fallbackOrder);
+      void createPublicCustomerInFirestore(customerProfile);
+
+      const targetWa = (
+        activeManager?.whatsappNumber ||
+        storeConfig?.whatsappNumber ||
+        '+595975635770'
+      ).replace(/[^\d]/g, '');
+      const lines = [
+        `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
+        `• Cliente: ${fallbackOrder.customerName} (${clientCode})`,
+        fallbackOrder.ruc ? `• RUC / Doc: ${fallbackOrder.ruc}` : '',
+        `• Teléfono: ${fallbackOrder.customerPhone}`,
+        `• Dirección: ${fallbackOrder.shippingAddress}`,
+        cleanLocationUrl ? `• Ubicación Google Maps: ${cleanLocationUrl}` : '',
+        '',
+        '*Productos seleccionados:*',
+        ...orderItems.map(
+          (it) =>
+            `- ${it.quantity}× ${it.name} — ${formatMoney(it.lineTotalCents, currency)}`
+        ),
+        '',
+        `*Total: ${formatMoney(subtotalCents, currency)}*`,
+        fallbackOrder.notes ? `Nota: ${fallbackOrder.notes}` : '',
+      ].filter(Boolean);
+      const whatsappOrderUrl = `https://wa.me/${targetWa}?text=${encodeURIComponent(
+        lines.join('\n')
+      )}`;
+      onOrderCreated({
+        order: fallbackOrder,
+        accessToken: `local_${orderId}`,
+        trackingUrl: '',
+        whatsappOrderUrl,
+      });
+    };
+
     try {
       const response = await fetch('/api/orders', {
         method: 'POST',
@@ -133,108 +241,9 @@ export function CartCheckoutDrawer({
         }),
       });
 
-      const createLocalFallbackOrder = () => {
-        const now = new Date().toISOString();
-        const orderId = `ord_${Math.random().toString(36).slice(2, 10)}`;
-        const orderCode =
-          billingProfile?.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
-        const clientCode =
-          billingProfile?.clientCode ||
-          `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-        const orderItems = items.map((entry) => ({
-          productId: entry.product.id,
-          name: entry.product.name,
-          quantity: entry.quantity,
-          unitPriceCents: entry.product.priceCents,
-          lineTotalCents: entry.product.priceCents * entry.quantity,
-          imageUrl: entry.product.imageUrl,
-        }));
-        const fallbackOrder: Order = {
-          id: orderId,
-          orderCode,
-          clientCode,
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
-          ruc: ruc.trim() || undefined,
-          billingDate: billingProfile?.billingDate || now,
-          managerId: activeManager?.id,
-          managerName: activeManager?.managerName,
-          managerCompany: activeManager?.companyName,
-          managerWhatsapp: activeManager?.whatsappNumber,
-          customerEmail: customerEmail.trim() || undefined,
-          shippingAddress: shippingAddress.trim() || 'A coordinar por WhatsApp',
-          locationUrl: cleanLocationUrl,
-          locationLat,
-          locationLng,
-          notes: notes.trim() || undefined,
-          items: orderItems,
-          totalCents: subtotalCents,
-          currency,
-          status: 'pending_payment',
-          paymentMethod,
-          paymentStatus: 'unpaid',
-          whatsappDispatched: false,
-          timeline: [
-            {
-              status: 'pending_payment',
-              label: 'Pendiente de pago',
-              timestamp: now,
-              note: 'Pedido preparado desde el catálogo',
-            },
-          ],
-          createdAt: now,
-          updatedAt: now,
-        };
-        saveLocalCustomerProfile({
-          clientCode,
-          customerName: fallbackOrder.customerName,
-          customerPhone: fallbackOrder.customerPhone,
-          ruc: fallbackOrder.ruc || '',
-          shippingAddress: fallbackOrder.shippingAddress,
-          customerEmail: fallbackOrder.customerEmail,
-          locationUrl: cleanLocationUrl,
-          locationLat,
-          locationLng,
-          createdAt: now,
-          updatedAt: now,
-        });
-        saveLocalCustomerOrder(fallbackOrder, `local_${orderId}`);
-        const targetWa = (
-          activeManager?.whatsappNumber ||
-          storeConfig?.whatsappNumber ||
-          '+595975635770'
-        ).replace(/[^\d]/g, '');
-        const lines = [
-          `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
-          `• Cliente: ${fallbackOrder.customerName} (${clientCode})`,
-          fallbackOrder.ruc ? `• RUC / Doc: ${fallbackOrder.ruc}` : '',
-          `• Teléfono: ${fallbackOrder.customerPhone}`,
-          `• Dirección: ${fallbackOrder.shippingAddress}`,
-          cleanLocationUrl ? `• Ubicación Google Maps: ${cleanLocationUrl}` : '',
-          '',
-          '*Productos seleccionados:*',
-          ...orderItems.map(
-            (it) =>
-              `- ${it.quantity}× ${it.name} — ${formatMoney(it.lineTotalCents, currency)}`
-          ),
-          '',
-          `*Total: ${formatMoney(subtotalCents, currency)}*`,
-          fallbackOrder.notes ? `Nota: ${fallbackOrder.notes}` : '',
-        ].filter(Boolean);
-        const whatsappOrderUrl = `https://wa.me/${targetWa}?text=${encodeURIComponent(
-          lines.join('\n')
-        )}`;
-        onOrderCreated({
-          order: fallbackOrder,
-          accessToken: `local_${orderId}`,
-          trackingUrl: '',
-          whatsappOrderUrl,
-        });
-      };
-
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/json') || response.status === 404 || response.status >= 500) {
-        createLocalFallbackOrder();
+        await completeFallbackOrder();
         return;
       }
 
@@ -251,12 +260,12 @@ export function CartCheckoutDrawer({
           setErrorMessage(data.error);
           return;
         }
-        createLocalFallbackOrder();
+        await completeFallbackOrder();
         return;
       }
 
       if (data.order.clientCode) {
-        saveLocalCustomerProfile({
+        const syncedCustomer = {
           clientCode: data.order.clientCode,
           customerName: data.order.customerName,
           customerPhone: data.order.customerPhone,
@@ -268,9 +277,15 @@ export function CartCheckoutDrawer({
           locationLng: data.order.locationLng,
           createdAt: data.order.createdAt,
           updatedAt: data.order.updatedAt,
-        });
+        };
+        saveLocalCustomerProfile(syncedCustomer);
+        void createPublicCustomerInFirestore(syncedCustomer);
       }
       saveLocalCustomerOrder(data.order, data.accessToken);
+      void createPublicOrderInFirestore({
+        ...data.order,
+        managerUid: data.order.managerUid || activeManager?.managerUid,
+      });
       onOrderCreated({
         order: data.order,
         accessToken: data.accessToken,
@@ -278,79 +293,7 @@ export function CartCheckoutDrawer({
         whatsappOrderUrl: data.whatsappOrderUrl || '',
       });
     } catch {
-      const targetWa = (
-        activeManager?.whatsappNumber ||
-        storeConfig?.whatsappNumber ||
-        '+595975635770'
-      ).replace(/[^\d]/g, '');
-      const now = new Date().toISOString();
-      const orderId = `ord_${Math.random().toString(36).slice(2, 10)}`;
-      const orderCode =
-        billingProfile?.orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`;
-      const clientCode =
-        billingProfile?.clientCode ||
-        `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-      const orderItems = items.map((entry) => ({
-        productId: entry.product.id,
-        name: entry.product.name,
-        quantity: entry.quantity,
-        unitPriceCents: entry.product.priceCents,
-        lineTotalCents: entry.product.priceCents * entry.quantity,
-        imageUrl: entry.product.imageUrl,
-      }));
-      const lines = [
-        `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
-        `• Cliente: ${customerName.trim()} (${clientCode})`,
-        ruc.trim() ? `• RUC / Doc: ${ruc.trim()}` : '',
-        `• Teléfono: ${customerPhone.trim()}`,
-        `• Dirección: ${shippingAddress.trim() || 'A coordinar por WhatsApp'}`,
-        cleanLocationUrl ? `• Ubicación Google Maps: ${cleanLocationUrl}` : '',
-        '',
-        '*Productos seleccionados:*',
-        ...orderItems.map(
-          (it) => `- ${it.quantity}× ${it.name} — ${formatMoney(it.lineTotalCents, currency)}`
-        ),
-        '',
-        `*Total: ${formatMoney(subtotalCents, currency)}*`,
-      ].filter(Boolean);
-      onOrderCreated({
-        order: {
-          id: orderId,
-          orderCode,
-          clientCode,
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
-          ruc: ruc.trim() || undefined,
-          billingDate: billingProfile?.billingDate || now,
-          managerId: activeManager?.id,
-          customerEmail: customerEmail.trim() || undefined,
-          shippingAddress: shippingAddress.trim() || 'A coordinar por WhatsApp',
-          locationUrl: cleanLocationUrl,
-          locationLat,
-          locationLng,
-          notes: notes.trim() || undefined,
-          items: orderItems,
-          totalCents: subtotalCents,
-          currency,
-          status: 'pending_payment',
-          paymentMethod,
-          paymentStatus: 'unpaid',
-          whatsappDispatched: false,
-          timeline: [
-            {
-              status: 'pending_payment',
-              label: 'Pendiente de pago',
-              timestamp: now,
-              note: 'Pedido preparado desde el catálogo',
-            },
-          ],
-          createdAt: now,
-          updatedAt: now,
-        },
-        accessToken: `local_${orderId}`,
-        trackingUrl: '',
-        whatsappOrderUrl: `https://wa.me/${targetWa}?text=${encodeURIComponent(lines.join('\n'))}`,
-      });
+      await completeFallbackOrder();
     } finally {
       setSubmitting(false);
     }

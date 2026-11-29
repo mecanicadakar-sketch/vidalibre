@@ -85,7 +85,7 @@ service cloud.firestore {
 
     function isValidManager(data) {
       return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')))
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
@@ -100,7 +100,27 @@ service cloud.firestore {
         && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
         && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
         && data.active is bool
+        && (!('managerUid' in data) || isValidId(data.managerUid))
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicManager(data) {
+      return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'updatedAt'])
+        && isValidId(data.id)
+        && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
+        && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
+        && (!('companyRuc' in data) || (data.companyRuc is string && data.companyRuc.size() <= 32))
+        && (!('logoUrl' in data) || isValidOptionalImageUrl(data.logoUrl))
+        && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 24
+        && data.whatsappNumber.matches('^[0-9+\\-\\s]+$')
+        && (!('paymentAlias' in data) || (data.paymentAlias is string && data.paymentAlias.size() <= 120))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
+        && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
+        && data.active is bool
+        && (!('managerUid' in data) || isValidId(data.managerUid))
         && data.updatedAt is timestamp;
     }
 
@@ -144,7 +164,7 @@ service cloud.firestore {
 
     function isValidOrder(data) {
       return data.keys().hasAll(['id', 'orderCode', 'ownerUid', 'customerName', 'customerPhone', 'shippingAddress', 'itemIds', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'orderCode', 'clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'billingDate', 'managerId', 'customerEmail', 'shippingAddress', 'notes', 'itemIds', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orderCode', 'clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'billingDate', 'managerId', 'managerUid', 'customerEmail', 'shippingAddress', 'locationUrl', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && data.orderCode is string && data.orderCode.size() >= 3 && data.orderCode.size() <= 32
         && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')))
@@ -154,10 +174,13 @@ service cloud.firestore {
         && (!('ruc' in data) || (data.ruc is string && data.ruc.size() >= 4 && data.ruc.size() <= 32))
         && (!('billingDate' in data) || (data.billingDate is string && data.billingDate.size() <= 40))
         && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerUid' in data) || isValidId(data.managerUid))
         && (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 254))
         && data.shippingAddress is string && data.shippingAddress.size() >= 4 && data.shippingAddress.size() <= 300
+        && (!('locationUrl' in data) || (data.locationUrl is string && data.locationUrl.size() <= 500 && data.locationUrl.matches('^https://[^\\s]+$')))
         && (!('notes' in data) || (data.notes is string && data.notes.size() <= 400))
         && data.itemIds is list && data.itemIds.size() >= 1 && data.itemIds.size() <= 30 && data.itemIds[0] is string
+        && (!('itemQtys' in data) || (data.itemQtys is list && data.itemQtys.size() == data.itemIds.size() && data.itemQtys[0] is int && data.itemQtys[0] >= 1))
         && data.totalCents is int && data.totalCents >= 0 && data.totalCents <= 1000000000
         && isValidCurrency(data.currency)
         && data.status in ['pending_payment', 'paid', 'preparing', 'shipped', 'delivered', 'cancelled']
@@ -242,9 +265,9 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isBootstrappedAdmin() && uid != request.auth.uid;
     }
 
-    // 6. Storefront Configuration (Authenticated Users Read, Admin Write)
+    // 6. Storefront Configuration (Public Storefront Read, Admin Write)
     match /storeConfig/{configId} {
-      allow get: if isValidId(configId) && configId == 'main' && isVerifiedEmail();
+      allow get: if isValidId(configId) && configId == 'main';
       allow create: if isValidId(configId)
         && configId == 'main'
         && isAdmin()
@@ -294,7 +317,37 @@ service cloud.firestore {
             && existing().ownerEmail.lower() == request.auth.token.email.lower()
             && incoming().ownerEmail == existing().ownerEmail
             && incoming().active == existing().active
-            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(managerId) && isAdmin();
+    }
+
+    // 6b2. Public Storefront Manager Profiles (No PII, active storefronts only)
+    match /publicManagers/{managerId} {
+      allow get: if isValidId(managerId) && (existing().active == true || isAdmin());
+      allow create: if isValidId(managerId)
+        && isVerifiedEmail()
+        && isValidPublicManager(incoming())
+        && incoming().id == managerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            exists(/databases/$(database)/documents/managers/$(managerId))
+            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+          )
+        );
+      allow update: if isValidId(managerId)
+        && isVerifiedEmail()
+        && isValidPublicManager(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            exists(/databases/$(database)/documents/managers/$(managerId))
+            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+            && incoming().active == existing().active
+            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();
@@ -327,10 +380,10 @@ service cloud.firestore {
       allow delete: if isValidId(emailHash) && isAdmin();
     }
 
-    // 7. Product Catalog (Authenticated Users Read, Admin Write)
+    // 7. Product Catalog (Public Active Storefront Read, Admin Write)
     match /products/{productId} {
-      allow get: if isValidId(productId) && isVerifiedEmail() && (existing().active == true || isAdmin());
-      allow list: if isVerifiedEmail() && (resource.data.active == true || isBootstrappedAdmin());
+      allow get: if isValidId(productId) && (existing().active == true || isAdmin());
+      allow list: if resource.data.active == true || isBootstrappedAdmin();
       allow create: if isValidId(productId)
         && isAdmin()
         && isValidProduct(incoming())
@@ -347,19 +400,41 @@ service cloud.firestore {
       allow delete: if isValidId(productId) && isAdmin();
     }
 
-    // 8. Orders Collection (Strict PII Isolation & Action-Based Updates)
+    // 8. Orders Collection (Strict PII Isolation & Storefront Dropbox Create)
     match /orders/{orderId} {
-      allow get: if isValidId(orderId) && (isAdmin() || (isVerifiedEmail() && existing().ownerUid == request.auth.uid));
-      allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid);
+      allow get: if isValidId(orderId) && (
+        isAdmin()
+        || (isVerifiedEmail() && existing().ownerUid == request.auth.uid)
+        || (isVerifiedEmail() && 'managerUid' in existing() && existing().managerUid == request.auth.uid)
+        || (
+          isVerifiedEmail()
+          && 'managerId' in existing()
+          && existing().managerId is string
+          && exists(/databases/$(database)/documents/managers/$(existing().managerId))
+          && get(/databases/$(database)/documents/managers/$(existing().managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+        )
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isVerifiedEmail() && (
+          resource.data.ownerUid == request.auth.uid
+          || ('managerUid' in resource.data && resource.data.managerUid == request.auth.uid)
+        )
+      );
       allow create: if isValidId(orderId)
-        && isVerifiedEmail()
         && isValidOrder(incoming())
         && incoming().id == orderId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
-          isAdmin() || (
-            incoming().ownerUid == request.auth.uid
+          isAdmin()
+          || (
+            isVerifiedEmail()
+            && incoming().ownerUid == request.auth.uid
+            && incoming().status == 'pending_payment'
+            && incoming().paymentStatus == 'unpaid'
+          )
+          || (
+            incoming().ownerUid == 'public_whatsapp'
             && incoming().status == 'pending_payment'
             && incoming().paymentStatus == 'unpaid'
           )
@@ -372,7 +447,20 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin() || (
+          isAdmin()
+          || (
+            (
+              ('managerUid' in existing() && existing().managerUid == request.auth.uid)
+              || (
+                'managerId' in existing()
+                && existing().managerId is string
+                && exists(/databases/$(database)/documents/managers/$(existing().managerId))
+                && get(/databases/$(database)/documents/managers/$(existing().managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+              )
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt'])
+          )
+          || (
             existing().ownerUid == request.auth.uid
             && existing().status == 'pending_payment'
             && incoming().status == 'cancelled'
@@ -387,12 +475,15 @@ service cloud.firestore {
       allow get: if isValidId(clientCode) && (isAdmin() || (isVerifiedEmail() && existing().ownerUid == request.auth.uid));
       allow list: if isBootstrappedAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid);
       allow create: if isValidId(clientCode)
-        && isVerifiedEmail()
         && isValidCustomer(incoming())
         && incoming().clientCode == clientCode
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+        && (
+          isAdmin()
+          || (isVerifiedEmail() && incoming().ownerUid == request.auth.uid)
+          || incoming().ownerUid == 'public_whatsapp'
+        );
       allow update: if isValidId(clientCode)
         && isVerifiedEmail()
         && isValidCustomer(incoming())

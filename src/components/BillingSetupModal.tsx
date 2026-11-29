@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Calendar, FileText, Hash, Phone, Search, UserCheck, X } from 'lucide-react';
 import type { BillingProfile, CustomerProfile, Product } from '../types.ts';
 import { formatMoney } from '../lib/format.ts';
+import { createPublicCustomerInFirestore } from '../lib/firestoreSync.ts';
 import {
   findLocalCustomerProfile,
   saveLocalCustomerProfile,
@@ -210,7 +211,7 @@ export function BillingSetupModal({
       const localCode =
         clientCode.trim().toUpperCase() ||
         `CLI-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-      saveLocalCustomerProfile({
+      const customerRecord: CustomerProfile = {
         clientCode: localCode,
         customerName: cleanName,
         customerPhone: cleanPhone,
@@ -221,7 +222,9 @@ export function BillingSetupModal({
         locationLng,
         createdAt: now,
         updatedAt: now,
-      });
+      };
+      saveLocalCustomerProfile(customerRecord);
+      void createPublicCustomerInFirestore(customerRecord);
       onSaveProfile({
         clientCode: localCode,
         orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,

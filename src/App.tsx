@@ -28,8 +28,13 @@ import type {
   WhatsAppMessageLog,
 } from './types.ts';
 import { auth } from './lib/firebase.ts';
-import { loadAuthenticatedCatalogFromFirestore } from './lib/firestoreSync.ts';
-import { registerServiceWorker, showLocalBrowserNotification } from './lib/realtime.ts';
+import { formatMoney } from './lib/format.ts';
+import { loadPublicCatalogFromFirestore } from './lib/firestoreSync.ts';
+import {
+  playOrderNotificationSound,
+  registerServiceWorker,
+  showLocalBrowserNotification,
+} from './lib/realtime.ts';
 import { CatalogView } from './components/CatalogView.tsx';
 import { BillingSetupModal } from './components/BillingSetupModal.tsx';
 import { CartCheckoutDrawer, type CartEntry } from './components/CartCheckoutDrawer.tsx';
@@ -257,9 +262,15 @@ export default function App() {
       }
 
       let loadedCatalogCount = 0;
-      if (!loadedFromApi && auth.currentUser) {
-        const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG);
+      if (!loadedFromApi) {
+        const fsCatalog = await loadPublicCatalogFromFirestore(
+          DEFAULT_CONFIG,
+          activeManagerId
+        );
         setConfig(fsCatalog.config);
+        if (fsCatalog.activeManager) {
+          setActiveManager(fsCatalog.activeManager);
+        }
         if (fsCatalog.products.length > 0) {
           setProducts(fsCatalog.products);
           loadedCatalogCount = fsCatalog.products.length;
@@ -271,16 +282,18 @@ export default function App() {
     } catch {
       setBackendAvailable(false);
       let recovered = false;
-      if (auth.currentUser) {
-        const fsCatalog = await loadAuthenticatedCatalogFromFirestore(DEFAULT_CONFIG).catch(
-          () => null
-        );
-        if (fsCatalog) {
-          setConfig(fsCatalog.config);
-          if (fsCatalog.products.length > 0) {
-            setProducts(fsCatalog.products);
-            recovered = true;
-          }
+      const fsCatalog = await loadPublicCatalogFromFirestore(
+        DEFAULT_CONFIG,
+        activeManagerId
+      ).catch(() => null);
+      if (fsCatalog) {
+        setConfig(fsCatalog.config);
+        if (fsCatalog.activeManager) {
+          setActiveManager(fsCatalog.activeManager);
+        }
+        if (fsCatalog.products.length > 0) {
+          setProducts(fsCatalog.products);
+          recovered = true;
         }
       }
       if (!recovered) {
@@ -451,9 +464,15 @@ export default function App() {
               setAdminNotifications((prev) =>
                 prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev]
               );
+              playOrderNotificationSound();
             }
             pushToast(notif.title, notif.body);
-            showLocalBrowserNotification(notif.title, notif.body);
+            showLocalBrowserNotification(
+              notif.title,
+              notif.body,
+              '/?vista=admin',
+              notif.orderId ? `order-${notif.orderId}` : undefined
+            );
           }
         } catch {
           // Ignore invalid WS frames
@@ -690,14 +709,69 @@ export default function App() {
       whatsappLogs: WhatsAppMessageLog[];
       notifications: RealtimeNotification[];
     }) => {
-      setAdminOrders(data.orders);
+      setAdminOrders((prev) => {
+        if (data.orders.length === 0) return prev;
+        const incomingMap = new Map(data.orders.map((o) => [o.id, o]));
+        const preserved = prev.filter((o) => !incomingMap.has(o.id));
+        return [...data.orders, ...preserved].sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        );
+      });
       setProducts(data.products);
       setConfig(data.config);
       if (data.managers) setAdminManagers(data.managers);
-      setAdminLogs(data.whatsappLogs);
-      setAdminNotifications(data.notifications);
+      if (data.whatsappLogs.length > 0) setAdminLogs(data.whatsappLogs);
+      if (data.notifications.length > 0) {
+        setAdminNotifications((prev) => {
+          const map = new Map<string, RealtimeNotification>();
+          for (const n of data.notifications) map.set(n.id, n);
+          for (const n of prev) if (!map.has(n.id)) map.set(n.id, n);
+          return Array.from(map.values()).slice(0, 50);
+        });
+      }
     },
     []
+  );
+
+  const handleRealtimeFirestoreOrders = useCallback(
+    (fsOrders: Order[], addedOrders: Order[]) => {
+      setAdminOrders((prev) => {
+        const fsMap = new Map(fsOrders.map((o) => [o.id, o]));
+        const localOnly = prev.filter((o) => !fsMap.has(o.id));
+        return [...fsOrders, ...localOnly].sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        );
+      });
+
+      if (addedOrders.length > 0) {
+        const newNotifs: RealtimeNotification[] = addedOrders.map((order) => ({
+          id: `fs_order_${order.id}`,
+          title: `Nuevo pedido · ${order.orderCode}`,
+          body: `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`,
+          orderId: order.id,
+          orderCode: order.orderCode,
+          managerId: order.managerId,
+          role: 'admin',
+          timestamp: order.createdAt || new Date().toISOString(),
+          read: false,
+        }));
+
+        setAdminNotifications((prev) => {
+          const existingIds = new Set(prev.map((n) => n.id));
+          const uniqueNew = newNotifs.filter((n) => !existingIds.has(n.id));
+          return uniqueNew.length > 0 ? [...uniqueNew, ...prev].slice(0, 50) : prev;
+        });
+
+        for (const order of addedOrders) {
+          const title = `Nuevo pedido · ${order.orderCode}`;
+          const body = `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`;
+          pushToast(title, body);
+          showLocalBrowserNotification(title, body, '/?vista=admin', `order-${order.id}`);
+        }
+        playOrderNotificationSound();
+      }
+    },
+    [pushToast]
   );
 
   const brandingManager: PublicManagerProfile | null = activeManager || staffManager;
@@ -948,6 +1022,8 @@ export default function App() {
             onActiveStaffManagerChange={setStaffManager}
             onOpenProfilePreferences={() => setView('profile')}
             onSyncDashboardData={handleSyncDashboardData}
+            onMergeRealtimeOrders={handleRealtimeFirestoreOrders}
+            onNotifyToast={pushToast}
           />
         )}
       </main>

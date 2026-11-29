@@ -80,6 +80,7 @@ import {
   deleteProductFromFirestore,
   loadAdminDashboardFromFirestore,
   lookupFirestoreManagerByEmail,
+  subscribeToFirestoreOrders,
   syncAllCatalogCollectionsToFirestore,
   syncManagerToFirestoreDoc,
   syncOrderToFirestore,
@@ -122,6 +123,8 @@ interface AdminDashboardViewProps {
     whatsappLogs: WhatsAppMessageLog[];
     notifications: RealtimeNotification[];
   }) => void;
+  onMergeRealtimeOrders?: (orders: Order[], addedOrders: Order[]) => void;
+  onNotifyToast?: (title: string, body: string) => void;
 }
 
 const ADMIN_EMAIL = 'mecanicadakar@gmail.com';
@@ -168,6 +171,7 @@ export function AdminDashboardView({
   onActiveStaffManagerChange,
   onOpenProfilePreferences,
   onSyncDashboardData,
+  onMergeRealtimeOrders,
 }: AdminDashboardViewProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
   const [roleInfo, setRoleInfo] = useState<AdminRoleInfo | null>(null);
@@ -506,6 +510,32 @@ export function AdminDashboardView({
   onManagerTokenChangeRef.current = onManagerTokenChange;
   const populateManagerFormRef = useRef(populateManagerForm);
   populateManagerFormRef.current = populateManagerForm;
+  const onMergeRealtimeOrdersRef = useRef(onMergeRealtimeOrders);
+  onMergeRealtimeOrdersRef.current = onMergeRealtimeOrders;
+
+  // Real-time Firestore orders listener (works on static hosting & cross-device WhatsApp orders)
+  useEffect(() => {
+    if (!user || !roleInfo) return;
+    const isAdminUser = roleInfo.role === 'super_admin';
+    const unsubscribe = subscribeToFirestoreOrders({
+      isSuperAdmin: isAdminUser,
+      userUid: user.uid,
+      products: productsRef.current,
+      fallbackCurrency: configRef.current.currency,
+      onOrdersUpdate: (orders, addedOrders) => {
+        onMergeRealtimeOrdersRef.current?.(orders, addedOrders);
+        if (addedOrders.length > 0) {
+          const newest = addedOrders[0];
+          setActionBanner(
+            `Nuevo pedido recibido: ${newest.orderCode} de ${newest.customerName}.`
+          );
+        }
+      },
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [user, roleInfo, products.length]);
 
   // Verify user role against /api/admin/me, with direct Firebase/Firestore fallback for static hosting
   useEffect(() => {
@@ -935,6 +965,8 @@ export function AdminDashboardView({
             await refreshAdminPushStatus();
           }
         })();
+      } else if (data?.type === 'VIDALIBRE_PUSH_RECEIVED' || data?.type === 'VIDALIBRE_NOTIFICATION_CLICK') {
+        void fetchAdminDashboardRef.current();
       }
     };
     swContainer?.addEventListener('message', handleSwMessage);
@@ -1079,7 +1111,7 @@ export function AdminDashboardView({
         setApiUnavailable(true);
       }
 
-      if (user && auth.currentUser?.uid === user.uid && isSuperAdmin) {
+      if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || roleInfo?.role === 'manager')) {
         const updatedOrder = await updateOrderStatusInFirestore(order, nextStatus);
         setSelectedOrder(updatedOrder);
         setStatusNote('');

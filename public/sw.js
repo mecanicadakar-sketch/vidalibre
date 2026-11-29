@@ -20,6 +20,7 @@ self.addEventListener('push', (event) => {
     tag: 'vidalibre-notification',
     icon: '/icon-192.png',
     badge: '/icon-192.png',
+    orderId: undefined,
   };
 
   if (event.data) {
@@ -29,6 +30,8 @@ self.addEventListener('push', (event) => {
         payload = {
           ...payload,
           ...parsed,
+          title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : payload.title,
+          body: typeof parsed.body === 'string' && parsed.body.trim() ? parsed.body : payload.body,
           icon: parsed.icon || '/icon-192.png',
           badge: parsed.badge || '/icon-192.png',
         };
@@ -43,18 +46,45 @@ self.addEventListener('push', (event) => {
     typeof payload.url === 'string' && payload.url.startsWith('/')
       ? payload.url
       : '/?vista=admin';
+  const resolvedTag =
+    payload.tag ||
+    (typeof payload.orderId === 'string' && payload.orderId
+      ? `order-${payload.orderId}`
+      : 'vidalibre-notification');
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
-      icon: payload.icon,
-      badge: payload.badge,
-      tag: payload.tag || 'vidalibre-notification',
-      renotify: true,
-      vibrate: [150, 75, 150],
-      data: { url: safeUrl },
-      requireInteraction: false,
-    })
+    (async () => {
+      await self.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: payload.icon,
+        badge: payload.badge,
+        tag: resolvedTag,
+        renotify: true,
+        vibrate: [150, 75, 150],
+        data: { url: safeUrl, orderId: payload.orderId },
+        requireInteraction: false,
+      });
+
+      try {
+        const clientList = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of clientList) {
+          client.postMessage({
+            type: 'VIDALIBRE_PUSH_RECEIVED',
+            payload: {
+              title: payload.title,
+              body: payload.body,
+              url: safeUrl,
+              orderId: payload.orderId,
+            },
+          });
+        }
+      } catch {
+        // Ignore postMessage failures when no clients are open
+      }
+    })()
   );
 });
 

@@ -99,6 +99,7 @@ export interface Order {
   paymentStatus: PaymentStatus;
   paymentReference?: string;
   managerId?: string;
+  managerUid?: string;
   managerName?: string;
   managerCompany?: string;
   managerWhatsapp?: string;
@@ -137,6 +138,7 @@ export interface Manager {
   bankAccountNumber?: string;
   bankAccountHolder?: string;
   active: boolean;
+  managerUid?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -152,6 +154,7 @@ export interface PublicManagerProfile {
   bankName?: string;
   bankAccountNumber?: string;
   bankAccountHolder?: string;
+  managerUid?: string;
 }
 
 export interface AdminRoleInfo {
