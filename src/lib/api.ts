@@ -4,9 +4,15 @@ const RAW_VITE_API_URL =
     : '';
 
 function normalizeApiBaseUrl(raw: string): string {
-  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed)
+      ? `http://${trimmed}`
+      : `https://${trimmed}`;
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(withProto);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return '';
     }

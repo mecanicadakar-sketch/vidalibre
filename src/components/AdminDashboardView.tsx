@@ -901,6 +901,7 @@ export function AdminDashboardView({
     setAuthError(null);
     setRoleDeniedEmail(null);
     setMgrLoggingIn(true);
+    const configuredApi = getApiBaseUrl();
     try {
       const res = await apiFetch('/api/admin/manager-login', {
         method: 'POST',
@@ -913,7 +914,9 @@ export function AdminDashboardView({
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
         setAuthError(
-          'El inicio de sesión con usuario y clave requiere el servidor Node/Express activo.'
+          configuredApi
+            ? `El servidor configurado (${configuredApi}) no devolvió JSON válido. Verifica que el backend Node/Express esté activo y escuchando en esa URL.`
+            : 'Este sitio está publicado sin VITE_API_URL configurada (modo estático). Para ingresar con usuario y clave, despliega el servidor Node/Express, configura VITE_API_URL en Vercel y vuelve a desplegar — o ingresa ahora usando «Continuar con Google».'
         );
         return;
       }
@@ -928,10 +931,16 @@ export function AdminDashboardView({
         setAuthError(data.error || 'Usuario o clave de gerente incorrectos.');
         return;
       }
+      setApiUnavailable(false);
       setMgrLoginPass('');
+      onRefreshPublicCatalog();
       onManagerTokenChange?.(data.token);
     } catch {
-      setAuthError('Error de conexión al verificar credenciales de gerente.');
+      setAuthError(
+        configuredApi
+          ? `No se pudo conectar con ${configuredApi}. Si tu servidor estaba en reposo, espera ~30 segundos e intenta de nuevo, o revisa CORS_ORIGINS.`
+          : 'Error de conexión al verificar credenciales de gerente.'
+      );
     } finally {
       setMgrLoggingIn(false);
     }
@@ -2138,11 +2147,29 @@ export function AdminDashboardView({
         </div>
 
         {apiUnavailable && (
-          <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-xl p-3 leading-relaxed">
-            Este sitio está publicado en modo estático (sin servidor Node/Express). Para ingresar como{' '}
-            <strong className="font-semibold text-stone-900">Gerente</strong> aquí, usa{' '}
-            <strong className="font-semibold text-emerald-900">«Continuar con Google»</strong> con el correo Google asignado en tu ficha por el Administrador General.
-          </p>
+          <div className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-xl p-3 leading-relaxed space-y-2">
+            {getApiBaseUrl() ? (
+              <>
+                <p>
+                  El servidor configurado (<span className="font-mono-num">{getApiBaseUrl()}</span>) aún no respondió. Si está despertando, espera unos segundos y vuelve a intentar o usa{' '}
+                  <strong className="font-semibold text-emerald-900">«Continuar con Google»</strong>.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onRefreshPublicCatalog()}
+                  className="text-xs font-semibold text-emerald-900 underline underline-offset-2 hover:text-emerald-700"
+                >
+                  Reintentar conexión con el servidor
+                </button>
+              </>
+            ) : (
+              <p>
+                Este sitio está publicado en modo estático (sin <span className="font-mono-num">VITE_API_URL</span> configurada). Para ingresar como{' '}
+                <strong className="font-semibold text-stone-900">Gerente</strong> aquí sin backend, usa{' '}
+                <strong className="font-semibold text-emerald-900">«Continuar con Google»</strong> con el correo Google asignado en tu ficha por el Administrador General.
+              </p>
+            )}
+          </div>
         )}
 
         <div>

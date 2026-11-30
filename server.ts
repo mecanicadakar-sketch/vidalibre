@@ -584,7 +584,7 @@ const MANAGER_SESSION_SECRET =
 const MANAGER_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
 function normalizeManagerUsername(raw: string): string {
-  return raw.trim().toLowerCase();
+  return raw.trim().replace(/^@+/, '').toLowerCase();
 }
 
 function isValidManagerUsername(username: string): boolean {
@@ -3011,7 +3011,18 @@ async function startServer() {
     }
 
     const manager = store.managers.find((m) => m.username && m.username === username);
-    if (!manager || !manager.passwordHash || !verifyManagerPassword(password, manager.passwordHash)) {
+    if (!manager) {
+      res.status(401).json({ error: 'Usuario o clave de gerente incorrectos.' });
+      return;
+    }
+    if (!manager.passwordHash) {
+      res.status(401).json({
+        error:
+          'Este gerente aún no tiene clave guardada en el servidor Node/Express. Pide al Administrador General que edite la ficha y guarde una clave.',
+      });
+      return;
+    }
+    if (!verifyManagerPassword(password, manager.passwordHash)) {
       res.status(401).json({ error: 'Usuario o clave de gerente incorrectos.' });
       return;
     }
