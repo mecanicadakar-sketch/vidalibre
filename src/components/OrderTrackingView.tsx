@@ -20,6 +20,7 @@ import {
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
 } from '../lib/format.ts';
+import { resolveAssetUrl } from '../lib/api.ts';
 import { enablePushNotifications } from '../lib/realtime.ts';
 
 interface OrderTrackingViewProps {
@@ -365,7 +366,7 @@ export function OrderTrackingView({
               <div key={item.productId} className="py-4 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3 min-w-0">
                   <img
-                    src={item.imageUrl}
+                    src={resolveAssetUrl(item.imageUrl)}
                     alt={item.name}
                     referrerPolicy="no-referrer"
                     className="w-12 h-10 object-cover rounded-md bg-stone-100 shrink-0"

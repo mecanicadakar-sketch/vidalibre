@@ -27,6 +27,7 @@ import type {
   StoreConfig,
   WhatsAppMessageLog,
 } from './types.ts';
+import { apiFetch, getWebSocketUrl, resolveAssetUrl } from './lib/api.ts';
 import { auth } from './lib/firebase.ts';
 import { formatMoney } from './lib/format.ts';
 import { loadPublicCatalogFromFirestore } from './lib/firestoreSync.ts';
@@ -236,9 +237,9 @@ export default function App() {
         ? `/api/config?gerente=${encodeURIComponent(activeManagerId)}`
         : '/api/config';
       const [cfgRes, prodRes, intRes] = await Promise.all([
-        fetch(cfgUrl),
-        fetch('/api/products'),
-        fetch('/api/integrations/status'),
+        apiFetch(cfgUrl),
+        apiFetch('/api/products'),
+        apiFetch('/api/integrations/status'),
       ]);
 
       let loadedFromApi = false;
@@ -340,7 +341,7 @@ export default function App() {
       const fetchOrder = async () => {
         try {
           if (sessionId) {
-            const verifyRes = await fetch(
+            const verifyRes = await apiFetch(
               `/api/payments/verify-session?orderId=${encodeURIComponent(pedidoId)}&token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(sessionId)}`
             );
             const verifyType = verifyRes.headers.get('content-type') || '';
@@ -356,7 +357,7 @@ export default function App() {
             }
           }
 
-          const res = await fetch(
+          const res = await apiFetch(
             `/api/orders/${encodeURIComponent(pedidoId)}?token=${encodeURIComponent(token)}`
           );
           const orderType = res.headers.get('content-type') || '';
@@ -410,8 +411,7 @@ export default function App() {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = async () => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const ws = new WebSocket(getWebSocketUrl('/ws'));
       wsRef.current = ws;
 
       ws.onopen = async () => {
@@ -618,7 +618,7 @@ export default function App() {
     let orderCode = `PED-${Math.floor(1000 + Math.random() * 9000)}`;
     let billingDate = new Date().toISOString();
     try {
-      const res = await fetch('/api/orders/new-code');
+      const res = await apiFetch('/api/orders/new-code');
       if (res.ok) {
         const meta = (await res.json()) as { orderCode: string; billingDate: string };
         orderCode = meta.orderCode || orderCode;
@@ -778,7 +778,8 @@ export default function App() {
   const effectiveManagerId = activeManagerId || staffManager?.id || null;
   const displayedStoreName = brandingManager?.companyName || config.storeName;
   const displayedWhatsapp = brandingManager?.whatsappNumber || config.whatsappNumber;
-  const displayedLogoUrl = brandingManager?.logoUrl || config.logoUrl || '/brand-logo.png';
+  const displayedLogoUrl =
+    resolveAssetUrl(brandingManager?.logoUrl || config.logoUrl) || '/brand-logo.png';
   const isVidaLibreBrand = /^vida\s+libre/i.test(displayedStoreName.trim());
   const vidaLibreSubtitle = isVidaLibreBrand
     ? displayedStoreName.trim().replace(/^vida\s+libre\s*/i, '').trim() || 'Catalogo'

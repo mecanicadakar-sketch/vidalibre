@@ -52,6 +52,7 @@ import type {
   WhatsAppCloudCredentialsStatus,
   WhatsAppMessageLog,
 } from '../types.ts';
+import { apiFetch, apiUrl, getApiBaseUrl, resolveAssetUrl } from '../lib/api.ts';
 import {
   auth,
   db,
@@ -422,7 +423,7 @@ export function AdminDashboardView({
     const idToken = await getAuthBearerToken();
     if (!idToken) return;
     try {
-      const res = await fetch('/api/admin/dashboard', {
+      const res = await apiFetch('/api/admin/dashboard', {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const contentType = res.headers.get('content-type') || '';
@@ -434,7 +435,7 @@ export function AdminDashboardView({
         return;
       }
       setApiUnavailable(false);
-      const data = (await res.json()) as {
+      let data = (await res.json()) as {
         role: 'super_admin' | 'manager';
         manager: Manager | null;
         orders: Order[];
@@ -445,6 +446,79 @@ export function AdminDashboardView({
         whatsappLogs: WhatsAppMessageLog[];
         notifications: RealtimeNotification[];
       };
+
+      if (
+        user &&
+        auth.currentUser &&
+        auth.currentUser.uid === user.uid &&
+        auth.currentUser.emailVerified &&
+        data.role === 'super_admin' &&
+        !autoSyncedRef.current
+      ) {
+        autoSyncedRef.current = true;
+        try {
+          const fsSnapshot = await loadAdminDashboardFromFirestore({
+            isSuperAdmin: true,
+            userEmail: user.email,
+            fallbackConfig: data.config,
+            fallbackProducts: data.products,
+          });
+          const needsServerHydration =
+            fsSnapshot.managers.some(
+              (fm) => !data.managers.some((sm) => sm.id === fm.id)
+            ) ||
+            fsSnapshot.products.some(
+              (fp) => !data.products.some((sp) => sp.id === fp.id)
+            ) ||
+            fsSnapshot.orders.some(
+              (fo) => !data.orders.some((so) => so.id === fo.id)
+            ) ||
+            fsSnapshot.customers.some(
+              (fc) => !(data.customers || []).some((sc) => sc.clientCode === fc.clientCode)
+            );
+
+          if (needsServerHydration) {
+            const syncRes = await apiFetch('/api/admin/bootstrap-sync', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                config: data.managers.length === 0 && data.orders.length === 0 ? fsSnapshot.config : undefined,
+                products: fsSnapshot.products,
+                managers: fsSnapshot.managers,
+                orders: fsSnapshot.orders,
+                customers: fsSnapshot.customers,
+              }),
+            });
+            if (syncRes.ok) {
+              const refreshedRes = await apiFetch('/api/admin/dashboard', {
+                headers: { Authorization: `Bearer ${idToken}` },
+              });
+              if (
+                refreshedRes.ok &&
+                (refreshedRes.headers.get('content-type') || '').includes('application/json')
+              ) {
+                data = (await refreshedRes.json()) as typeof data;
+              }
+            }
+          }
+
+          const counts = await syncAllCatalogCollectionsToFirestore({
+            adminUid: user.uid,
+            config: data.config,
+            products: data.products,
+            managers: data.managers,
+            orders: data.orders,
+            customers: data.customers || [],
+          });
+          setFirestoreSyncCounts(counts);
+        } catch {
+          autoSyncedRef.current = false;
+        }
+      }
+
       setRoleInfo({
         role: data.role,
         email:
@@ -465,29 +539,6 @@ export function AdminDashboardView({
         whatsappLogs: data.whatsappLogs,
         notifications: data.notifications,
       });
-
-      if (
-        user &&
-        auth.currentUser &&
-        auth.currentUser.uid === user.uid &&
-        auth.currentUser.emailVerified &&
-        data.role === 'super_admin' &&
-        !autoSyncedRef.current
-      ) {
-        autoSyncedRef.current = true;
-        void syncAllCatalogCollectionsToFirestore({
-          adminUid: user.uid,
-          config: data.config,
-          products: data.products,
-          managers: data.managers,
-          orders: data.orders,
-          customers: data.customers || [],
-        })
-          .then((counts) => setFirestoreSyncCounts(counts))
-          .catch(() => {
-            autoSyncedRef.current = false;
-          });
-      }
     } catch {
       if (user && roleInfoRef.current) {
         setApiUnavailable(true);
@@ -620,7 +671,7 @@ export function AdminDashboardView({
           setRoleInfo(null);
           return;
         }
-        const res = await fetch('/api/admin/me', {
+        const res = await apiFetch('/api/admin/me', {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         if (cancelled) return;
@@ -749,7 +800,7 @@ export function AdminDashboardView({
     if (!user || !isSuperAdmin || apiUnavailable) return;
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/whatsapp-cloud', {
+      const res = await apiFetch('/api/admin/whatsapp-cloud', {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const contentType = res.headers.get('content-type') || '';
@@ -851,7 +902,7 @@ export function AdminDashboardView({
     setRoleDeniedEmail(null);
     setMgrLoggingIn(true);
     try {
-      const res = await fetch('/api/admin/manager-login', {
+      const res = await apiFetch('/api/admin/manager-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1074,7 +1125,7 @@ export function AdminDashboardView({
     setActionBanner(null);
     try {
       if (!apiUnavailable) {
-        const res = await fetch(`/api/admin/orders/${order.id}/status`, {
+        const res = await apiFetch(`/api/admin/orders/${order.id}/status`, {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
@@ -1216,7 +1267,7 @@ export function AdminDashboardView({
     const cleanDigits = waCustomerPhone.replace(/[^\d]/g, '');
     try {
       if (!apiUnavailable && cleanDigits.length >= 7) {
-        const res = await fetch('/api/admin/whatsapp/send-catalog', {
+        const res = await apiFetch('/api/admin/whatsapp/send-catalog', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1335,7 +1386,7 @@ export function AdminDashboardView({
         const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
         const method = isEditing ? 'PUT' : 'POST';
 
-        const res = await fetch(url, {
+        const res = await apiFetch(url, {
           method,
           headers: {
             'Content-Type': 'application/json',
@@ -1461,7 +1512,7 @@ export function AdminDashboardView({
     const idToken = await getAuthBearerToken();
     if (!idToken || !isSuperAdmin) return;
     if (!apiUnavailable) {
-      const res = await fetch(`/api/admin/managers/${mgr.id}`, {
+      const res = await apiFetch(`/api/admin/managers/${mgr.id}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -1505,7 +1556,7 @@ export function AdminDashboardView({
     const idToken = await getAuthBearerToken();
     if (!idToken || !isSuperAdmin) return;
     if (!apiUnavailable) {
-      const res = await fetch(`/api/admin/managers/${mgr.id}`, {
+      const res = await apiFetch(`/api/admin/managers/${mgr.id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${idToken}` },
       });
@@ -1556,7 +1607,7 @@ export function AdminDashboardView({
       let createdProduct: Product | null = null;
       if (!apiUnavailable) {
         const idToken = await user.getIdToken();
-        const res = await fetch('/api/admin/products', {
+        const res = await apiFetch('/api/admin/products', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1639,7 +1690,7 @@ export function AdminDashboardView({
         try {
           const { blob, contentType } = await prepareProductImageBlob(file);
           const idToken = await user.getIdToken();
-          const res = await fetch('/api/admin/upload-image', {
+          const res = await apiFetch('/api/admin/upload-image', {
             method: 'POST',
             headers: {
               'Content-Type': contentType,
@@ -1684,7 +1735,7 @@ export function AdminDashboardView({
     if (!user || !isSuperAdmin) return;
     if (!apiUnavailable) {
       const idToken = await user.getIdToken();
-      const res = await fetch(`/api/admin/products/${productId}`, {
+      const res = await apiFetch(`/api/admin/products/${productId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${idToken}` },
       });
@@ -1727,7 +1778,7 @@ export function AdminDashboardView({
       if (!apiUnavailable && idToken) {
         try {
           const { blob, contentType } = await prepareProductImageBlob(file);
-          const res = await fetch('/api/admin/upload-image', {
+          const res = await apiFetch('/api/admin/upload-image', {
             method: 'POST',
             headers: {
               'Content-Type': contentType,
@@ -1788,7 +1839,7 @@ export function AdminDashboardView({
 
       if (!apiUnavailable) {
         const idToken = await user.getIdToken();
-        const res = await fetch('/api/admin/config', {
+        const res = await apiFetch('/api/admin/config', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -1872,7 +1923,7 @@ export function AdminDashboardView({
     setSavingWaCloud(true);
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/whatsapp-cloud', {
+      const res = await apiFetch('/api/admin/whatsapp-cloud', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -1936,7 +1987,7 @@ export function AdminDashboardView({
     setTestingWaCloud(true);
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/whatsapp-cloud/test', {
+      const res = await apiFetch('/api/admin/whatsapp-cloud/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2000,7 +2051,7 @@ export function AdminDashboardView({
     setDeletingWaCloud(true);
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/admin/whatsapp-cloud', {
+      const res = await apiFetch('/api/admin/whatsapp-cloud', {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${idToken}` },
       });
@@ -3016,7 +3067,7 @@ export function AdminDashboardView({
 
                 <div className="flex items-center gap-3">
                   <img
-                    src={mgrLogoUrl || config.logoUrl || '/brand-logo.png'}
+                    src={resolveAssetUrl(mgrLogoUrl || config.logoUrl) || '/brand-logo.png'}
                     alt={mgrCompany || 'Logo de la empresa'}
                     referrerPolicy="no-referrer"
                     onError={(e) => {
@@ -3386,7 +3437,7 @@ export function AdminDashboardView({
                       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                         <div className="flex items-start gap-3 min-w-0">
                           <img
-                            src={mgr.logoUrl || config.logoUrl || '/brand-logo.png'}
+                            src={resolveAssetUrl(mgr.logoUrl || config.logoUrl) || '/brand-logo.png'}
                             alt={mgr.companyName}
                             referrerPolicy="no-referrer"
                             onError={(e) => {
@@ -3613,7 +3664,7 @@ export function AdminDashboardView({
 
                 <div className="flex items-center gap-3">
                   <img
-                    src={newProdImg}
+                    src={resolveAssetUrl(newProdImg)}
                     alt={newProdName || 'Vista previa del producto'}
                     referrerPolicy="no-referrer"
                     className="w-20 h-16 object-cover rounded-xl border border-stone-200 bg-white shrink-0"
@@ -3733,7 +3784,7 @@ export function AdminDashboardView({
                 <div key={p.id} className="py-3.5 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3 min-w-0">
                     <img
-                      src={p.imageUrl}
+                      src={resolveAssetUrl(p.imageUrl)}
                       alt={p.name}
                       referrerPolicy="no-referrer"
                       className="w-14 h-11 object-cover rounded-lg bg-stone-100 shrink-0"
@@ -3828,7 +3879,7 @@ export function AdminDashboardView({
                   </div>
                   <div className="flex items-center gap-3">
                     <img
-                      src={cfgLogoUrl || '/brand-logo.png'}
+                      src={resolveAssetUrl(cfgLogoUrl) || '/brand-logo.png'}
                       alt={cfgName}
                       referrerPolicy="no-referrer"
                       onError={(e) => {
@@ -4143,14 +4194,19 @@ export function AdminDashboardView({
                     </div>
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 bg-stone-50 border border-stone-200 rounded-lg px-3 py-2">
                       <span className="truncate font-mono-num">
-                        URL Webhook: {`${window.location.origin}/api/whatsapp/webhook`}
+                        URL Webhook:{' '}
+                        {getApiBaseUrl()
+                          ? apiUrl('/api/whatsapp/webhook')
+                          : `${window.location.origin}/api/whatsapp/webhook`}
                       </span>
                       <button
                         type="button"
                         onClick={() =>
                           handleCopyText(
                             'wa-webhook-url',
-                            `${window.location.origin}/api/whatsapp/webhook`
+                            getApiBaseUrl()
+                              ? apiUrl('/api/whatsapp/webhook')
+                              : `${window.location.origin}/api/whatsapp/webhook`
                           )
                         }
                         className="inline-flex items-center gap-1 font-medium text-stone-700 hover:text-stone-900 shrink-0"
@@ -4235,6 +4291,26 @@ export function AdminDashboardView({
                     <p className="text-xs text-stone-500 font-mono-num">{ADMIN_EMAIL}</p>
                   </div>
                   <span className="text-xs font-medium text-emerald-800">Principal</span>
+                </div>
+
+                <div className="py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-medium text-stone-900">Servidor Backend Node/Express</p>
+                    <p className="text-xs text-stone-500 font-mono-num truncate">
+                      {getApiBaseUrl() || 'Mismo origen (/api/*)'}
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs font-medium shrink-0 ${
+                      !apiUnavailable ? 'text-emerald-800' : 'text-amber-800'
+                    }`}
+                  >
+                    {!apiUnavailable
+                      ? getApiBaseUrl()
+                        ? 'Conectado (VITE_API_URL)'
+                        : 'Activo'
+                      : 'Solo Firestore'}
+                  </span>
                 </div>
 
                 <div className="py-3 flex items-center justify-between gap-3">

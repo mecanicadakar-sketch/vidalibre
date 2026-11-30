@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CreditCard, Lock, ShieldCheck, X } from 'lucide-react';
 import type { Order } from '../types.ts';
+import { apiFetch } from '../lib/api.ts';
 import { formatMoney } from '../lib/format.ts';
 
 interface PaymentModalProps {
@@ -48,7 +49,7 @@ export function PaymentModal({
       setCheckoutMode('loading');
       setErrorMsg(null);
       try {
-        const res = await fetch('/api/payments/create-checkout', {
+        const res = await apiFetch('/api/payments/create-checkout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ orderId: order.id, accessToken }),
@@ -112,7 +113,7 @@ export function PaymentModal({
     setProcessing(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/payments/sandbox-confirm', {
+      const res = await apiFetch('/api/payments/sandbox-confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

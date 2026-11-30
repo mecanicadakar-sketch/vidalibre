@@ -1,3 +1,5 @@
+import { apiFetch } from './api.ts';
+
 export interface PushSystemStatus {
   supported: boolean;
   serviceWorkerSupported: boolean;
@@ -137,7 +139,7 @@ export async function getPushSubscriptionStatus(params?: {
       const qs = subscription?.endpoint
         ? `?endpoint=${encodeURIComponent(subscription.endpoint)}`
         : '';
-      const res = await fetch(`/api/admin/push/status${qs}`, {
+      const res = await apiFetch(`/api/admin/push/status${qs}`, {
         headers: { Authorization: `Bearer ${params.bearerToken}` },
       });
       const contentType = res.headers.get('content-type') || '';
@@ -254,7 +256,7 @@ export async function enablePushNotifications(params: {
   }
 
   try {
-    const keyRes = await fetch('/api/push/vapid-public-key');
+    const keyRes = await apiFetch('/api/push/vapid-public-key');
     const keyType = keyRes.headers.get('content-type') || '';
     if (!keyRes.ok || !keyType.includes('application/json')) {
       return {
@@ -301,7 +303,7 @@ export async function enablePushNotifications(params: {
       headers.Authorization = `Bearer ${params.bearerToken}`;
     }
 
-    const subRes = await fetch('/api/push/subscribe', {
+    const subRes = await apiFetch('/api/push/subscribe', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -396,7 +398,7 @@ export async function disablePushNotifications(params: {
       headers.Authorization = `Bearer ${params.bearerToken}`;
     }
 
-    await fetch('/api/push/unsubscribe', {
+    await apiFetch('/api/push/unsubscribe', {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -432,7 +434,7 @@ export async function sendAdminTestPush(bearerToken: string): Promise<{
     : null;
 
   try {
-    const res = await fetch('/api/admin/push/test', {
+    const res = await apiFetch('/api/admin/push/test', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Calendar, FileText, Hash, Phone, Search, UserCheck, X } from 'lucide-react';
 import type { BillingProfile, CustomerProfile, Product } from '../types.ts';
+import { apiFetch, resolveAssetUrl } from '../lib/api.ts';
 import { formatMoney } from '../lib/format.ts';
 import { createPublicCustomerInFirestore } from '../lib/firestoreSync.ts';
 import {
@@ -96,7 +97,7 @@ export function BillingSetupModal({
       const fallbackCode = `PED-${Math.floor(1000 + Math.random() * 9000)}`;
       const fallbackDate = new Date().toISOString();
       try {
-        const res = await fetch('/api/orders/new-code');
+        const res = await apiFetch('/api/orders/new-code');
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok || !contentType.includes('application/json')) {
           throw new Error('fallback');
@@ -146,7 +147,7 @@ export function BillingSetupModal({
     };
 
     try {
-      const res = await fetch(`/api/customers/${encodeURIComponent(clean)}`);
+      const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json') || res.status >= 500) {
         const local = findLocalCustomerProfile(clean);
@@ -242,7 +243,7 @@ export function BillingSetupModal({
     setSavingProfile(true);
     setErrorMessage(null);
     try {
-      const res = await fetch('/api/customers/register', {
+      const res = await apiFetch('/api/customers/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -401,7 +402,7 @@ export function BillingSetupModal({
           {pendingProduct && (
             <div className="flex items-center gap-3 p-3 border border-stone-200 rounded-xl bg-white">
               <img
-                src={pendingProduct.product.imageUrl}
+                src={resolveAssetUrl(pendingProduct.product.imageUrl)}
                 alt={pendingProduct.product.name}
                 referrerPolicy="no-referrer"
                 className="w-12 h-10 object-cover rounded-lg bg-stone-100 shrink-0"

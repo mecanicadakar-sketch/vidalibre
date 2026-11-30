@@ -19,6 +19,7 @@ import type {
   PublicManagerProfile,
   StoreConfig,
 } from '../types.ts';
+import { apiFetch, resolveAssetUrl } from '../lib/api.ts';
 import { formatDateTime, formatMoney } from '../lib/format.ts';
 import {
   createPublicCustomerInFirestore,
@@ -216,7 +217,7 @@ export function CartCheckoutDrawer({
     };
 
     try {
-      const response = await fetch('/api/orders', {
+      const response = await apiFetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -347,7 +348,7 @@ export function CartCheckoutDrawer({
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <img
-                        src={product.imageUrl}
+                        src={resolveAssetUrl(product.imageUrl)}
                         alt={product.name}
                         referrerPolicy="no-referrer"
                         className="w-14 h-12 object-cover rounded-lg bg-stone-100 shrink-0"

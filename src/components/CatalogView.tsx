@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { BillingProfile, Product, PublicManagerProfile, StoreConfig } from '../types.ts';
+import { resolveAssetUrl } from '../lib/api.ts';
 import { formatMoney } from '../lib/format.ts';
 
 interface CatalogViewProps {
@@ -45,7 +46,7 @@ function ProductImage({ src, alt }: { src: string; alt: string }) {
 
   return (
     <img
-      src={src}
+      src={resolveAssetUrl(src)}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
@@ -184,7 +185,7 @@ export function CatalogView({
                 <div className="flex items-center gap-2.5 mb-2.5 sm:mb-3">
                   {(activeManager?.logoUrl || config.logoUrl) && (
                     <img
-                      src={activeManager?.logoUrl || config.logoUrl}
+                      src={resolveAssetUrl(activeManager?.logoUrl || config.logoUrl)}
                       alt={displayCompany}
                       referrerPolicy="no-referrer"
                       onError={(e) => {

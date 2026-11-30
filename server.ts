@@ -10,7 +10,6 @@ import * as webpush from 'web-push';
 import Stripe from 'stripe';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { createServer as createViteServer } from 'vite';
 import type {
   ChannelToggles,
   CurrencyCode,
@@ -40,7 +39,9 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const ADMIN_BOOTSTRAP_EMAIL = 'mecanicadakar@gmail.com';
 const DEFAULT_ADMIN_WHATSAPP = '+595975635770';
-const DATA_DIR = path.resolve(__dirname, '.data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, '.data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 
@@ -86,17 +87,39 @@ interface PersistedStore {
   notificationLogs: NotificationDispatchLog[];
 }
 
-// Initialize Firebase Admin ONLY for verifyIdToken (requires zero IAM permissions)
-function initFirebaseAdminAuth() {
+interface FirebaseServerTarget {
+  projectId: string;
+  firestoreDatabaseId: string;
+}
+
+function loadFirebaseServerTarget(): FirebaseServerTarget | null {
   try {
     const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
     if (!fs.existsSync(configPath)) return null;
     const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw) as { projectId?: string };
+    const parsed = JSON.parse(raw) as {
+      projectId?: string;
+      firestoreDatabaseId?: string;
+    };
     if (!parsed.projectId || parsed.projectId === 'remixed-project-id') return null;
+    return {
+      projectId: parsed.projectId,
+      firestoreDatabaseId: parsed.firestoreDatabaseId || '(default)',
+    };
+  } catch {
+    return null;
+  }
+}
+
+const firebaseTarget = loadFirebaseServerTarget();
+
+// Initialize Firebase Admin ONLY for verifyIdToken (requires zero IAM permissions)
+function initFirebaseAdminAuth() {
+  try {
+    if (!firebaseTarget) return null;
     const app = getApps().length
       ? getApp()
-      : initializeApp({ projectId: parsed.projectId });
+      : initializeApp({ projectId: firebaseTarget.projectId });
     return getAuth(app);
   } catch {
     return null;
@@ -104,6 +127,126 @@ function initFirebaseAdminAuth() {
 }
 
 const adminAuth = initFirebaseAdminAuth();
+
+function parseFirestoreRestValue(val: unknown): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  const v = val as Record<string, unknown>;
+  if ('stringValue' in v) return String(v.stringValue ?? '');
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('timestampValue' in v) return String(v.timestampValue ?? '');
+  if ('nullValue' in v) return null;
+  if ('arrayValue' in v && v.arrayValue && typeof v.arrayValue === 'object') {
+    const arr = (v.arrayValue as { values?: unknown[] }).values;
+    return Array.isArray(arr) ? arr.map(parseFirestoreRestValue) : [];
+  }
+  if ('mapValue' in v && v.mapValue && typeof v.mapValue === 'object') {
+    const fields = (v.mapValue as { fields?: Record<string, unknown> }).fields || {};
+    const out: Record<string, unknown> = {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = parseFirestoreRestValue(fv);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+async function fetchFirestoreDocRest(
+  docPath: string,
+  bearerIdToken?: string
+): Promise<Record<string, unknown> | null> {
+  if (!firebaseTarget) return null;
+  const cleanPath = docPath.replace(/^\/+/, '');
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseTarget.projectId)}/databases/${encodeURIComponent(firebaseTarget.firestoreDatabaseId)}/documents/${cleanPath}`;
+  try {
+    const headers: Record<string, string> = {};
+    if (bearerIdToken) {
+      headers.Authorization = `Bearer ${bearerIdToken}`;
+    }
+    const res = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, unknown> };
+    if (!json.fields) return null;
+    const out: Record<string, unknown> = {};
+    for (const [k, fv] of Object.entries(json.fields)) {
+      out[k] = parseFirestoreRestValue(fv);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function runFirestoreActiveProductsQueryRest(): Promise<Product[]> {
+  if (!firebaseTarget) return [];
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseTarget.projectId)}/databases/${encodeURIComponent(firebaseTarget.firestoreDatabaseId)}/documents:runQuery`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'products' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'active' },
+              op: 'EQUAL',
+              value: { booleanValue: true },
+            },
+          },
+          limit: 100,
+        },
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, unknown> };
+    }>;
+    const products: Product[] = [];
+    for (const row of rows) {
+      const fields = row.document?.fields;
+      if (!fields) continue;
+      const d: Record<string, unknown> = {};
+      for (const [k, fv] of Object.entries(fields)) {
+        d[k] = parseFirestoreRestValue(fv);
+      }
+      const docId = row.document?.name?.split('/').pop() || '';
+      const id = String(d.id || docId);
+      if (!id) continue;
+      products.push({
+        id,
+        name: String(d.name || 'Producto'),
+        description: String(d.description || ''),
+        category: String(d.category || 'Catálogo'),
+        priceCents: Number(d.priceCents || 0),
+        currency: (d.currency as CurrencyCode) || store.config.currency,
+        imageUrl: String(
+          d.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+        ),
+        stock: Number(d.stock || 0),
+        active: d.active !== false,
+        sku: typeof d.sku === 'string' ? d.sku : undefined,
+        createdAt:
+          typeof d.createdAt === 'string' && d.createdAt
+            ? d.createdAt
+            : new Date().toISOString(),
+        updatedAt:
+          typeof d.updatedAt === 'string' && d.updatedAt
+            ? d.updatedAt
+            : new Date().toISOString(),
+      });
+    }
+    return products;
+  } catch {
+    return [];
+  }
+}
 
 // Stripe client (active when STRIPE_SECRET_KEY is configured)
 const stripeSecretKey = (process.env.STRIPE_SECRET_KEY || '').trim();
@@ -781,10 +924,60 @@ async function sendWhatsAppCloudMessage(
   }
 }
 
-function getBaseUrl(req?: Request): string {
-  const envUrl = (process.env.APP_URL || '').trim().replace(/\/$/, '');
-  if (envUrl && envUrl !== 'MY_APP_URL') return envUrl;
+function normalizeOriginUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'MY_APP_URL') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function getAllowedCorsOrigins(req?: Request): Set<string> {
+  const allowed = new Set<string>([
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1:5173',
+  ]);
+  const singleEnvCandidates = [
+    process.env.FRONTEND_URL || '',
+    process.env.APP_URL || '',
+    ...(process.env.CORS_ORIGINS || '').split(','),
+  ];
+  for (const item of singleEnvCandidates) {
+    const normalized = normalizeOriginUrl(item);
+    if (normalized) allowed.add(normalized);
+  }
   if (req) {
+    const host = req.headers['x-forwarded-host'] || req.get('host');
+    if (typeof host === 'string' && host.trim()) {
+      const proto =
+        (typeof req.headers['x-forwarded-proto'] === 'string'
+          ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+          : req.protocol) || 'https';
+      allowed.add(`${proto}://${host.trim()}`);
+      allowed.add(`https://${host.trim()}`);
+      allowed.add(`http://${host.trim()}`);
+    }
+  }
+  return allowed;
+}
+
+function getBaseUrl(req?: Request): string {
+  const frontendEnv = normalizeOriginUrl(process.env.FRONTEND_URL || '');
+  if (frontendEnv) return frontendEnv;
+  const appEnv = normalizeOriginUrl(process.env.APP_URL || '');
+  if (appEnv) return appEnv;
+  if (req) {
+    const reqOrigin =
+      typeof req.headers.origin === 'string' ? normalizeOriginUrl(req.headers.origin) : null;
+    if (reqOrigin && getAllowedCorsOrigins(req).has(reqOrigin)) {
+      return reqOrigin;
+    }
     const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
     const host = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
     return `${proto}://${host}`;
@@ -954,6 +1147,76 @@ interface StaffUser {
   manager: Manager | null;
 }
 
+function upsertServerManagerFromRecord(mgr: Manager) {
+  const idx = store.managers.findIndex((m) => m.id === mgr.id);
+  if (idx >= 0) {
+    store.managers[idx] = {
+      ...store.managers[idx],
+      ...mgr,
+      passwordHash: store.managers[idx].passwordHash,
+    };
+  } else {
+    store.managers = [mgr, ...store.managers];
+  }
+  saveStore();
+}
+
+async function resolveStaffFromFirestoreWithCallerToken(params: {
+  uid: string;
+  emailLower: string;
+  idToken: string;
+}): Promise<{ role: 'super_admin' | 'manager'; manager: StoredManager | null } | null> {
+  if (!firebaseTarget) return null;
+
+  const adminDoc = await fetchFirestoreDocRest(`admins/${params.uid}`, params.idToken);
+  if (adminDoc) {
+    return { role: 'super_admin', manager: null };
+  }
+
+  const emailHash = crypto.createHash('sha256').update(params.emailLower).digest('hex');
+  const accessDoc = await fetchFirestoreDocRest(`managerAccess/${emailHash}`, params.idToken);
+  if (!accessDoc || accessDoc.active === false) {
+    return null;
+  }
+
+  const managerId = typeof accessDoc.managerId === 'string' ? accessDoc.managerId.trim() : '';
+  const mgrDoc = managerId
+    ? await fetchFirestoreDocRest(`managers/${managerId}`, params.idToken)
+    : null;
+  const source = mgrDoc || accessDoc;
+  if (source.active === false) {
+    return null;
+  }
+
+  const now = new Date().toISOString();
+  const resolvedManager: StoredManager = {
+    id: String(source.id || managerId || `mgr_${emailHash.slice(0, 8)}`),
+    username: typeof source.username === 'string' ? source.username : undefined,
+    ownerEmail: typeof source.ownerEmail === 'string' ? source.ownerEmail : params.emailLower,
+    managerName: String(source.managerName || 'Gerente'),
+    companyName: String(source.companyName || 'Sucursal'),
+    companyRuc: typeof source.companyRuc === 'string' ? source.companyRuc : undefined,
+    logoUrl:
+      typeof source.logoUrl === 'string' && source.logoUrl.trim()
+        ? source.logoUrl.trim()
+        : undefined,
+    whatsappNumber: String(source.whatsappNumber || DEFAULT_ADMIN_WHATSAPP),
+    paymentAlias: typeof source.paymentAlias === 'string' ? source.paymentAlias : undefined,
+    bankName: typeof source.bankName === 'string' ? source.bankName : undefined,
+    bankAccountNumber:
+      typeof source.bankAccountNumber === 'string' ? source.bankAccountNumber : undefined,
+    bankAccountHolder:
+      typeof source.bankAccountHolder === 'string' ? source.bankAccountHolder : undefined,
+    active: source.active !== false,
+    managerUid: params.uid,
+    createdAt: typeof source.createdAt === 'string' && source.createdAt ? source.createdAt : now,
+    updatedAt: typeof source.updatedAt === 'string' && source.updatedAt ? source.updatedAt : now,
+  };
+
+  upsertServerManagerFromRecord(resolvedManager);
+  return { role: 'manager', manager: resolvedManager };
+}
+
 async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffUser | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
@@ -988,11 +1251,38 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
       (m) => m.active && m.ownerEmail && m.ownerEmail.toLowerCase() === emailLower
     );
     if (matchedManager) {
+      if (matchedManager.managerUid !== decoded.uid) {
+        matchedManager.managerUid = decoded.uid;
+        saveStore();
+      }
       return {
         uid: decoded.uid,
         email: decoded.email,
         role: 'manager',
         manager: sanitizeManagerForAdmin(matchedManager),
+      };
+    }
+
+    // Fallback: verify directly against Firestore security-ruled docs using the user's own ID token
+    const fsResolved = await resolveStaffFromFirestoreWithCallerToken({
+      uid: decoded.uid,
+      emailLower,
+      idToken: token,
+    });
+    if (fsResolved?.role === 'super_admin') {
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        role: 'super_admin',
+        manager: null,
+      };
+    }
+    if (fsResolved?.role === 'manager' && fsResolved.manager) {
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        role: 'manager',
+        manager: sanitizeManagerForAdmin(fsResolved.manager),
       };
     }
 
@@ -1272,6 +1562,45 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
+  // Explicit CORS allowlist for split frontend/backend hosting (never wildcard '*' on auth routes)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const originHeader = req.headers.origin;
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+      const normalizedOrigin = normalizeOriginUrl(originHeader);
+      const allowedOrigins = getAllowedCorsOrigins(req);
+      if (normalizedOrigin && allowedOrigins.has(normalizedOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, X-Requested-With'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(normalizedOrigin && allowedOrigins.has(normalizedOrigin) ? 204 : 403).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  // Healthcheck for Render, Railway, Fly.io, and VPS monitors
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      service: 'vidalibre-api',
+      firebaseAuthConfigured: Boolean(adminAuth),
+      vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+      managersCount: store.managers.length,
+      productsCount: store.products.length,
+      ordersCount: store.orders.length,
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // Ensure Service Worker script is never aggressively cached by browser/proxies
   app.use('/sw.js', (_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -1426,6 +1755,7 @@ async function startServer() {
       ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(resolvedPath);
   });
@@ -1782,11 +2112,47 @@ async function startServer() {
   });
 
   // Public store config (with optional ?gerente=<managerId> attribution) & product catalog
-  app.get('/api/config', (req: Request, res: Response) => {
+  app.get('/api/config', async (req: Request, res: Response) => {
     const managerIdParam = typeof req.query.gerente === 'string' ? req.query.gerente.trim() : '';
-    const activeManager = managerIdParam
+    let activeManager = managerIdParam
       ? store.managers.find((m) => m.id === managerIdParam && m.active) || null
       : null;
+
+    if (managerIdParam && !activeManager && /^[a-zA-Z0-9_-]{3,80}$/.test(managerIdParam)) {
+      const publicMgrDoc = await fetchFirestoreDocRest(`publicManagers/${managerIdParam}`);
+      if (publicMgrDoc && publicMgrDoc.active !== false) {
+        const hydratedMgr: StoredManager = {
+          id: String(publicMgrDoc.id || managerIdParam),
+          managerName: String(publicMgrDoc.managerName || 'Gerente'),
+          companyName: String(publicMgrDoc.companyName || 'Sucursal'),
+          companyRuc:
+            typeof publicMgrDoc.companyRuc === 'string' ? publicMgrDoc.companyRuc : undefined,
+          logoUrl:
+            typeof publicMgrDoc.logoUrl === 'string' && publicMgrDoc.logoUrl.trim()
+              ? publicMgrDoc.logoUrl.trim()
+              : undefined,
+          whatsappNumber: String(publicMgrDoc.whatsappNumber || store.config.whatsappNumber),
+          paymentAlias:
+            typeof publicMgrDoc.paymentAlias === 'string' ? publicMgrDoc.paymentAlias : undefined,
+          bankName: typeof publicMgrDoc.bankName === 'string' ? publicMgrDoc.bankName : undefined,
+          bankAccountNumber:
+            typeof publicMgrDoc.bankAccountNumber === 'string'
+              ? publicMgrDoc.bankAccountNumber
+              : undefined,
+          bankAccountHolder:
+            typeof publicMgrDoc.bankAccountHolder === 'string'
+              ? publicMgrDoc.bankAccountHolder
+              : undefined,
+          active: true,
+          managerUid:
+            typeof publicMgrDoc.managerUid === 'string' ? publicMgrDoc.managerUid : undefined,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        upsertServerManagerFromRecord(hydratedMgr);
+        activeManager = hydratedMgr;
+      }
+    }
 
     res.json({
       config: store.config,
@@ -1794,8 +2160,22 @@ async function startServer() {
     });
   });
 
-  app.get('/api/products', (_req: Request, res: Response) => {
-    const activeProducts = store.products.filter((p) => p.active);
+  app.get('/api/products', async (_req: Request, res: Response) => {
+    let activeProducts = store.products.filter((p) => p.active);
+    if (firebaseTarget && store.managers.length === 0 && store.orders.length === 0) {
+      const fsProducts = await runFirestoreActiveProductsQueryRest();
+      if (fsProducts.length > 0) {
+        const mergedMap = new Map<string, Product>(store.products.map((p) => [p.id, p]));
+        for (const fp of fsProducts) {
+          if (!mergedMap.has(fp.id)) {
+            mergedMap.set(fp.id, fp);
+          }
+        }
+        store.products = Array.from(mergedMap.values());
+        saveStore();
+        activeProducts = store.products.filter((p) => p.active);
+      }
+    }
     res.json({ products: activeProducts });
   });
 
@@ -2035,9 +2415,50 @@ async function startServer() {
       return;
     }
 
-    const assignedManager = body.managerId
-      ? store.managers.find((m) => m.id === String(body.managerId).trim() && m.active) || null
+    const requestedManagerId = body.managerId ? String(body.managerId).trim() : '';
+    let assignedManager = requestedManagerId
+      ? store.managers.find((m) => m.id === requestedManagerId && m.active) || null
       : null;
+
+    if (
+      requestedManagerId &&
+      !assignedManager &&
+      /^[a-zA-Z0-9_-]{3,80}$/.test(requestedManagerId)
+    ) {
+      const publicMgrDoc = await fetchFirestoreDocRest(`publicManagers/${requestedManagerId}`);
+      if (publicMgrDoc && publicMgrDoc.active !== false) {
+        const hydratedMgr: StoredManager = {
+          id: String(publicMgrDoc.id || requestedManagerId),
+          managerName: String(publicMgrDoc.managerName || 'Gerente'),
+          companyName: String(publicMgrDoc.companyName || 'Sucursal'),
+          companyRuc:
+            typeof publicMgrDoc.companyRuc === 'string' ? publicMgrDoc.companyRuc : undefined,
+          logoUrl:
+            typeof publicMgrDoc.logoUrl === 'string' && publicMgrDoc.logoUrl.trim()
+              ? publicMgrDoc.logoUrl.trim()
+              : undefined,
+          whatsappNumber: String(publicMgrDoc.whatsappNumber || store.config.whatsappNumber),
+          paymentAlias:
+            typeof publicMgrDoc.paymentAlias === 'string' ? publicMgrDoc.paymentAlias : undefined,
+          bankName: typeof publicMgrDoc.bankName === 'string' ? publicMgrDoc.bankName : undefined,
+          bankAccountNumber:
+            typeof publicMgrDoc.bankAccountNumber === 'string'
+              ? publicMgrDoc.bankAccountNumber
+              : undefined,
+          bankAccountHolder:
+            typeof publicMgrDoc.bankAccountHolder === 'string'
+              ? publicMgrDoc.bankAccountHolder
+              : undefined,
+          active: true,
+          managerUid:
+            typeof publicMgrDoc.managerUid === 'string' ? publicMgrDoc.managerUid : undefined,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        upsertServerManagerFromRecord(hydratedMgr);
+        assignedManager = hydratedMgr;
+      }
+    }
 
     const verifiedItems: OrderItem[] = [];
     let totalCents = 0;
@@ -2048,7 +2469,34 @@ async function startServer() {
         res.status(400).json({ error: 'Cantidad de producto inválida.' });
         return;
       }
-      const product = store.products.find((p) => p.id === rawItem.productId && p.active);
+      let product = store.products.find((p) => p.id === rawItem.productId && p.active);
+      if (!product && /^[a-zA-Z0-9_-]{2,80}$/.test(String(rawItem.productId))) {
+        const fsProdDoc = await fetchFirestoreDocRest(`products/${rawItem.productId}`);
+        if (fsProdDoc && fsProdDoc.active !== false && Number(fsProdDoc.priceCents) > 0) {
+          const hydratedProd: Product = {
+            id: String(fsProdDoc.id || rawItem.productId),
+            name: String(fsProdDoc.name || 'Producto'),
+            description: String(fsProdDoc.description || ''),
+            category: String(fsProdDoc.category || 'Catálogo'),
+            priceCents: Number(fsProdDoc.priceCents || 0),
+            currency: (fsProdDoc.currency as CurrencyCode) || store.config.currency,
+            imageUrl: String(
+              fsProdDoc.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+            ),
+            stock: Math.max(0, Number(fsProdDoc.stock || 0)),
+            active: true,
+            sku: typeof fsProdDoc.sku === 'string' ? fsProdDoc.sku : undefined,
+            createdAt:
+              typeof fsProdDoc.createdAt === 'string' && fsProdDoc.createdAt
+                ? fsProdDoc.createdAt
+                : new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          store.products = [hydratedProd, ...store.products.filter((p) => p.id !== hydratedProd.id)];
+          saveStore();
+          product = hydratedProd;
+        }
+      }
       if (!product) {
         res.status(404).json({ error: 'Uno de los productos seleccionados ya no está disponible.' });
         return;
@@ -2162,6 +2610,7 @@ async function startServer() {
       paymentMethod,
       paymentStatus: 'unpaid',
       managerId: assignedManager?.id,
+      managerUid: assignedManager?.managerUid,
       managerName: assignedManager?.managerName,
       managerCompany: assignedManager?.companyName,
       managerWhatsapp: targetWhatsapp,
@@ -2627,6 +3076,186 @@ async function startServer() {
       notifications: store.notifications.filter(
         (n) => n.role === 'admin' && n.managerId === managerId
       ),
+    });
+  });
+
+  // Hydrate / merge Firestore state into Node/Express backend (Super Admin only)
+  app.post('/api/admin/bootstrap-sync', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
+    const body = (req.body || {}) as {
+      config?: Partial<StoreConfig>;
+      products?: Product[];
+      managers?: Manager[];
+      orders?: Order[];
+      customers?: CustomerProfile[];
+    };
+
+    if (body.config && typeof body.config === 'object') {
+      const allowedCurrencies: CurrencyCode[] = ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
+      const currency =
+        body.config.currency && allowedCurrencies.includes(body.config.currency)
+          ? body.config.currency
+          : store.config.currency;
+      const logoCandidate =
+        typeof body.config.logoUrl === 'string' ? body.config.logoUrl.trim() : '';
+      store.config = {
+        storeName: body.config.storeName
+          ? String(body.config.storeName).trim().slice(0, 80)
+          : store.config.storeName,
+        logoUrl:
+          logoCandidate && isSafeProductImageUrl(logoCandidate)
+            ? logoCandidate
+            : store.config.logoUrl,
+        whatsappNumber: body.config.whatsappNumber
+          ? String(body.config.whatsappNumber).trim().slice(0, 20)
+          : store.config.whatsappNumber,
+        currency,
+        welcomeMessage: body.config.welcomeMessage
+          ? String(body.config.welcomeMessage).trim().slice(0, 400)
+          : store.config.welcomeMessage,
+        paymentAlias:
+          typeof body.config.paymentAlias === 'string'
+            ? body.config.paymentAlias.trim().slice(0, 120) || undefined
+            : store.config.paymentAlias,
+        bankName:
+          typeof body.config.bankName === 'string'
+            ? body.config.bankName.trim().slice(0, 80) || undefined
+            : store.config.bankName,
+        bankAccountNumber:
+          typeof body.config.bankAccountNumber === 'string'
+            ? body.config.bankAccountNumber.trim().slice(0, 60) || undefined
+            : store.config.bankAccountNumber,
+        bankAccountHolder:
+          typeof body.config.bankAccountHolder === 'string'
+            ? body.config.bankAccountHolder.trim().slice(0, 120) || undefined
+            : store.config.bankAccountHolder,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    if (Array.isArray(body.products)) {
+      const existingProducts = new Map<string, Product>(store.products.map((p) => [p.id, p]));
+      for (const incoming of body.products.slice(0, 200)) {
+        if (!incoming || !incoming.id || !incoming.name) continue;
+        const safeImg = isSafeProductImageUrl(String(incoming.imageUrl || ''))
+          ? String(incoming.imageUrl)
+          : '/src/assets/images/product_espresso_set_1795709295047.jpg';
+        if (!existingProducts.has(incoming.id)) {
+          existingProducts.set(incoming.id, {
+            id: String(incoming.id).slice(0, 64),
+            name: String(incoming.name).trim().slice(0, 120),
+            description: String(incoming.description || '').trim().slice(0, 600),
+            category: String(incoming.category || 'Catálogo').trim().slice(0, 60),
+            priceCents: Math.max(1, Math.round(Number(incoming.priceCents) || 100)),
+            currency: store.config.currency,
+            imageUrl: safeImg,
+            stock: Math.max(0, Math.floor(Number(incoming.stock) || 0)),
+            active: incoming.active !== false,
+            sku: incoming.sku ? String(incoming.sku).trim().slice(0, 40) : undefined,
+            createdAt: incoming.createdAt || new Date().toISOString(),
+            updatedAt: incoming.updatedAt || new Date().toISOString(),
+          });
+        }
+      }
+      store.products = Array.from(existingProducts.values());
+    }
+
+    if (Array.isArray(body.managers)) {
+      const existingById = new Map<string, StoredManager>(store.managers.map((m) => [m.id, m]));
+      for (const incoming of body.managers.slice(0, 100)) {
+        if (!incoming || !incoming.id || !incoming.managerName) continue;
+        const prev = existingById.get(incoming.id);
+        const safeLogo =
+          incoming.logoUrl && isSafeProductImageUrl(String(incoming.logoUrl))
+            ? String(incoming.logoUrl)
+            : prev?.logoUrl;
+        if (!prev) {
+          existingById.set(incoming.id, {
+            id: String(incoming.id).slice(0, 64),
+            username: incoming.username ? normalizeManagerUsername(incoming.username) : undefined,
+            ownerEmail: incoming.ownerEmail
+              ? String(incoming.ownerEmail).trim().toLowerCase().slice(0, 254)
+              : undefined,
+            managerName: String(incoming.managerName).trim().slice(0, 120),
+            companyName: String(incoming.companyName || 'Sucursal').trim().slice(0, 120),
+            companyRuc: incoming.companyRuc ? String(incoming.companyRuc).trim().slice(0, 32) : undefined,
+            logoUrl: safeLogo,
+            whatsappNumber: String(incoming.whatsappNumber || store.config.whatsappNumber).trim().slice(0, 24),
+            paymentAlias: incoming.paymentAlias ? String(incoming.paymentAlias).trim().slice(0, 120) : undefined,
+            bankName: incoming.bankName ? String(incoming.bankName).trim().slice(0, 80) : undefined,
+            bankAccountNumber: incoming.bankAccountNumber
+              ? String(incoming.bankAccountNumber).trim().slice(0, 60)
+              : undefined,
+            bankAccountHolder: incoming.bankAccountHolder
+              ? String(incoming.bankAccountHolder).trim().slice(0, 120)
+              : undefined,
+            active: incoming.active !== false,
+            managerUid: incoming.managerUid ? String(incoming.managerUid).trim().slice(0, 128) : undefined,
+            createdAt: incoming.createdAt || new Date().toISOString(),
+            updatedAt: incoming.updatedAt || new Date().toISOString(),
+          });
+        } else {
+          existingById.set(incoming.id, {
+            ...prev,
+            ownerEmail: prev.ownerEmail || incoming.ownerEmail?.trim().toLowerCase(),
+            managerUid: prev.managerUid || incoming.managerUid,
+            logoUrl: prev.logoUrl || safeLogo,
+          });
+        }
+      }
+      store.managers = Array.from(existingById.values());
+    }
+
+    if (Array.isArray(body.customers)) {
+      const existingByCode = new Map<string, CustomerProfile>(
+        store.customers.map((c) => [c.clientCode, c])
+      );
+      for (const incoming of body.customers.slice(0, 500)) {
+        if (!incoming?.clientCode || !isValidClientCode(normalizeClientCode(incoming.clientCode))) {
+          continue;
+        }
+        const code = normalizeClientCode(incoming.clientCode);
+        if (!existingByCode.has(code)) {
+          existingByCode.set(code, {
+            ...incoming,
+            clientCode: code,
+          });
+        }
+      }
+      store.customers = Array.from(existingByCode.values());
+    }
+
+    if (Array.isArray(body.orders)) {
+      const existingOrderIds = new Set(store.orders.map((o) => o.id));
+      for (const incoming of body.orders.slice(0, 500)) {
+        if (!incoming?.id || existingOrderIds.has(incoming.id)) continue;
+        const safeCreatedAt =
+          typeof incoming.createdAt === 'string' && incoming.createdAt
+            ? incoming.createdAt
+            : new Date().toISOString();
+        const safeUpdatedAt =
+          typeof incoming.updatedAt === 'string' && incoming.updatedAt
+            ? incoming.updatedAt
+            : safeCreatedAt;
+        store.orders.push({
+          ...incoming,
+          createdAt: safeCreatedAt,
+          updatedAt: safeUpdatedAt,
+          accessToken: crypto.randomBytes(18).toString('hex'),
+        });
+        existingOrderIds.add(incoming.id);
+      }
+      store.orders.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    }
+
+    saveStore();
+    res.json({
+      ok: true,
+      counts: {
+        products: store.products.length,
+        managers: store.managers.length,
+        orders: store.orders.length,
+        customers: store.customers.length,
+      },
     });
   });
 
@@ -3680,9 +4309,10 @@ async function startServer() {
     }
   );
 
-  // Attach Vite in development or static dist in production
+  // Attach Vite in development, static dist when built, or clean API JSON root when deployed backend-only
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3690,10 +4320,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      app.get('/', (_req: Request, res: Response) => {
+        res.json({
+          ok: true,
+          service: 'Vida Libre API',
+          health: '/api/health',
+        });
+      });
+    }
   }
 
   const server = http.createServer(app);

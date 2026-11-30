@@ -20,6 +20,7 @@ import type {
   NotificationTopic,
   UserNotificationPreferences,
 } from '../types.ts';
+import { apiFetch } from '../lib/api.ts';
 import {
   auth,
   db,
@@ -125,7 +126,7 @@ export function ProfilePreferencesView({
       let serverPrefs: UserNotificationPreferences | null = null;
       try {
         const idToken = await user.getIdToken();
-        const res = await fetch('/api/profile/preferences', {
+        const res = await apiFetch('/api/profile/preferences', {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         const contentType = res.headers.get('content-type') || '';
@@ -268,7 +269,7 @@ export function ProfilePreferencesView({
       let serverUpdatedAt: string | null = null;
       try {
         const idToken = await user.getIdToken();
-        const res = await fetch('/api/profile/preferences', {
+        const res = await apiFetch('/api/profile/preferences', {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -328,7 +329,7 @@ export function ProfilePreferencesView({
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch('/api/profile/preferences/test', {
+      const res = await apiFetch('/api/profile/preferences/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

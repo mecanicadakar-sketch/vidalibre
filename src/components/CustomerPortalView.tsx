@@ -18,6 +18,7 @@ import type {
   CustomerProfile,
   Order,
 } from '../types.ts';
+import { apiFetch, resolveAssetUrl } from '../lib/api.ts';
 import {
   formatDateTime,
   formatMoney,
@@ -60,7 +61,7 @@ function ItemThumb({ src, alt }: { src: string; alt: string }) {
   }
   return (
     <img
-      src={src}
+      src={resolveAssetUrl(src)}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
@@ -121,7 +122,7 @@ export function CustomerPortalView({
     };
 
     try {
-      const res = await fetch(`/api/customers/${encodeURIComponent(clean)}`);
+      const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json') || res.status >= 500) {
         if (applyLocalFallback()) return;
