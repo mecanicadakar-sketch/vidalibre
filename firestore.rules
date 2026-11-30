@@ -30,6 +30,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidHex64(id) {
+      return id is string && id.size() == 64 && id.matches('^[a-f0-9]{64}$');
+    }
+
     function isBootstrappedAdmin() {
       return isVerifiedEmail() && request.auth.token.email.lower() == 'mecanicadakar@gmail.com';
     }
@@ -242,6 +246,62 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUsuarioSistema(data) {
+      return data.keys().hasAll(['id', 'role', 'nombre', 'activa', 'licenciaActiva', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'role', 'username', 'email', 'nombre', 'empresa', 'whatsappNumber', 'managerId', 'activa', 'licenciaActiva', 'uid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.role in ['gerente', 'personal', 'admin']
+        && (!('username' in data) || (data.username is string && data.username.size() <= 40))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 254))
+        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
+        && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
+        && (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24))
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && data.activa is bool
+        && data.licenciaActiva is bool
+        && (!('uid' in data) || isValidId(data.uid))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLicencia(data) {
+      return data.keys().hasAll(['id', 'email', 'role', 'activa', 'nombre', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'updatedAt'])
+        && isValidId(data.id)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.role in ['gerente', 'personal', 'admin']
+        && data.activa is bool
+        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
+        && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPinAccess(data) {
+      return data.keys().hasAll(['id', 'role', 'username', 'nombre', 'activa', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'activa', 'updatedAt'])
+        && isValidHex64(data.id)
+        && data.role in ['gerente', 'personal']
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')
+        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
+        && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
+        && data.activa is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIpSecurity(data) {
+      return data.keys().hasAll(['id', 'ip', 'intentos', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ip', 'intentos', 'bloqueadoHasta', 'ultimoFallo', 'updatedAt'])
+        && isValidId(data.id)
+        && data.ip is string && data.ip.size() >= 3 && data.ip.size() <= 64
+        && data.intentos is int && data.intentos >= 0 && data.intentos <= 3
+        && (!('bloqueadoHasta' in data) || data.bloqueadoHasta == null || data.bloqueadoHasta is timestamp)
+        && (!('ultimoFallo' in data) || data.ultimoFallo is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
     // 4. Connection check document
     match /test/connection {
       allow get: if true;
@@ -378,6 +438,121 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'updatedAt']);
       allow delete: if isValidId(emailHash) && isAdmin();
+    }
+
+    // 6d. Usuarios del sistema (Gerentes y Personal)
+    match /usuarios/{userId} {
+      allow get: if isValidId(userId) && (
+        isAdmin() || (
+          isVerifiedEmail()
+          && resource != null
+          && 'email' in existing()
+          && existing().email is string
+          && existing().email.lower() == request.auth.token.email.lower()
+        )
+      );
+      allow list: if isBootstrappedAdmin() || (
+        isVerifiedEmail()
+        && 'email' in resource.data
+        && resource.data.email is string
+        && resource.data.email.lower() == request.auth.token.email.lower()
+      );
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidUsuarioSistema(incoming())
+        && incoming().id == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isAdmin()
+        && isValidUsuarioSistema(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'email', 'nombre', 'empresa', 'whatsappNumber', 'managerId', 'activa', 'licenciaActiva', 'uid', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 6e. Licencias por correo (Gerente / Personal / Admin)
+    match /licencias/{emailHash} {
+      allow get: if isValidId(emailHash) && (
+        isAdmin() || (
+          isVerifiedEmail()
+          && resource != null
+          && 'email' in existing()
+          && existing().email is string
+          && existing().email.lower() == request.auth.token.email.lower()
+        )
+      );
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(emailHash)
+        && isAdmin()
+        && isValidLicencia(incoming())
+        && incoming().id == emailHash
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(emailHash)
+        && isAdmin()
+        && isValidLicencia(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'updatedAt']);
+      allow delete: if isValidId(emailHash) && isAdmin();
+    }
+
+    // 6f. Verificación PIN por hash SHA-256 (sin listas ni PIN en texto plano)
+    match /pinAccess/{credHash} {
+      allow get: if isValidHex64(credHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(credHash)
+        && isAdmin()
+        && isValidPinAccess(incoming())
+        && incoming().id == credHash
+        && incoming().updatedAt == request.time;
+      allow update: if isValidHex64(credHash)
+        && isAdmin()
+        && isValidPinAccess(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'activa', 'updatedAt']);
+      allow delete: if isValidHex64(credHash) && isAdmin();
+    }
+
+    // 6g. Seguridad por IP (bloqueo tras 3 intentos fallidos; solo Admin lista o desbloquea)
+    match /seguridad_ips/{ipDocId} {
+      allow get: if isValidId(ipDocId);
+      allow list: if isBootstrappedAdmin() || isAdmin();
+      allow create: if isValidId(ipDocId)
+        && isValidIpSecurity(incoming())
+        && incoming().id == ipDocId
+        && (
+          isAdmin() || (
+            incoming().intentos == 1
+            && (!('bloqueadoHasta' in incoming()) || incoming().bloqueadoHasta == null)
+          )
+        );
+      allow update: if isValidId(ipDocId)
+        && isValidIpSecurity(incoming())
+        && incoming().id == existing().id
+        && (
+          isAdmin() || (
+            (
+              existing().intentos < 3
+              && incoming().intentos == existing().intentos + 1
+              && (
+                incoming().intentos < 3
+                  ? (!('bloqueadoHasta' in incoming()) || incoming().bloqueadoHasta == null)
+                  : (incoming().bloqueadoHasta is timestamp && incoming().bloqueadoHasta > request.time)
+              )
+            ) || (
+              'bloqueadoHasta' in existing()
+              && existing().bloqueadoHasta is timestamp
+              && existing().bloqueadoHasta <= request.time
+              && incoming().intentos == 1
+              && (!('bloqueadoHasta' in incoming()) || incoming().bloqueadoHasta == null)
+            )
+          )
+        );
+      allow delete: if isValidId(ipDocId) && isAdmin();
     }
 
     // 7. Product Catalog (Public Active Storefront Read, Admin Write)

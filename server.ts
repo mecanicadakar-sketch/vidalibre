@@ -10,6 +10,10 @@ import * as webpush from 'web-push';
 import Stripe from 'stripe';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import checkIpHandler from './api/check-ip.js';
+import authAdminHandler from './api/auth-admin.js';
+import authPinHandler from './api/auth-pin.js';
+import { verifySessionToken } from './api/_firebase.js';
 import type {
   ChannelToggles,
   CurrencyCode,
@@ -1221,6 +1225,28 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
+
+  if (token.startsWith('vl_')) {
+    const sess = verifySessionToken(token);
+    if (!sess) return null;
+    if (sess.role === 'super_admin') {
+      return {
+        uid: 'vidalibre_env_admin',
+        email: String(sess.email || ADMIN_BOOTSTRAP_EMAIL),
+        role: 'super_admin',
+        manager: null,
+      };
+    }
+    const matchedMgr = sess.managerId
+      ? store.managers.find((m) => m.id === sess.managerId)
+      : store.managers.find((m) => m.username && m.username === sess.username);
+    return {
+      uid: String(sess.uid || matchedMgr?.id || sess.username || 'staff'),
+      email: String(sess.email || `@${sess.username || 'staff'}`),
+      role: 'manager',
+      manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
+    };
+  }
 
   if (token.startsWith('mgr_')) {
     const mgr = verifyManagerSessionToken(token);
@@ -3040,6 +3066,17 @@ async function startServer() {
       email: manager.ownerEmail || `@${manager.username}`,
       manager: sanitizeManagerForAdmin(manager),
     });
+  });
+
+  // Vercel Serverless Function parity routes for local dev/preview
+  app.all(['/api/check-ip', '/api/check-ip.js'], (req: Request, res: Response) => {
+    void checkIpHandler(req, res);
+  });
+  app.all(['/api/auth-admin', '/api/auth-admin.js'], (req: Request, res: Response) => {
+    void authAdminHandler(req, res);
+  });
+  app.all(['/api/auth-pin', '/api/auth-pin.js'], (req: Request, res: Response) => {
+    void authPinHandler(req, res);
   });
 
   // --- PROTECTED STAFF & ADMIN ENDPOINTS ---

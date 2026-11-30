@@ -1,5 +1,12 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  setPersistence,
+  signInWithCustomToken,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -9,6 +16,18 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function setAuthPersistenceMode(mode: 'local' | 'session'): Promise<void> {
+  await setPersistence(
+    auth,
+    mode === 'local' ? browserLocalPersistence : browserSessionPersistence
+  );
+}
+
+export async function signInWithServerCustomToken(customToken: string): Promise<void> {
+  if (!customToken) return;
+  await signInWithCustomToken(auth, customToken);
+}
 
 export enum OperationType {
   CREATE = 'create',

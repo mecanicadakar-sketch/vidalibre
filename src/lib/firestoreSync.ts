@@ -16,12 +16,15 @@ import {
 import type {
   CurrencyCode,
   CustomerProfile,
+  IpSecurityRecord,
   Manager,
   Order,
   OrderItem,
   Product,
   PublicManagerProfile,
+  StaffTabRole,
   StoreConfig,
+  UsuarioSistemaRecord,
 } from '../types.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { ORDER_STATUS_META } from './format.ts';
@@ -1227,5 +1230,272 @@ export async function loadAuthenticatedCatalogFromFirestore(
 }> {
   return loadPublicCatalogFromFirestore(fallbackConfig, activeManagerId);
 }
+
+export async function computePinAccessHash(
+  role: 'gerente' | 'personal',
+  username: string,
+  pin: string
+): Promise<string> {
+  const cleanUser = username.trim().replace(/^@+/, '').toLowerCase();
+  const payload = `vidalibre-pin-v1:${role}:${cleanUser}:${pin}`;
+  const bytes = new TextEncoder().encode(payload);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function syncPinAccessRecord(params: {
+  role: 'gerente' | 'personal';
+  username: string;
+  pin: string;
+  nombre: string;
+  empresa?: string;
+  managerId?: string;
+  ownerEmail?: string;
+  activa: boolean;
+}): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const cleanUser = params.username.trim().replace(/^@+/, '').toLowerCase().slice(0, 40);
+  if (!/^[a-z0-9._-]{3,40}$/.test(cleanUser) || !params.pin || params.pin.length < 4) return;
+
+  const credHash = await computePinAccessHash(params.role, cleanUser, params.pin);
+  const docRef = doc(db, 'pinAccess', credHash);
+  const payload: Record<string, unknown> = {
+    id: credHash,
+    role: params.role,
+    username: cleanUser,
+    nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
+    activa: Boolean(params.activa),
+    updatedAt: serverTimestamp(),
+  };
+  if (params.empresa) payload.empresa = params.empresa.trim().slice(0, 120);
+  if (params.managerId) payload.managerId = sanitizeId(params.managerId);
+  if (params.ownerEmail) payload.ownerEmail = params.ownerEmail.trim().toLowerCase().slice(0, 254);
+
+  try {
+    await setDoc(docRef, payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `pinAccess/${credHash}`);
+  }
+}
+
+export async function syncUsuarioAndLicencia(params: {
+  id: string;
+  role: StaffTabRole;
+  username?: string;
+  email?: string;
+  nombre: string;
+  empresa?: string;
+  whatsappNumber?: string;
+  managerId?: string;
+  activa: boolean;
+}): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const userId = sanitizeId(params.id);
+  const userRef = doc(db, 'usuarios', userId);
+  const cleanEmail = params.email?.trim().toLowerCase().slice(0, 254) || '';
+  const cleanUsername = params.username?.trim().replace(/^@+/, '').toLowerCase().slice(0, 40) || '';
+
+  const userPayload: Record<string, unknown> = {
+    id: userId,
+    role: params.role,
+    nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
+    activa: Boolean(params.activa),
+    licenciaActiva: Boolean(params.activa),
+    updatedAt: serverTimestamp(),
+  };
+  if (cleanUsername) userPayload.username = cleanUsername;
+  if (cleanEmail) userPayload.email = cleanEmail;
+  if (params.empresa) userPayload.empresa = params.empresa.trim().slice(0, 120);
+  if (params.whatsappNumber) userPayload.whatsappNumber = params.whatsappNumber.trim().slice(0, 24);
+  if (params.managerId) userPayload.managerId = sanitizeId(params.managerId);
+
+  try {
+    const existingSnap = await getDoc(userRef);
+    if (existingSnap.exists()) {
+      await updateDoc(userRef, userPayload);
+    } else {
+      await setDoc(userRef, {
+        ...userPayload,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `usuarios/${userId}`);
+  }
+
+  if (cleanEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    const emailHash = await hashEmailKey(cleanEmail);
+    const licRef = doc(db, 'licencias', emailHash);
+    const licPayload: Record<string, unknown> = {
+      id: emailHash,
+      email: cleanEmail,
+      role: params.role,
+      activa: Boolean(params.activa),
+      nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.empresa) licPayload.empresa = params.empresa.trim().slice(0, 120);
+    if (params.managerId) licPayload.managerId = sanitizeId(params.managerId);
+    try {
+      await setDoc(licRef, licPayload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `licencias/${emailHash}`);
+    }
+  }
+}
+
+export async function deleteUsuarioAndLicencia(userId: string, email?: string): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  try {
+    await deleteDoc(doc(db, 'usuarios', sanitizeId(userId)));
+  } catch {
+    // Non-fatal if missing
+  }
+  if (email && email.trim()) {
+    try {
+      const emailHash = await hashEmailKey(email.trim().toLowerCase());
+      await deleteDoc(doc(db, 'licencias', emailHash));
+    } catch {
+      // Non-fatal if missing
+    }
+  }
+}
+
+export async function loadUsuariosFromFirestore(): Promise<UsuarioSistemaRecord[]> {
+  if (!hasVerifiedSession()) return [];
+  try {
+    const snap = await getDocs(collection(db, 'usuarios'));
+    return snap.docs.map((docSnap) => {
+      const d = docSnap.data();
+      return {
+        id: String(d.id || docSnap.id),
+        role: (d.role as StaffTabRole) || 'personal',
+        username: typeof d.username === 'string' ? d.username : undefined,
+        email: typeof d.email === 'string' ? d.email : undefined,
+        nombre: String(d.nombre || 'Usuario'),
+        empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
+        whatsappNumber: typeof d.whatsappNumber === 'string' ? d.whatsappNumber : undefined,
+        managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+        activa: d.activa !== false,
+        licenciaActiva: d.licenciaActiva !== false,
+        uid: typeof d.uid === 'string' ? d.uid : undefined,
+        createdAt: timestampToIso(d.createdAt),
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export interface GoogleLicenseCheckResult {
+  authorized: boolean;
+  role?: 'super_admin' | 'manager' | 'personal';
+  nombre?: string;
+  empresa?: string;
+  managerId?: string;
+  reason?: 'no_license' | 'inactive' | 'role_mismatch' | 'permission_denied';
+}
+
+export async function verifyGoogleLicenseInFirestore(
+  email: string,
+  uid: string
+): Promise<GoogleLicenseCheckResult> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return { authorized: false, reason: 'no_license' };
+
+  try {
+    const emailHash = await hashEmailKey(cleanEmail);
+    const licSnap = await getDoc(doc(db, 'licencias', emailHash));
+    if (licSnap.exists()) {
+      const d = licSnap.data();
+      if (d.activa === false) {
+        return { authorized: false, reason: 'inactive' };
+      }
+      const licRole = String(d.role || 'gerente');
+      return {
+        authorized: true,
+        role:
+          licRole === 'admin'
+            ? 'super_admin'
+            : licRole === 'personal'
+              ? 'personal'
+              : 'manager',
+        nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
+        empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
+        managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+      };
+    }
+
+    // Fallback: check usuarios by email
+    const uSnap = await getDocs(
+      query(collection(db, 'usuarios'), where('email', '==', cleanEmail))
+    );
+    if (!uSnap.empty) {
+      const d = uSnap.docs[0].data();
+      if (d.activa === false || d.licenciaActiva === false) {
+        return { authorized: false, reason: 'inactive' };
+      }
+      const uRole = String(d.role || 'gerente');
+      return {
+        authorized: true,
+        role:
+          uRole === 'admin' ? 'super_admin' : uRole === 'personal' ? 'personal' : 'manager',
+        nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
+        empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
+        managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+      };
+    }
+
+    // Also check admins/{uid}
+    const adminSnap = await getDoc(doc(db, 'admins', sanitizeId(uid)));
+    if (adminSnap.exists()) {
+      return { authorized: true, role: 'super_admin' };
+    }
+
+    return { authorized: false, reason: 'no_license' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.includes('Missing or insufficient permissions')) {
+      return { authorized: false, reason: 'permission_denied' };
+    }
+    return { authorized: false, reason: 'no_license' };
+  }
+}
+
+export async function loadIpSecurityRecordsFromFirestore(): Promise<IpSecurityRecord[]> {
+  if (!hasVerifiedSession()) return [];
+  try {
+    const snap = await getDocs(collection(db, 'seguridad_ips'));
+    return snap.docs
+      .map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: String(d.id || docSnap.id),
+          ip: String(d.ip || docSnap.id),
+          intentos: Number(d.intentos || 0),
+          bloqueadoHasta: d.bloqueadoHasta ? timestampToIso(d.bloqueadoHasta) : null,
+          ultimoFallo: d.ultimoFallo ? timestampToIso(d.ultimoFallo) : undefined,
+          updatedAt: timestampToIso(d.updatedAt),
+        };
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  } catch {
+    return [];
+  }
+}
+
+export async function unlockIpSecurityRecordInFirestore(ipDocId: string): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const cleanId = sanitizeId(ipDocId);
+  try {
+    await deleteDoc(doc(db, 'seguridad_ips', cleanId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `seguridad_ips/${cleanId}`);
+  }
+}
+
 
 

@@ -24,11 +24,12 @@ import type {
   Product,
   PublicManagerProfile,
   RealtimeNotification,
+  SessionPersistenceMode,
   StoreConfig,
   WhatsAppMessageLog,
 } from './types.ts';
 import { apiFetch, getWebSocketUrl, resolveAssetUrl } from './lib/api.ts';
-import { auth } from './lib/firebase.ts';
+import { auth, setAuthPersistenceMode } from './lib/firebase.ts';
 import { formatMoney } from './lib/format.ts';
 import { loadPublicCatalogFromFirestore } from './lib/firestoreSync.ts';
 import {
@@ -196,7 +197,73 @@ export default function App() {
   // Auth & Admin Live State
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [managerToken, setManagerToken] = useState<string | null>(null);
+  const [sessionPersistence, setSessionPersistence] = useState<SessionPersistenceMode>(() => {
+    try {
+      return window.localStorage.getItem('vidalibre_session_persistence') === 'session'
+        ? 'session'
+        : 'local';
+    } catch {
+      return 'local';
+    }
+  });
+  const [managerToken, setManagerTokenState] = useState<string | null>(() => {
+    try {
+      return (
+        window.sessionStorage.getItem('vidalibre_staff_token') ||
+        window.localStorage.getItem('vidalibre_staff_token') ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  });
+
+  const setManagerToken = useCallback(
+    (nextToken: string | null, modeOverride?: SessionPersistenceMode) => {
+      const mode = modeOverride || sessionPersistence;
+      setManagerTokenState(nextToken);
+      try {
+        window.localStorage.removeItem('vidalibre_staff_token');
+        window.sessionStorage.removeItem('vidalibre_staff_token');
+        if (!nextToken) {
+          window.localStorage.removeItem('vidalibre_staff_session_meta');
+          window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+          return;
+        }
+        if (mode === 'local') {
+          window.localStorage.setItem('vidalibre_staff_token', nextToken);
+        } else {
+          window.sessionStorage.setItem('vidalibre_staff_token', nextToken);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [sessionPersistence]
+  );
+
+  const handleSessionPersistenceChange = useCallback(
+    (mode: SessionPersistenceMode) => {
+      setSessionPersistence(mode);
+      try {
+        window.localStorage.setItem('vidalibre_session_persistence', mode);
+        if (managerToken) {
+          window.localStorage.removeItem('vidalibre_staff_token');
+          window.sessionStorage.removeItem('vidalibre_staff_token');
+          if (mode === 'local') {
+            window.localStorage.setItem('vidalibre_staff_token', managerToken);
+          } else {
+            window.sessionStorage.setItem('vidalibre_staff_token', managerToken);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      void setAuthPersistenceMode(mode).catch(() => {});
+    },
+    [managerToken]
+  );
+
   const [staffManager, setStaffManager] = useState<Manager | null>(null);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [adminManagers, setAdminManagers] = useState<Manager[]>([]);
@@ -1008,6 +1075,8 @@ export default function App() {
             backendAvailable={backendAvailable}
             managerToken={managerToken}
             onManagerTokenChange={setManagerToken}
+            sessionPersistence={sessionPersistence}
+            onSessionPersistenceChange={handleSessionPersistenceChange}
             products={products}
             config={config}
             managers={adminManagers}

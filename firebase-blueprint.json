@@ -589,6 +589,186 @@
         }
       },
       "required": ["id", "managerId", "ownerEmail", "managerName", "companyName", "whatsappNumber", "active", "updatedAt"]
+    },
+    "UsuarioSistema": {
+      "title": "UsuarioSistema",
+      "description": "Authorized Gerente or Personal user profile managed by Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["gerente", "personal", "admin"]
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "empresa": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "activa": {
+          "type": "boolean"
+        },
+        "licenciaActiva": {
+          "type": "boolean"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "role", "nombre", "activa", "licenciaActiva", "createdAt", "updatedAt"]
+    },
+    "LicenciaAcceso": {
+      "title": "LicenciaAcceso",
+      "description": "Google email license and role assignment keyed by lowercase email SHA-256 hash.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["gerente", "personal", "admin"]
+        },
+        "activa": {
+          "type": "boolean"
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "empresa": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "email", "role", "activa", "nombre", "updatedAt"]
+    },
+    "PinAccessRecord": {
+      "title": "PinAccessRecord",
+      "description": "Keyed SHA-256 credential verifier for Gerente and Personal username+PIN login.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["gerente", "personal"]
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "nombre": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "empresa": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "ownerEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "activa": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "role", "username", "nombre", "activa", "updatedAt"]
+    },
+    "IpSecurityRecord": {
+      "title": "IpSecurityRecord",
+      "description": "Failed login attempt tracking and 15-minute lockout status per IP address.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ip": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "intentos": {
+          "type": "integer"
+        },
+        "bloqueadoHasta": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "ultimoFallo": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ip", "intentos", "updatedAt"]
     }
   },
   "firestore": {
@@ -611,6 +791,22 @@
     "/managerAccess/{emailHash}": {
       "schema": { "$ref": "#/entities/ManagerAccess" },
       "description": "Direct email-hash lookup records for manager Google Sign-In authorization."
+    },
+    "/usuarios/{userId}": {
+      "schema": { "$ref": "#/entities/UsuarioSistema" },
+      "description": "Staff and manager accounts with assigned role and license status."
+    },
+    "/licencias/{emailHash}": {
+      "schema": { "$ref": "#/entities/LicenciaAcceso" },
+      "description": "Direct email-hash license lookup for Google Sign-In across Gerente, Personal, and Admin roles."
+    },
+    "/pinAccess/{credHash}": {
+      "schema": { "$ref": "#/entities/PinAccessRecord" },
+      "description": "Keyed SHA-256 PIN verification records for Gerente and Personal roles."
+    },
+    "/seguridad_ips/{ipDocId}": {
+      "schema": { "$ref": "#/entities/IpSecurityRecord" },
+      "description": "IP-based failed attempt counters and 15-minute lockouts."
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },

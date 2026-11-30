@@ -157,10 +157,61 @@ export interface PublicManagerProfile {
   managerUid?: string;
 }
 
+export type StaffTabRole = 'gerente' | 'personal' | 'admin';
+export type SessionPersistenceMode = 'local' | 'session';
+
 export interface AdminRoleInfo {
-  role: 'super_admin' | 'manager';
+  role: 'super_admin' | 'manager' | 'personal';
   email: string;
   manager: Manager | null;
+  staffName?: string;
+  staffEmpresa?: string;
+}
+
+export interface IpCheckStatus {
+  ip: string;
+  ipDocId?: string;
+  intentos: number;
+  maxIntentos: number;
+  bloqueado: boolean;
+  bloqueadoHasta: string | null;
+  minutosRestantes: number;
+}
+
+export interface IpSecurityRecord {
+  id: string;
+  ip: string;
+  intentos: number;
+  bloqueadoHasta?: string | null;
+  ultimoFallo?: string;
+  updatedAt: string;
+}
+
+export interface UsuarioSistemaRecord {
+  id: string;
+  role: StaffTabRole;
+  username?: string;
+  email?: string;
+  nombre: string;
+  empresa?: string;
+  whatsappNumber?: string;
+  managerId?: string;
+  activa: boolean;
+  licenciaActiva: boolean;
+  uid?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LicenciaAccesoRecord {
+  id: string;
+  email: string;
+  role: StaffTabRole;
+  activa: boolean;
+  nombre: string;
+  empresa?: string;
+  managerId?: string;
+  updatedAt: string;
 }
 
 export interface WhatsAppMessageLog {
