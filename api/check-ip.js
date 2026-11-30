@@ -2,26 +2,25 @@ import {
   getClientIp,
   getIpSecurityStatus,
   ipToDocId,
+  sendJson,
   unlockIpRecord,
   verifyAdminCaller,
 } from './_firebase.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store');
-
   try {
     if (req.method === 'GET') {
       const ip = getClientIp(req);
       const status = await getIpSecurityStatus(ip);
-      res.status(200).json(status);
-      return;
+      return sendJson(res, 200, status);
     }
 
     if (req.method === 'DELETE') {
-      const admin = await verifyAdminCaller(req.headers.authorization);
+      const admin = await verifyAdminCaller(req.headers?.authorization);
       if (!admin) {
-        res.status(403).json({ error: 'Solo el Administrador General puede desbloquear una IP.' });
-        return;
+        return sendJson(res, 403, {
+          error: 'Solo el Administrador General puede desbloquear una IP.',
+        });
       }
 
       const urlObj = new URL(req.url || '/', 'http://localhost');
@@ -40,13 +39,12 @@ export default async function handler(req, res) {
             : ipToDocId(getClientIp(req));
 
       await unlockIpRecord(targetDocId, admin.rawToken);
-      res.status(200).json({ ok: true, ipDocId: targetDocId });
-      return;
+      return sendJson(res, 200, { ok: true, ipDocId: targetDocId });
     }
 
-    res.status(405).json({ error: 'Método no permitido' });
+    return sendJson(res, 405, { error: 'Método no permitido' });
   } catch (err) {
-    res.status(500).json({
+    return sendJson(res, 500, {
       error: err instanceof Error ? err.message : 'Error interno al verificar la IP.',
     });
   }

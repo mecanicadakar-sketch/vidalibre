@@ -7,27 +7,24 @@ import {
   readJsonBody,
   recordFailedIpAttempt,
   resetIpAttempts,
+  sendJson,
   signSessionToken,
 } from './_firebase.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store');
-
   try {
     if (req.method !== 'POST') {
-      res.status(405).json({ error: 'Método no permitido' });
-      return;
+      return sendJson(res, 405, { error: 'Método no permitido' });
     }
 
     const ip = getClientIp(req);
     const ipStatus = await getIpSecurityStatus(ip);
 
     if (ipStatus.bloqueado) {
-      res.status(423).json({
+      return sendJson(res, 423, {
         error: `Acceso bloqueado para la IP ${ip} durante ${ipStatus.minutosRestantes} min tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`,
         ...ipStatus,
       });
-      return;
     }
 
     const body = await readJsonBody(req);
@@ -36,18 +33,18 @@ export default async function handler(req, res) {
     const pin = String(body.pin || '').trim();
 
     if (!/^[a-z0-9._-]{3,40}$/.test(username) || pin.length < 4 || pin.length > 128) {
-      res.status(400).json({
-        error: 'Ingresa un usuario válido (mín. 3 caracteres) y un PIN/clave válido (mín. 4 caracteres).',
+      return sendJson(res, 400, {
+        error:
+          'Ingresa un usuario válido (mín. 3 caracteres) y un PIN/clave válido (mín. 4 caracteres).',
         ...ipStatus,
       });
-      return;
     }
 
     const credHash = computePinAccessId(role, username, pin);
     let matched = null;
 
-    // 1. Try Firebase Admin SDK (if service account configured in Vercel)
-    const adminFull = getFirebaseAdminFull();
+    // 1. Try Firebase Admin SDK (only if service account env vars are configured in Vercel)
+    const adminFull = await getFirebaseAdminFull();
     if (adminFull) {
       try {
         const pinSnap = await adminFull.db.collection('pinAccess').doc(credHash).get();
@@ -87,21 +84,19 @@ export default async function handler(req, res) {
     if (!matched) {
       const nextStatus = await recordFailedIpAttempt(ip);
       const remaining = Math.max(0, nextStatus.maxIntentos - nextStatus.intentos);
-      res.status(nextStatus.bloqueado ? 423 : 401).json({
+      return sendJson(res, nextStatus.bloqueado ? 423 : 401, {
         error: nextStatus.bloqueado
           ? `IP ${ip} bloqueada por 15 minutos tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`
           : `Usuario o PIN incorrectos para ${role === 'personal' ? 'Personal' : 'Gerente'}. Te quedan ${remaining} intento(s).`,
         ...nextStatus,
       });
-      return;
     }
 
     if (matched.activa === false) {
-      res.status(403).json({
+      return sendJson(res, 403, {
         error: 'Esta licencia/cuenta está pausada. Contacta al Administrador General.',
         ...ipStatus,
       });
-      return;
     }
 
     await resetIpAttempts(ip);
@@ -111,7 +106,10 @@ export default async function handler(req, res) {
     if (matched.managerId) {
       if (adminFull) {
         try {
-          const mSnap = await adminFull.db.collection('managers').doc(String(matched.managerId)).get();
+          const mSnap = await adminFull.db
+            .collection('managers')
+            .doc(String(matched.managerId))
+            .get();
           if (mSnap.exists) managerProfile = mSnap.data();
         } catch {
           // Fallback to publicManagers
@@ -147,7 +145,7 @@ export default async function handler(req, res) {
       email: matched.ownerEmail || `@${username}`,
     });
 
-    res.status(200).json({
+    return sendJson(res, 200, {
       ok: true,
       token,
       role: mappedRole,
@@ -186,7 +184,7 @@ export default async function handler(req, res) {
       },
     });
   } catch (err) {
-    res.status(500).json({
+    return sendJson(res, 500, {
       error: err instanceof Error ? err.message : 'Error interno al validar Usuario y PIN.',
     });
   }

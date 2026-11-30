@@ -13,7 +13,9 @@ import {
   where,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
+import type { User } from 'firebase/auth';
 import type {
+  AdminRoleInfo,
   CurrencyCode,
   CustomerProfile,
   IpSecurityRecord,
@@ -1496,6 +1498,140 @@ export async function unlockIpSecurityRecordInFirestore(ipDocId: string): Promis
     handleFirestoreError(err, OperationType.DELETE, `seguridad_ips/${cleanId}`);
   }
 }
+
+const BOOTSTRAP_ADMIN_EMAIL = 'mecanicadakar@gmail.com';
+
+export interface FirestoreRoleResolution {
+  roleInfo: AdminRoleInfo | null;
+  deniedReason: ManagerLookupResult['status'] | null;
+  deniedDetail: string | null;
+}
+
+export async function resolveFirestoreRoleForUser(
+  fbUser: User,
+  defaults?: { storeName?: string; whatsappNumber?: string }
+): Promise<FirestoreRoleResolution> {
+  const emailLower = (fbUser.email || '').trim().toLowerCase();
+  const fallbackStoreName = defaults?.storeName || 'Vida Libre Catalogo';
+  const fallbackWhatsapp = defaults?.whatsappNumber || '+595975635770';
+
+  if (!emailLower) {
+    return { roleInfo: null, deniedReason: 'not_found', deniedDetail: null };
+  }
+
+  if (emailLower === BOOTSTRAP_ADMIN_EMAIL) {
+    const adminRef = doc(db, 'admins', fbUser.uid);
+    try {
+      const snap = await getDoc(adminRef);
+      if (!snap.exists()) {
+        await setDoc(adminRef, {
+          uid: fbUser.uid,
+          email: fbUser.email || BOOTSTRAP_ADMIN_EMAIL,
+          displayName: fbUser.displayName || 'Administrador General',
+          createdAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal if offline or rules temporarily block bootstrap write
+    }
+    return {
+      roleInfo: {
+        role: 'super_admin',
+        email: fbUser.email || BOOTSTRAP_ADMIN_EMAIL,
+        manager: null,
+      },
+      deniedReason: null,
+      deniedDetail: null,
+    };
+  }
+
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', fbUser.uid));
+    if (adminSnap.exists()) {
+      return {
+        roleInfo: {
+          role: 'super_admin',
+          email: fbUser.email || emailLower,
+          manager: null,
+        },
+        deniedReason: null,
+        deniedDetail: null,
+      };
+    }
+  } catch {
+    // Continue to license & manager checks
+  }
+
+  const licenseCheck = await verifyGoogleLicenseInFirestore(emailLower, fbUser.uid);
+  if (licenseCheck.authorized && licenseCheck.role === 'super_admin') {
+    return {
+      roleInfo: {
+        role: 'super_admin',
+        email: fbUser.email || emailLower,
+        manager: null,
+      },
+      deniedReason: null,
+      deniedDetail: null,
+    };
+  }
+  if (licenseCheck.authorized && licenseCheck.role === 'personal') {
+    return {
+      roleInfo: {
+        role: 'personal',
+        email: fbUser.email || emailLower,
+        manager: null,
+        staffName: licenseCheck.nombre || fbUser.displayName || 'Personal autorizado',
+        staffEmpresa: licenseCheck.empresa || fallbackStoreName,
+      },
+      deniedReason: null,
+      deniedDetail: null,
+    };
+  }
+  if (licenseCheck.reason === 'inactive') {
+    return { roleInfo: null, deniedReason: 'inactive', deniedDetail: null };
+  }
+
+  const lookup = await lookupFirestoreManagerByEmail(emailLower);
+  if (lookup.manager) {
+    return {
+      roleInfo: {
+        role: 'manager',
+        email: fbUser.email || lookup.manager.ownerEmail || '',
+        manager: lookup.manager,
+      },
+      deniedReason: null,
+      deniedDetail: null,
+    };
+  }
+
+  if (licenseCheck.authorized && licenseCheck.role === 'manager') {
+    return {
+      roleInfo: {
+        role: 'manager',
+        email: fbUser.email || emailLower,
+        manager: {
+          id: licenseCheck.managerId || `mgr-${fbUser.uid.slice(0, 8)}`,
+          ownerEmail: emailLower,
+          managerName: licenseCheck.nombre || fbUser.displayName || 'Gerente',
+          companyName: licenseCheck.empresa || fallbackStoreName,
+          whatsappNumber: fallbackWhatsapp,
+          active: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      deniedReason: null,
+      deniedDetail: null,
+    };
+  }
+
+  return {
+    roleInfo: null,
+    deniedReason: lookup.status,
+    deniedDetail: lookup.detail || null,
+  };
+}
+
 
 
 

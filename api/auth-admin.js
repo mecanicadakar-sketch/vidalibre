@@ -6,38 +6,34 @@ import {
   recordFailedIpAttempt,
   resetIpAttempts,
   safeEqualStrings,
+  sendJson,
   signSessionToken,
 } from './_firebase.js';
 
 export default async function handler(req, res) {
-  res.setHeader('Cache-Control', 'no-store');
-
   try {
     if (req.method !== 'POST') {
-      res.status(405).json({ error: 'Método no permitido' });
-      return;
+      return sendJson(res, 405, { error: 'Método no permitido' });
     }
 
     const ip = getClientIp(req);
     const ipStatus = await getIpSecurityStatus(ip);
 
     if (ipStatus.bloqueado) {
-      res.status(423).json({
+      return sendJson(res, 423, {
         error: `Acceso bloqueado para la IP ${ip} durante ${ipStatus.minutosRestantes} min tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`,
         ...ipStatus,
       });
-      return;
     }
 
     const expectedUser = (process.env.ADMIN_USER || '').trim();
     const expectedPin = (process.env.ADMIN_PIN || '').trim();
     if (!expectedUser || !expectedPin) {
-      res.status(503).json({
+      return sendJson(res, 503, {
         error:
           'Configura las variables ADMIN_USER y ADMIN_PIN en Vercel (sin prefijo VITE_) para habilitar el acceso ADMIN por Usuario y PIN.',
         ...ipStatus,
       });
-      return;
     }
 
     const body = await readJsonBody(req);
@@ -45,8 +41,10 @@ export default async function handler(req, res) {
     const pin = String(body.pin || '').trim();
 
     if (!username || !pin) {
-      res.status(400).json({ error: 'Ingresa el usuario y el PIN de administrador.', ...ipStatus });
-      return;
+      return sendJson(res, 400, {
+        error: 'Ingresa el usuario y el PIN de administrador.',
+        ...ipStatus,
+      });
     }
 
     const userMatches = safeEqualStrings(username.toLowerCase(), expectedUser.toLowerCase());
@@ -55,19 +53,18 @@ export default async function handler(req, res) {
     if (!userMatches || !pinMatches) {
       const nextStatus = await recordFailedIpAttempt(ip);
       const remaining = Math.max(0, nextStatus.maxIntentos - nextStatus.intentos);
-      res.status(nextStatus.bloqueado ? 423 : 401).json({
+      return sendJson(res, nextStatus.bloqueado ? 423 : 401, {
         error: nextStatus.bloqueado
           ? `IP ${ip} bloqueada por 15 minutos tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`
           : `Credenciales de Administrador incorrectas. Te quedan ${remaining} intento(s) antes del bloqueo.`,
         ...nextStatus,
       });
-      return;
     }
 
     await resetIpAttempts(ip);
 
     let firebaseCustomToken = null;
-    const adminFull = getFirebaseAdminFull();
+    const adminFull = await getFirebaseAdminFull();
     if (adminFull) {
       try {
         firebaseCustomToken = await adminFull.auth.createCustomToken('vidalibre_env_admin', {
@@ -85,7 +82,7 @@ export default async function handler(req, res) {
       email: 'mecanicadakar@gmail.com',
     });
 
-    res.status(200).json({
+    return sendJson(res, 200, {
       ok: true,
       token,
       role: 'super_admin',
@@ -101,7 +98,7 @@ export default async function handler(req, res) {
       },
     });
   } catch (err) {
-    res.status(500).json({
+    return sendJson(res, 500, {
       error: err instanceof Error ? err.message : 'Error interno en validación de administrador.',
     });
   }

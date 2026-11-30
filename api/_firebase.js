@@ -1,70 +1,71 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
-import path from 'node:path';
-import { initializeApp, getApps, getApp, cert } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
-
-const require = createRequire(import.meta.url);
-let bundledAppletConfig = null;
-try {
-  bundledAppletConfig = require('../firebase-applet-config.json');
-} catch {
-  bundledAppletConfig = null;
-}
 
 const MAX_ATTEMPTS = 3;
 const LOCK_DURATION_MS = 15 * 60 * 1000;
 const BOOTSTRAP_ADMIN_EMAIL = 'mecanicadakar@gmail.com';
+const DEFAULT_FIREBASE_PROJECT_ID = 'project-bca7c627-a682-4fa4-b57';
+const DEFAULT_FIRESTORE_DATABASE_ID = 'ai-studio-80102a28-c846-42d3-9b20-1f22cd225c4d';
+const GOOGLE_SECURETOKEN_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 
 // In-memory fallback cache per serverless container in addition to Firestore
 const memoryIpCache = new Map();
+let cachedGoogleCerts = { certs: null, expiresAt: 0 };
 
-export function loadFirebaseAppletConfig() {
-  if (bundledAppletConfig) {
-    return {
-      projectId: process.env.FIREBASE_PROJECT_ID || bundledAppletConfig.projectId || '',
-      databaseId: process.env.FIREBASE_DATABASE_ID || bundledAppletConfig.firestoreDatabaseId || '(default)',
-    };
-  }
+export function sendJson(res, statusCode, payload) {
   try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      return {
-        projectId: process.env.FIREBASE_PROJECT_ID || parsed.projectId || '',
-        databaseId: process.env.FIREBASE_DATABASE_ID || parsed.firestoreDatabaseId || '(default)',
-      };
+    if (typeof res.setHeader === 'function') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+    if (typeof res.status === 'function' && typeof res.json === 'function') {
+      return res.status(statusCode).json(payload);
+    }
+    res.statusCode = statusCode;
+    if (typeof res.end === 'function') {
+      res.end(JSON.stringify(payload));
     }
   } catch {
-    // Fallback to env vars
+    // Last-resort fallback
+    try {
+      res.statusCode = statusCode;
+      res.end(JSON.stringify(payload));
+    } catch {
+      // Ignore closed stream
+    }
   }
+}
+
+export function loadFirebaseAppletConfig() {
   return {
-    projectId: process.env.FIREBASE_PROJECT_ID || '',
-    databaseId: process.env.FIREBASE_DATABASE_ID || '(default)',
+    projectId: (process.env.FIREBASE_PROJECT_ID || '').trim() || DEFAULT_FIREBASE_PROJECT_ID,
+    databaseId: (process.env.FIREBASE_DATABASE_ID || '').trim() || DEFAULT_FIRESTORE_DATABASE_ID,
   };
 }
 
 export async function readJsonBody(req) {
-  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+  if (req?.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body;
   }
-  if (typeof req.body === 'string' && req.body.trim()) {
+  if (typeof req?.body === 'string' && req.body.trim()) {
     try {
       return JSON.parse(req.body);
     } catch {
       return {};
     }
   }
-  if (Buffer.isBuffer(req.body)) {
+  if (Buffer.isBuffer(req?.body)) {
     try {
       return JSON.parse(req.body.toString('utf-8'));
     } catch {
       return {};
     }
   }
-  if (typeof req.on === 'function' && !req.readableEnded) {
+  if (
+    req &&
+    req.readableEnded !== true &&
+    typeof req[Symbol.asyncIterator] === 'function'
+  ) {
     try {
       const chunks = [];
       for await (const chunk of req) {
@@ -101,14 +102,21 @@ function getServiceAccountCredential() {
   return null;
 }
 
-export function getFirebaseAdminFull() {
-  const cfg = loadFirebaseAppletConfig();
+export async function getFirebaseAdminFull() {
   const sa = getServiceAccountCredential();
-  if (!sa || !cfg.projectId) return null;
+  if (!sa) return null;
+  const cfg = loadFirebaseAppletConfig();
+  if (!cfg.projectId) return null;
   try {
+    const [{ initializeApp, getApps, cert }, { getAuth }, { getFirestore }] = await Promise.all([
+      import('firebase-admin/app'),
+      import('firebase-admin/auth'),
+      import('firebase-admin/firestore'),
+    ]);
     const appName = 'vidalibre-vercel-admin';
     const existing = getApps().find((a) => a.name === appName);
-    const app = existing || initializeApp({ credential: cert(sa), projectId: cfg.projectId }, appName);
+    const app =
+      existing || initializeApp({ credential: cert(sa), projectId: cfg.projectId }, appName);
     return {
       auth: getAuth(app),
       db: getFirestore(app, cfg.databaseId),
@@ -120,33 +128,84 @@ export function getFirebaseAdminFull() {
   }
 }
 
-export function getFirebaseTokenVerifier() {
-  const cfg = loadFirebaseAppletConfig();
-  if (!cfg.projectId) return null;
+async function fetchGoogleSecureTokenCerts() {
+  const now = Date.now();
+  if (cachedGoogleCerts.certs && now < cachedGoogleCerts.expiresAt) {
+    return cachedGoogleCerts.certs;
+  }
   try {
-    const app = getApps().length ? getApp() : initializeApp({ projectId: cfg.projectId });
-    return getAuth(app);
+    const res = await fetch(GOOGLE_SECURETOKEN_CERTS_URL, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return cachedGoogleCerts.certs || null;
+    const certs = await res.json();
+    const cc = res.headers.get('cache-control') || '';
+    const match = cc.match(/max-age=(\d+)/i);
+    const maxAgeSec = match ? Number(match[1]) : 3600;
+    cachedGoogleCerts = {
+      certs,
+      expiresAt: now + Math.max(60, maxAgeSec) * 1000,
+    };
+    return certs;
+  } catch {
+    return cachedGoogleCerts.certs || null;
+  }
+}
+
+async function verifyFirebaseIdTokenZeroConfig(idToken, expectedProjectId) {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf-8'));
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+    if (header?.alg !== 'RS256' || typeof header?.kid !== 'string') return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload?.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) return null;
+    if (payload?.aud !== expectedProjectId) return null;
+    if (payload?.iss !== `https://securetoken.google.com/${expectedProjectId}`) return null;
+    if (typeof payload?.sub !== 'string' || !payload.sub.trim()) return null;
+
+    const certs = await fetchGoogleSecureTokenCerts();
+    const certPem = certs?.[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const sigBuf = Buffer.from(parts[2], 'base64url');
+    if (!verifier.verify(certPem, sigBuf)) return null;
+
+    return {
+      uid: payload.sub,
+      email: typeof payload.email === 'string' ? payload.email : '',
+      email_verified: payload.email_verified === true,
+    };
   } catch {
     return null;
   }
 }
 
 export function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
+  const headers = req?.headers || {};
+  const fwd = headers['x-forwarded-for'];
   let ip = '';
   if (typeof fwd === 'string' && fwd.trim()) {
     ip = fwd.split(',')[0].trim();
   } else if (Array.isArray(fwd) && fwd.length > 0) {
     ip = String(fwd[0]).split(',')[0].trim();
-  } else if (typeof req.headers['x-real-ip'] === 'string') {
-    ip = req.headers['x-real-ip'].trim();
+  } else if (typeof headers['x-real-ip'] === 'string') {
+    ip = headers['x-real-ip'].trim();
   } else {
-    ip = String(req.socket?.remoteAddress || '127.0.0.1');
+    ip = String(req?.socket?.remoteAddress || '127.0.0.1');
   }
   if (ip.startsWith('::ffff:')) {
     ip = ip.slice(7);
   }
-  return ip.slice(0, 64) || '127.0.0.1';
+  const clean = ip.slice(0, 64).trim();
+  return clean.length >= 3 ? clean : '127.0.0.1';
 }
 
 export function ipToDocId(ip) {
@@ -283,7 +342,7 @@ function normalizeIpStatus(ip, ipDocId, raw) {
 
 export async function getIpSecurityStatus(ip) {
   const ipDocId = ipToDocId(ip);
-  const adminFull = getFirebaseAdminFull();
+  const adminFull = await getFirebaseAdminFull();
   let docData = null;
 
   if (adminFull) {
@@ -313,7 +372,6 @@ export async function getIpSecurityStatus(ip) {
 
   const normalized = normalizeIpStatus(ip, ipDocId, docData);
   if (docData && !normalized.bloqueado && docData.bloqueadoHasta) {
-    // Clean expired lock in cache
     memoryIpCache.set(ipDocId, { intentos: 0, bloqueadoHasta: null });
   }
   return normalized;
@@ -323,14 +381,15 @@ export async function recordFailedIpAttempt(ip) {
   const current = await getIpSecurityStatus(ip);
   const nextIntentos = Math.min(MAX_ATTEMPTS, current.intentos + 1);
   const now = new Date();
-  const lockUntilDate = nextIntentos >= MAX_ATTEMPTS ? new Date(now.getTime() + LOCK_DURATION_MS) : null;
+  const lockUntilDate =
+    nextIntentos >= MAX_ATTEMPTS ? new Date(now.getTime() + LOCK_DURATION_MS) : null;
 
   memoryIpCache.set(current.ipDocId, {
     intentos: nextIntentos,
     bloqueadoHasta: lockUntilDate ? lockUntilDate.toISOString() : null,
   });
 
-  const adminFull = getFirebaseAdminFull();
+  const adminFull = await getFirebaseAdminFull();
   let saved = false;
   if (adminFull) {
     try {
@@ -373,7 +432,7 @@ export async function recordFailedIpAttempt(ip) {
 export async function resetIpAttempts(ip) {
   const ipDocId = ipToDocId(ip);
   memoryIpCache.set(ipDocId, { intentos: 0, bloqueadoHasta: null });
-  const adminFull = getFirebaseAdminFull();
+  const adminFull = await getFirebaseAdminFull();
   if (adminFull) {
     try {
       await adminFull.db.collection('seguridad_ips').doc(ipDocId).delete();
@@ -387,10 +446,14 @@ export async function resetIpAttempts(ip) {
 
 export async function unlockIpRecord(ipDocId, callerBearerToken) {
   memoryIpCache.delete(ipDocId);
-  const adminFull = getFirebaseAdminFull();
+  const adminFull = await getFirebaseAdminFull();
   if (adminFull) {
-    await adminFull.db.collection('seguridad_ips').doc(ipDocId).delete();
-    return true;
+    try {
+      await adminFull.db.collection('seguridad_ips').doc(ipDocId).delete();
+      return true;
+    } catch {
+      // Fallback to REST with caller token
+    }
   }
   if (callerBearerToken) {
     return firestoreRestDeleteDoc(`seguridad_ips/${ipDocId}`, callerBearerToken);
@@ -472,23 +535,23 @@ export async function verifyAdminCaller(authHeader) {
 
   const pinSession = verifySessionToken(token);
   if (pinSession && pinSession.role === 'super_admin') {
-    return { kind: 'pin_admin', email: pinSession.email || 'admin@vidalibre.local', rawToken: null };
+    return {
+      kind: 'pin_admin',
+      email: pinSession.email || BOOTSTRAP_ADMIN_EMAIL,
+      rawToken: null,
+    };
   }
 
-  const verifier = getFirebaseTokenVerifier();
-  if (!verifier) return null;
-  try {
-    const decoded = await verifier.verifyIdToken(token);
-    if (!decoded.email || decoded.email_verified !== true) return null;
-    if (decoded.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
-      return { kind: 'firebase_admin', uid: decoded.uid, email: decoded.email, rawToken: token };
-    }
-    const adminDoc = await firestoreRestGetDoc(`admins/${decoded.uid}`, token);
-    if (adminDoc) {
-      return { kind: 'firebase_admin', uid: decoded.uid, email: decoded.email, rawToken: token };
-    }
-    return null;
-  } catch {
-    return null;
+  const cfg = loadFirebaseAppletConfig();
+  const decoded = await verifyFirebaseIdTokenZeroConfig(token, cfg.projectId);
+  if (!decoded || !decoded.email || decoded.email_verified !== true) return null;
+
+  if (decoded.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+    return { kind: 'firebase_admin', uid: decoded.uid, email: decoded.email, rawToken: token };
   }
+  const adminDoc = await firestoreRestGetDoc(`admins/${decoded.uid}`, token);
+  if (adminDoc) {
+    return { kind: 'firebase_admin', uid: decoded.uid, email: decoded.email, rawToken: token };
+  }
+  return null;
 }

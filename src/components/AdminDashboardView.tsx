@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { signOut, type User } from 'firebase/auth';
 import {
   deleteDoc,
   doc,
   getDoc,
   serverTimestamp,
-  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import {
@@ -43,7 +42,6 @@ import type {
   CurrencyCode,
   CustomerProfile,
   IntegrationsStatus,
-  IpCheckStatus,
   IpSecurityRecord,
   Manager,
   Order,
@@ -51,7 +49,6 @@ import type {
   Product,
   RealtimeNotification,
   SessionPersistenceMode,
-  StaffTabRole,
   StoreConfig,
   UsuarioSistemaRecord,
   WhatsAppCloudCredentialsStatus,
@@ -61,11 +58,8 @@ import { apiFetch, apiUrl, getApiBaseUrl, resolveAssetUrl } from '../lib/api.ts'
 import {
   auth,
   db,
-  googleProvider,
   handleFirestoreError,
   OperationType,
-  setAuthPersistenceMode,
-  signInWithServerCustomToken,
 } from '../lib/firebase.ts';
 import {
   formatDateTime,
@@ -90,7 +84,7 @@ import {
   loadAdminDashboardFromFirestore,
   loadIpSecurityRecordsFromFirestore,
   loadUsuariosFromFirestore,
-  lookupFirestoreManagerByEmail,
+  resolveFirestoreRoleForUser,
   subscribeToFirestoreOrders,
   syncAllCatalogCollectionsToFirestore,
   syncManagerToFirestoreDoc,
@@ -101,7 +95,6 @@ import {
   syncUsuarioAndLicencia,
   unlockIpSecurityRecordInFirestore,
   updateOrderStatusInFirestore,
-  verifyGoogleLicenseInFirestore,
   type FirestoreSyncCounts,
   type ManagerAccessStatus,
   type ManagerLookupResult,
@@ -112,6 +105,7 @@ import {
   prepareProductImageBlob,
   sanitizeSafeImageUrl,
 } from '../lib/imageUtils.ts';
+import { LoginForm } from './LoginForm.tsx';
 
 interface AdminDashboardViewProps {
   user: User | null;
@@ -255,10 +249,7 @@ export function AdminDashboardView({
   const [shareCatalogModalOpen, setShareCatalogModalOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Dual Auth, 3-Role Tabs & IP Security state
-  const [loginTabRole, setLoginTabRole] = useState<StaffTabRole>('gerente');
-  const [ipStatus, setIpStatus] = useState<IpCheckStatus | null>(null);
-  const [loadingIpStatus, setLoadingIpStatus] = useState(false);
+  // IP Security & Personal/Staff Admin Management state
   const [ipRecords, setIpRecords] = useState<IpSecurityRecord[]>([]);
   const [unlockingIpId, setUnlockingIpId] = useState<string | null>(null);
   const [staffUsuarios, setStaffUsuarios] = useState<UsuarioSistemaRecord[]>([]);
@@ -268,12 +259,6 @@ export function AdminDashboardView({
   const [staffPinInput, setStaffPinInput] = useState('');
   const [staffEmpresaInput, setStaffEmpresaInput] = useState('Sucursal Central');
   const [savingStaffUser, setSavingStaffUser] = useState(false);
-
-  // Username/PIN Login state
-  const [mgrLoginUser, setMgrLoginUser] = useState('');
-  const [mgrLoginPass, setMgrLoginPass] = useState('');
-  const [showMgrLoginPass, setShowMgrLoginPass] = useState(false);
-  const [mgrLoggingIn, setMgrLoggingIn] = useState(false);
 
   // Manager Form state (Super Admin CRUD + Manager Self-Service)
   const [editingManagerId, setEditingManagerId] = useState<string | null>(null);
@@ -456,28 +441,6 @@ export function AdminDashboardView({
     },
     [user, onSyncDashboardData]
   );
-
-  const refreshIpStatus = useCallback(async () => {
-    setLoadingIpStatus(true);
-    try {
-      const res = await apiFetch('/api/check-ip');
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as IpCheckStatus;
-        setIpStatus(data);
-      }
-    } catch {
-      // Keep previous status if offline
-    } finally {
-      setLoadingIpStatus(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!roleInfo) {
-      void refreshIpStatus();
-    }
-  }, [roleInfo, refreshIpStatus]);
 
   const fetchAdminDashboard = useCallback(async () => {
     const idToken = await getAuthBearerToken();
@@ -704,94 +667,13 @@ export function AdminDashboardView({
 
     const resolveViaFirestore = async (): Promise<AdminRoleInfo | null> => {
       if (!user) return null;
-      const emailLower = (user.email || '').trim().toLowerCase();
-      const isBootstrap = emailLower === ADMIN_EMAIL;
-      if (isBootstrap) {
-        const adminRef = doc(db, 'admins', user.uid);
-        try {
-          const snap = await getDoc(adminRef);
-          if (!snap.exists()) {
-            await setDoc(adminRef, {
-              uid: user.uid,
-              email: user.email || ADMIN_EMAIL,
-              displayName: user.displayName || 'Administrador General',
-              createdAt: serverTimestamp(),
-            });
-          }
-        } catch {
-          // Non-fatal if rules or offline state prevent write
-        }
-        return {
-          role: 'super_admin',
-          email: user.email || ADMIN_EMAIL,
-          manager: null,
-        };
-      }
-
-      try {
-        const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-        if (adminSnap.exists()) {
-          return {
-            role: 'super_admin',
-            email: user.email || '',
-            manager: null,
-          };
-        }
-      } catch {
-        // Continue to license & manager checks
-      }
-
-      const licenseCheck = await verifyGoogleLicenseInFirestore(emailLower, user.uid);
-      if (licenseCheck.authorized && licenseCheck.role === 'super_admin') {
-        return {
-          role: 'super_admin',
-          email: user.email || emailLower,
-          manager: null,
-        };
-      }
-      if (licenseCheck.authorized && licenseCheck.role === 'personal') {
-        return {
-          role: 'personal',
-          email: user.email || emailLower,
-          manager: null,
-          staffName: licenseCheck.nombre || user.displayName || 'Personal autorizado',
-          staffEmpresa: licenseCheck.empresa || configRef.current.storeName,
-        };
-      }
-      if (licenseCheck.reason === 'inactive') {
-        lastLookupReason = 'inactive';
-        return null;
-      }
-
-      const lookup = await lookupFirestoreManagerByEmail(emailLower);
-      lastLookupReason = lookup.status;
-      lastLookupDetail = lookup.detail || null;
-      if (lookup.manager) {
-        return {
-          role: 'manager',
-          email: user.email || lookup.manager.ownerEmail || '',
-          manager: lookup.manager,
-        };
-      }
-
-      if (licenseCheck.authorized && licenseCheck.role === 'manager') {
-        return {
-          role: 'manager',
-          email: user.email || emailLower,
-          manager: {
-            id: licenseCheck.managerId || `mgr-${user.uid.slice(0, 8)}`,
-            ownerEmail: emailLower,
-            managerName: licenseCheck.nombre || user.displayName || 'Gerente',
-            companyName: licenseCheck.empresa || configRef.current.storeName,
-            whatsappNumber: configRef.current.whatsappNumber,
-            active: true,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          },
-        };
-      }
-
-      return null;
+      const resolution = await resolveFirestoreRoleForUser(user, {
+        storeName: configRef.current.storeName,
+        whatsappNumber: configRef.current.whatsappNumber,
+      });
+      lastLookupReason = resolution.deniedReason;
+      lastLookupDetail = resolution.deniedDetail;
+      return resolution.roleInfo;
     };
 
     const verifyRole = async () => {
@@ -1037,148 +919,6 @@ export function AdminDashboardView({
     }
   }
 
-  async function handleGoogleLogin() {
-    setAuthError(null);
-    writeStoredStaffMeta(null, sessionPersistence);
-    onManagerTokenChange?.(null, sessionPersistence);
-    try {
-      await setAuthPersistenceMode(sessionPersistence);
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user.email?.toLowerCase() === ADMIN_EMAIL) {
-        const adminRef = doc(db, 'admins', cred.user.uid);
-        try {
-          const existingSnap = await getDoc(adminRef);
-          if (existingSnap.exists()) {
-            await updateDoc(adminRef, {
-              email: cred.user.email,
-              displayName: cred.user.displayName || 'Administrador General',
-            });
-          } else {
-            await setDoc(adminRef, {
-              uid: cred.user.uid,
-              email: cred.user.email,
-              displayName: cred.user.displayName || 'Administrador General',
-              createdAt: serverTimestamp(),
-            });
-          }
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `admins/${cred.user.uid}`);
-        }
-      }
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.'
-      );
-    }
-  }
-
-  async function handleManagerCredentialsLogin(e: React.FormEvent) {
-    e.preventDefault();
-    setAuthError(null);
-    setRoleDeniedEmail(null);
-
-    if (ipStatus?.bloqueado) {
-      setAuthError(
-        `Tu IP (${ipStatus.ip}) está bloqueada durante ${ipStatus.minutosRestantes} min tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`
-      );
-      return;
-    }
-
-    setMgrLoggingIn(true);
-    try {
-      const endpoint = loginTabRole === 'admin' ? '/api/auth-admin' : '/api/auth-pin';
-      const payload =
-        loginTabRole === 'admin'
-          ? { username: mgrLoginUser, pin: mgrLoginPass }
-          : { role: loginTabRole, username: mgrLoginUser, pin: mgrLoginPass };
-
-      const res = await apiFetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        setAuthError(
-          `El endpoint ${endpoint} devolvió una respuesta no válida (HTTP ${res.status}). Verifica que las funciones /api estén desplegadas en Vercel.`
-        );
-        return;
-      }
-
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        role?: 'super_admin' | 'manager' | 'personal';
-        staffRole?: StaffTabRole;
-        email?: string;
-        nombre?: string;
-        empresa?: string;
-        manager?: Manager | null;
-        firebaseCustomToken?: string | null;
-        ipStatus?: IpCheckStatus;
-        ip?: string;
-        ipDocId?: string;
-        intentos?: number;
-        maxIntentos?: number;
-        bloqueado?: boolean;
-        bloqueadoHasta?: string | null;
-        minutosRestantes?: number;
-        error?: string;
-      };
-
-      if (data.ipStatus) {
-        setIpStatus(data.ipStatus);
-      } else if (typeof data.intentos === 'number') {
-        setIpStatus((prev) => ({
-          ip: data.ip || prev?.ip || '—',
-          ipDocId: data.ipDocId || prev?.ipDocId,
-          intentos: data.intentos ?? 0,
-          maxIntentos: data.maxIntentos ?? 3,
-          bloqueado: Boolean(data.bloqueado),
-          bloqueadoHasta: data.bloqueadoHasta ?? null,
-          minutosRestantes: data.minutosRestantes ?? 0,
-        }));
-      }
-
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || 'Usuario o PIN incorrectos.');
-        return;
-      }
-
-      await setAuthPersistenceMode(sessionPersistence);
-      if (data.firebaseCustomToken) {
-        await signInWithServerCustomToken(data.firebaseCustomToken).catch(() => false);
-      }
-
-      const resolvedRole: AdminRoleInfo['role'] =
-        data.role ||
-        (loginTabRole === 'admin'
-          ? 'super_admin'
-          : loginTabRole === 'personal'
-            ? 'personal'
-            : 'manager');
-
-      const meta: AdminRoleInfo = {
-        role: resolvedRole,
-        email: data.email || `@${mgrLoginUser.trim().toLowerCase()}`,
-        manager: data.manager || null,
-        staffName: data.nombre,
-        staffEmpresa: data.empresa,
-      };
-
-      writeStoredStaffMeta(meta, sessionPersistence);
-      setMgrLoginPass('');
-      setRoleInfo(meta);
-      onRefreshPublicCatalog();
-      onManagerTokenChange?.(data.token, sessionPersistence);
-    } catch {
-      setAuthError('No se pudo conectar con la función de autenticación.');
-    } finally {
-      setMgrLoggingIn(false);
-    }
-  }
-
   async function handleSavePersonalUser(e: React.FormEvent) {
     e.preventDefault();
     if (!isSuperAdmin) return;
@@ -1292,7 +1032,6 @@ export function AdminDashboardView({
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       }).catch(() => {});
       setIpRecords((prev) => prev.filter((item) => item.id !== rec.id));
-      void refreshIpStatus();
       setActionBanner(`IP ${rec.ip} desbloqueada y contador reseteado a 0 de 3.`);
     } finally {
       setUnlockingIpId(null);
@@ -1313,7 +1052,6 @@ export function AdminDashboardView({
     if (user) {
       await signOut(auth);
     }
-    void refreshIpStatus();
   }
 
   const computeIsPushActive = useCallback((status: PushSystemStatus): boolean => {
@@ -2522,365 +2260,42 @@ export function AdminDashboardView({
   }
 
   if ((!user && !managerToken) || !roleInfo) {
-    const roleMeta: Record<
-      StaffTabRole,
-      {
-        tabLabel: string;
-        badge: string;
-        googleText: string;
-        userLabel: string;
-        userPlaceholder: string;
-        pinLabel: string;
-        submitLabel: string;
-      }
-    > = {
-      gerente: {
-        tabLabel: 'GERENTE',
-        badge: 'Dueño / Sucursal',
-        googleText:
-          'Inicia sesión con el correo Google autorizado en tu ficha de Gerente o en la colección licencias.',
-        userLabel: 'Usuario de Gerencia',
-        userPlaceholder: 'ej. carlos.sur',
-        pinLabel: 'PIN / Clave de Gerente',
-        submitLabel: 'Ingresar como Gerente',
-      },
-      personal: {
-        tabLabel: 'PERSONAL',
-        badge: 'Staff Operativo',
-        googleText:
-          'Inicia sesión con tu correo Google habilitado como Personal en las colecciones usuarios / licencias.',
-        userLabel: 'Usuario de Personal / Staff',
-        userPlaceholder: 'ej. laura.ventas',
-        pinLabel: 'PIN / Clave de Personal',
-        submitLabel: 'Ingresar como Personal',
-      },
-      admin: {
-        tabLabel: 'ADMIN',
-        badge: 'Administrador General',
-        googleText:
-          'Inicia sesión con la cuenta Google del Administrador General o una cuenta con rol admin en licencias.',
-        userLabel: 'Usuario Administrador (ADMIN_USER)',
-        userPlaceholder: 'admin',
-        pinLabel: 'PIN Administrador (ADMIN_PIN)',
-        submitLabel: 'Ingresar como Admin',
-      },
-    };
-
-    const currentRoleMeta = roleMeta[loginTabRole];
-    const currentAttempts = ipStatus?.intentos ?? 0;
-    const maxAttempts = ipStatus?.maxIntentos ?? 3;
-    const isIpBlocked = Boolean(ipStatus?.bloqueado);
-
     return (
-      <section className="max-w-lg mx-auto px-4 sm:px-6 py-10 sm:py-14">
-        <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-8 space-y-5 shadow-xs">
-          {/* Header */}
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-900 text-white flex items-center justify-center shrink-0">
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl font-semibold text-stone-900 tracking-tight">
-                Panel de Control y Acceso
-              </h1>
-              <p className="text-xs text-stone-500 mt-0.5">
-                Acceso directo con Firebase Auth + Firestore y funciones Serverless.
-              </p>
-            </div>
-          </div>
-
-          {/* IP Security Card */}
-          <div
-            className={`rounded-xl border p-3.5 space-y-1.5 ${
-              isIpBlocked
-                ? 'bg-rose-50 border-rose-200 text-rose-900'
-                : 'bg-amber-50/70 border-amber-200 text-stone-800'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-semibold">
-                {isIpBlocked ? (
-                  <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
-                ) : (
-                  <ShieldCheck className="w-4 h-4 text-emerald-800 shrink-0" />
-                )}
-                <span>{isIpBlocked ? 'IP bloqueada temporalmente' : 'Seguridad por IP activa'}</span>
-              </div>
-              <span
-                className={`text-[11px] font-mono-num font-semibold px-2 py-0.5 rounded-md border ${
-                  isIpBlocked
-                    ? 'bg-white border-rose-200 text-rose-800'
-                    : 'bg-white border-amber-200 text-stone-800'
-                }`}
-              >
-                {currentAttempts} de {maxAttempts} intentos
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600">
-              <span>
-                IP detectada:{' '}
-                <strong className="font-mono-num text-stone-900">
-                  {loadingIpStatus && !ipStatus ? 'Verificando...' : ipStatus?.ip || 'Local'}
-                </strong>
-              </span>
-              <span className="italic">
-                {isIpBlocked
-                  ? `Bloqueo de ${ipStatus?.minutosRestantes ?? 15} min activo`
-                  : 'Tras 3 fallos se bloquea 15 min'}
-              </span>
-            </div>
-            {isIpBlocked && (
-              <p className="text-[11px] text-rose-800 pt-1 leading-relaxed">
-                Superaste los 3 intentos consecutivos. Solo el{' '}
-                <strong>Administrador General</strong> puede desbloquear tu IP desde la pestaña{' '}
-                <strong>Configuración</strong> de su panel (o espera {ipStatus?.minutosRestantes ?? 15}{' '}
-                minutos).
-              </p>
-            )}
-          </div>
-
-          {/* 3 Role Tabs */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-[11px] font-medium text-stone-500">
-              <span>Solapas de acceso</span>
-              <span className="font-semibold text-emerald-900">{currentRoleMeta.badge}</span>
-            </div>
-            <div
-              role="tablist"
-              aria-label="Seleccionar rol de acceso"
-              className="grid grid-cols-3 gap-1.5 p-1 bg-stone-100 rounded-xl"
-            >
-              {(['gerente', 'personal', 'admin'] as StaffTabRole[]).map((tabKey) => {
-                const selected = loginTabRole === tabKey;
-                return (
-                  <button
-                    key={tabKey}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => {
-                      setLoginTabRole(tabKey);
-                      setAuthError(null);
-                    }}
-                    className={`min-h-[42px] px-2 py-2 text-xs font-semibold rounded-lg transition-colors ${
-                      selected
-                        ? 'bg-emerald-900 text-white shadow-xs'
-                        : 'text-stone-700 hover:bg-white/80 hover:text-stone-900'
-                    }`}
-                  >
-                    {roleMeta[tabKey].tabLabel}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {roleDeniedEmail && (
-            <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3.5 space-y-2">
-              <p>
-                La cuenta actual (<span className="font-mono-num">{roleDeniedEmail}</span>) no tiene
-                licencia habilitada en Firestore para este acceso.
-              </p>
-              <p className="text-[11px] text-rose-700">
-                {roleDeniedReason === 'inactive' ? (
-                  <>
-                    El acceso asociado a{' '}
-                    <span className="font-mono-num font-semibold">{roleDeniedEmail}</span> figura
-                    como <strong>pausado</strong>. Solicita al Administrador General (
-                    <span className="font-mono-num">{ADMIN_EMAIL}</span>) que lo reactive.
-                  </>
-                ) : roleDeniedReason === 'unverified_email' ? (
-                  <>
-                    Tu cuenta de Google no reporta el correo como verificado ante Firebase Auth.
-                  </>
-                ) : (
-                  <>
-                    No existe una licencia activa en <span className="font-mono-num">licencias</span>{' '}
-                    ni perfil asignado para{' '}
-                    <span className="font-mono-num font-semibold">{roleDeniedEmail}</span>. El
-                    Administrador General debe registrarte desde su panel.
-                  </>
-                )}
-              </p>
-              {roleDeniedDetail && (
-                <p className="text-[11px] font-mono-num text-rose-700/90 bg-white/70 border border-rose-200 rounded-lg px-2.5 py-1.5 break-all">
-                  Detalle Firebase: {roleDeniedDetail}
-                </p>
-              )}
-              <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setRoleRetryTick((prev) => prev + 1)}
-                  className="underline font-semibold"
-                >
-                  Reintentar verificación
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  className="underline font-medium"
-                >
-                  Cerrar sesión e intentar con otra cuenta
-                </button>
-              </div>
-            </div>
-          )}
-
-          {authError && (
-            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
-              {authError}
-            </p>
-          )}
-
-          {/* Option A: Google Auth */}
-          <div className="rounded-xl border border-stone-200 bg-stone-50/60 p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-stone-900">
-                Opción A · Acceder con Google
-              </p>
-              <span className="text-[10px] font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                Licencia Firebase
-              </span>
-            </div>
-            <p className="text-xs text-stone-600 leading-relaxed">{currentRoleMeta.googleText}</p>
-            <button
-              type="button"
-              onClick={() => void handleGoogleLogin()}
-              className="w-full min-h-[46px] py-2.5 px-4 text-sm font-semibold text-stone-900 bg-white border border-stone-300 rounded-xl hover:bg-stone-100 transition-colors flex items-center justify-center gap-2.5"
-            >
-              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="#4285F4"
-                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                />
-                <path
-                  fill="#EA4335"
-                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                />
-              </svg>
-              <span>Continuar con Google</span>
-            </button>
-          </div>
-
-          {/* Divider */}
-          <div className="relative py-0.5">
-            <div className="border-t border-stone-200" />
-            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-white px-3 text-[11px] uppercase tracking-wider text-stone-400">
-              O ingresar con Usuario y PIN
-            </span>
-          </div>
-
-          {/* Option B: Username and PIN */}
-          <form onSubmit={handleManagerCredentialsLogin} className="space-y-3.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
-              <KeyRound className="w-4 h-4 text-emerald-900" />
-              <span>Opción B · Usuario y PIN / Clave ({currentRoleMeta.tabLabel})</span>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">
-                {currentRoleMeta.userLabel}
-              </label>
-              <input
-                type="text"
-                required
-                autoComplete="username"
-                disabled={isIpBlocked}
-                value={mgrLoginUser}
-                onChange={(e) => setMgrLoginUser(e.target.value)}
-                placeholder={currentRoleMeta.userPlaceholder}
-                className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num disabled:bg-stone-100"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-stone-700 mb-1">
-                {currentRoleMeta.pinLabel}
-              </label>
-              <div className="relative">
-                <input
-                  type={showMgrLoginPass ? 'text' : 'password'}
-                  required
-                  autoComplete="current-password"
-                  disabled={isIpBlocked}
-                  value={mgrLoginPass}
-                  onChange={(e) => setMgrLoginPass(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num disabled:bg-stone-100"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowMgrLoginPass((prev) => !prev)}
-                  aria-label={showMgrLoginPass ? 'Ocultar PIN o clave' : 'Mostrar PIN o clave'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
-                >
-                  {showMgrLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
-
-            {/* Session Persistence Visual Selector */}
-            <div className="pt-1 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-medium text-stone-600">
-                <span>Persistencia de sesión</span>
-                <span className="font-mono-num text-stone-400">
-                  {sessionPersistence === 'local' ? 'localStorage' : 'sessionStorage'}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => onSessionPersistenceChange?.('local')}
-                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors text-left ${
-                    sessionPersistence === 'local'
-                      ? 'bg-emerald-50 border-emerald-800 text-emerald-900'
-                      : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
-                  }`}
-                >
-                  <span className="block">Mantener activa</span>
-                  <span className="block text-[10px] font-normal opacity-80">
-                    Recordar en este equipo
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSessionPersistenceChange?.('session')}
-                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors text-left ${
-                    sessionPersistence === 'session'
-                      ? 'bg-emerald-50 border-emerald-800 text-emerald-900'
-                      : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
-                  }`}
-                >
-                  <span className="block">Cerrar al salir</span>
-                  <span className="block text-[10px] font-normal opacity-80">
-                    Solo esta pestaña
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={mgrLoggingIn || isIpBlocked}
-              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50 transition-colors"
-            >
-              {isIpBlocked
-                ? `Bloqueado (${ipStatus?.minutosRestantes ?? 15} min)`
-                : mgrLoggingIn
-                  ? 'Verificando acceso...'
-                  : currentRoleMeta.submitLabel}
-            </button>
-          </form>
-        </div>
-      </section>
+      <LoginForm
+        sessionPersistence={sessionPersistence}
+        onSessionPersistenceChange={onSessionPersistenceChange}
+        onGoogleAuthenticated={(_authedUser, resolvedRole) => {
+          writeStoredStaffMeta(null, sessionPersistence);
+          onManagerTokenChange?.(null, sessionPersistence);
+          setAuthError(null);
+          setRoleDeniedEmail(null);
+          setRoleDeniedReason(null);
+          setRoleDeniedDetail(null);
+          setRoleInfo(resolvedRole);
+          if (resolvedRole.role === 'manager' && resolvedRole.manager) {
+            populateManagerFormRef.current(resolvedRole.manager);
+          }
+          void loadFirestoreDashboardRef.current(resolvedRole);
+        }}
+        onPinAuthenticated={(token, meta, persistence) => {
+          writeStoredStaffMeta(meta, persistence);
+          setAuthError(null);
+          setRoleDeniedEmail(null);
+          setRoleDeniedReason(null);
+          setRoleDeniedDetail(null);
+          setRoleInfo(meta);
+          onRefreshPublicCatalog();
+          onManagerTokenChange?.(token, persistence);
+        }}
+        onLogout={handleLogout}
+        onRetryRoleCheck={() => setRoleRetryTick((prev) => prev + 1)}
+        roleDeniedEmail={roleDeniedEmail}
+        roleDeniedReason={roleDeniedReason}
+        roleDeniedDetail={roleDeniedDetail}
+        externalError={authError}
+        defaultStoreName={config.storeName}
+        defaultWhatsappNumber={config.whatsappNumber}
+      />
     );
   }
 
@@ -5040,7 +4455,6 @@ export function AdminDashboardView({
                 <button
                   type="button"
                   onClick={() => {
-                    void refreshIpStatus();
                     if (user) {
                       void loadIpSecurityRecordsFromFirestore().then((rows) => setIpRecords(rows));
                     }
