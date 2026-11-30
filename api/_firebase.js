@@ -1,9 +1,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { initializeApp, getApps, getApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
+
+const require = createRequire(import.meta.url);
+let bundledAppletConfig = null;
+try {
+  bundledAppletConfig = require('../firebase-applet-config.json');
+} catch {
+  bundledAppletConfig = null;
+}
 
 const MAX_ATTEMPTS = 3;
 const LOCK_DURATION_MS = 15 * 60 * 1000;
@@ -13,6 +22,12 @@ const BOOTSTRAP_ADMIN_EMAIL = 'mecanicadakar@gmail.com';
 const memoryIpCache = new Map();
 
 export function loadFirebaseAppletConfig() {
+  if (bundledAppletConfig) {
+    return {
+      projectId: process.env.FIREBASE_PROJECT_ID || bundledAppletConfig.projectId || '',
+      databaseId: process.env.FIREBASE_DATABASE_ID || bundledAppletConfig.firestoreDatabaseId || '(default)',
+    };
+  }
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
@@ -29,6 +44,39 @@ export function loadFirebaseAppletConfig() {
     projectId: process.env.FIREBASE_PROJECT_ID || '',
     databaseId: process.env.FIREBASE_DATABASE_ID || '(default)',
   };
+}
+
+export async function readJsonBody(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    return req.body;
+  }
+  if (typeof req.body === 'string' && req.body.trim()) {
+    try {
+      return JSON.parse(req.body);
+    } catch {
+      return {};
+    }
+  }
+  if (Buffer.isBuffer(req.body)) {
+    try {
+      return JSON.parse(req.body.toString('utf-8'));
+    } catch {
+      return {};
+    }
+  }
+  if (typeof req.on === 'function' && !req.readableEnded) {
+    try {
+      const chunks = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString('utf-8').trim();
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 function getServiceAccountCredential() {

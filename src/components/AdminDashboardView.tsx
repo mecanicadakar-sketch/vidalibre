@@ -460,7 +460,7 @@ export function AdminDashboardView({
   const refreshIpStatus = useCallback(async () => {
     setLoadingIpStatus(true);
     try {
-      const res = await apiFetch('/api/check-ip.js');
+      const res = await apiFetch('/api/check-ip');
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
         const data = (await res.json()) as IpCheckStatus;
@@ -1086,7 +1086,7 @@ export function AdminDashboardView({
 
     setMgrLoggingIn(true);
     try {
-      const endpoint = loginTabRole === 'admin' ? '/api/auth-admin.js' : '/api/auth-pin.js';
+      const endpoint = loginTabRole === 'admin' ? '/api/auth-admin' : '/api/auth-pin';
       const payload =
         loginTabRole === 'admin'
           ? { username: mgrLoginUser, pin: mgrLoginPass }
@@ -1100,7 +1100,9 @@ export function AdminDashboardView({
 
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
-        setAuthError('El endpoint de autenticación no devolvió JSON válido.');
+        setAuthError(
+          `El endpoint ${endpoint} devolvió una respuesta no válida (HTTP ${res.status}). Verifica que las funciones /api estén desplegadas en Vercel.`
+        );
         return;
       }
 
@@ -1285,7 +1287,7 @@ export function AdminDashboardView({
         await unlockIpSecurityRecordInFirestore(rec.id).catch(() => {});
       }
       const token = await getAuthBearerToken();
-      await apiFetch(`/api/check-ip.js?ipDocId=${encodeURIComponent(rec.id)}`, {
+      await apiFetch(`/api/check-ip?ipDocId=${encodeURIComponent(rec.id)}`, {
         method: 'DELETE',
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       }).catch(() => {});
