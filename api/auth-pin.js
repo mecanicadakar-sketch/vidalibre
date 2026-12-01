@@ -28,7 +28,8 @@ export default async function handler(req, res) {
     }
 
     const body = await readJsonBody(req);
-    const role = body.role === 'personal' ? 'personal' : 'gerente';
+    const requestedRole =
+      body.role === 'cliente' || body.role === 'personal' ? 'cliente' : 'gerente';
     const username = String(body.username || '').trim().replace(/^@+/, '').toLowerCase();
     const pin = String(body.pin || '').trim();
 
@@ -40,17 +41,28 @@ export default async function handler(req, res) {
       });
     }
 
-    const credHash = computePinAccessId(role, username, pin);
+    const primaryCredHash = computePinAccessId(requestedRole, username, pin);
+    const legacyCredHash =
+      requestedRole === 'cliente' ? computePinAccessId('personal', username, pin) : null;
+    let resolvedCredHash = primaryCredHash;
     let matched = null;
 
-    // 1. Try Firebase Admin SDK (only if service account env vars are configured in Vercel)
+    // 1. Try Firebase Admin SDK (if service account env vars are configured in Vercel)
     const adminFull = await getFirebaseAdminFull();
     if (adminFull) {
       try {
-        const pinSnap = await adminFull.db.collection('pinAccess').doc(credHash).get();
+        const pinSnap = await adminFull.db.collection('pinAccess').doc(primaryCredHash).get();
         if (pinSnap.exists) {
           matched = pinSnap.data();
-        } else if (role === 'gerente') {
+        } else if (legacyCredHash) {
+          const legacySnap = await adminFull.db.collection('pinAccess').doc(legacyCredHash).get();
+          if (legacySnap.exists) {
+            matched = legacySnap.data();
+            resolvedCredHash = legacyCredHash;
+          }
+        }
+
+        if (!matched && requestedRole === 'gerente') {
           const mgrQuery = await adminFull.db
             .collection('managers')
             .where('username', '==', username)
@@ -58,7 +70,10 @@ export default async function handler(req, res) {
             .get();
           if (!mgrQuery.empty) {
             const mgr = mgrQuery.docs[0].data();
-            if (mgr?.pinHash && mgr.pinHash === credHash) {
+            if (
+              (mgr?.pinHash && mgr.pinHash === primaryCredHash) ||
+              (mgr?.accessPin && String(mgr.accessPin) === pin)
+            ) {
               matched = {
                 role: 'gerente',
                 username,
@@ -70,6 +85,34 @@ export default async function handler(req, res) {
               };
             }
           }
+        } else if (!matched && requestedRole === 'cliente') {
+          const userQuery = await adminFull.db
+            .collection('usuarios')
+            .where('username', '==', username)
+            .limit(5)
+            .get();
+          for (const docSnap of userQuery.docs) {
+            const u = docSnap.data();
+            if (
+              (u?.role === 'cliente' || u?.role === 'personal') &&
+              u?.accessPin &&
+              String(u.accessPin) === pin
+            ) {
+              matched = {
+                role: 'cliente',
+                username,
+                managerId: u.managerId || null,
+                nombre: u.nombre,
+                empresa: u.empresa || '',
+                ownerEmail: u.email || '',
+                clientCode: u.clientCode || '',
+                whatsappNumber: u.whatsappNumber || '',
+                ruc: u.ruc || '',
+                activa: u.activa !== false && u.licenciaActiva !== false,
+              };
+              break;
+            }
+          }
         }
       } catch {
         matched = null;
@@ -78,7 +121,13 @@ export default async function handler(req, res) {
 
     // 2. Zero-config Starter Tier fallback via keyed single-doc Firestore REST lookup
     if (!matched) {
-      matched = await firestoreRestGetDoc(`pinAccess/${credHash}`);
+      matched = await firestoreRestGetDoc(`pinAccess/${primaryCredHash}`);
+      if (!matched && legacyCredHash) {
+        matched = await firestoreRestGetDoc(`pinAccess/${legacyCredHash}`);
+        if (matched) {
+          resolvedCredHash = legacyCredHash;
+        }
+      }
     }
 
     if (!matched) {
@@ -87,14 +136,14 @@ export default async function handler(req, res) {
       return sendJson(res, nextStatus.bloqueado ? 423 : 401, {
         error: nextStatus.bloqueado
           ? `IP ${ip} bloqueada por 15 minutos tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`
-          : `Usuario o PIN incorrectos para ${role === 'personal' ? 'Personal' : 'Gerente'}. Te quedan ${remaining} intento(s).`,
+          : `Usuario o PIN incorrectos para ${requestedRole === 'cliente' ? 'Cliente' : 'Gerente'}. Te quedan ${remaining} intento(s).`,
         ...nextStatus,
       });
     }
 
     if (matched.activa === false) {
       return sendJson(res, 403, {
-        error: 'Esta licencia/cuenta está pausada. Contacta al Administrador General.',
+        error: 'Esta cuenta está pausada. Contacta al comercio o al Administrador General.',
         ...ipStatus,
       });
     }
@@ -121,11 +170,11 @@ export default async function handler(req, res) {
     }
 
     let firebaseCustomToken = null;
-    const uid = `pin_${role}_${username}`;
+    const uid = `pin_${requestedRole}_${username}`;
     if (adminFull) {
       try {
         firebaseCustomToken = await adminFull.auth.createCustomToken(uid, {
-          role,
+          role: requestedRole,
           managerId: matched.managerId || null,
         });
       } catch {
@@ -133,32 +182,40 @@ export default async function handler(req, res) {
       }
     }
 
-    const mappedRole = role === 'personal' ? 'personal' : 'manager';
+    const mappedRole = requestedRole === 'cliente' ? 'cliente' : 'manager';
     const token = signSessionToken({
       role: mappedRole,
-      staffRole: role,
+      staffRole: requestedRole,
       username,
       uid,
       nombre: matched.nombre || username,
-      empresa: matched.empresa || managerProfile?.companyName || 'Vida Libre',
+      empresa: matched.empresa || managerProfile?.companyName || 'Venta Libre',
       managerId: matched.managerId || undefined,
       email: matched.ownerEmail || `@${username}`,
+      clientCode: matched.clientCode || undefined,
+      customerPhone: matched.whatsappNumber || undefined,
+      ruc: matched.ruc || undefined,
+      credHash: resolvedCredHash,
     });
 
     return sendJson(res, 200, {
       ok: true,
       token,
       role: mappedRole,
-      staffRole: role,
+      staffRole: requestedRole,
       email: matched.ownerEmail || `@${username}`,
       nombre: matched.nombre || username,
-      empresa: matched.empresa || managerProfile?.companyName || 'Vida Libre',
+      empresa: matched.empresa || managerProfile?.companyName || 'Venta Libre',
       managerId: matched.managerId || null,
+      clientCode: matched.clientCode || null,
+      customerPhone: matched.whatsappNumber || null,
+      ruc: matched.ruc || null,
+      credHash: resolvedCredHash,
       manager: managerProfile
         ? {
             id: String(managerProfile.id || matched.managerId),
-            username,
-            ownerEmail: matched.ownerEmail || undefined,
+            username: requestedRole === 'gerente' ? username : undefined,
+            ownerEmail: requestedRole === 'gerente' ? matched.ownerEmail || undefined : undefined,
             managerName: String(managerProfile.managerName || matched.nombre || username),
             companyName: String(managerProfile.companyName || matched.empresa || 'Sucursal'),
             companyRuc: managerProfile.companyRuc || undefined,

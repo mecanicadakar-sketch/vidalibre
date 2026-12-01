@@ -14,7 +14,7 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'Vida Libre Catalogo',
+    title: 'Venta Libre Catalogo',
     body: 'Tienes una nueva actualización en tu catálogo o pedido.',
     url: '/?vista=admin',
     tag: 'vidalibre-notification',

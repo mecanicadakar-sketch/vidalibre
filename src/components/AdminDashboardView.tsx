@@ -25,11 +25,13 @@ import {
   LogOut,
   MessageCircle,
   PackagePlus,
+  Receipt,
   RefreshCw,
   Send,
   Settings,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
   SlidersHorizontal,
   Smartphone,
   Trash2,
@@ -39,15 +41,19 @@ import {
 } from 'lucide-react';
 import type {
   AdminRoleInfo,
+  ClientPortalOrderSummary,
   CurrencyCode,
   CustomerProfile,
   IntegrationsStatus,
   IpSecurityRecord,
   Manager,
   Order,
+  OrderItem,
   OrderStatus,
+  PaymentMethod,
   Product,
   RealtimeNotification,
+  SaleTicket,
   SessionPersistenceMode,
   StoreConfig,
   UsuarioSistemaRecord,
@@ -78,15 +84,18 @@ import {
 } from '../lib/realtime.ts';
 import {
   checkManagerAccessInFirestore,
+  checkoutOrderInCajaFirestore,
   deleteManagerFromFirestore,
   deleteProductFromFirestore,
   deleteUsuarioAndLicencia,
   loadAdminDashboardFromFirestore,
+  loadClientPortalOrdersFromFirestore,
   loadIpSecurityRecordsFromFirestore,
   loadUsuariosFromFirestore,
   resolveFirestoreRoleForUser,
   subscribeToFirestoreOrders,
   syncAllCatalogCollectionsToFirestore,
+  syncClientPortalSnapshotsForClients,
   syncManagerToFirestoreDoc,
   syncOrderToFirestore,
   syncPinAccessRecord,
@@ -105,7 +114,9 @@ import {
   prepareProductImageBlob,
   sanitizeSafeImageUrl,
 } from '../lib/imageUtils.ts';
+import { buildSaleTicketFromOrder, generateTicketNumber } from '../lib/saleTicket.ts';
 import { LoginForm } from './LoginForm.tsx';
+import { PosCashierTicketView } from './PosCashierTicketView.tsx';
 
 interface AdminDashboardViewProps {
   user: User | null;
@@ -162,7 +173,7 @@ const IMAGE_PRESETS = [
   },
 ];
 
-type AdminTab = 'orders' | 'whatsapp' | 'managers' | 'catalog' | 'settings';
+type AdminTab = 'orders' | 'cashier' | 'whatsapp' | 'managers' | 'catalog' | 'settings';
 
 export function AdminDashboardView({
   user,
@@ -216,6 +227,7 @@ export function AdminDashboardView({
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
+  const [cajaOrder, setCajaOrder] = useState<Order | null>(null);
   const orderInspectorRef = useRef<HTMLDivElement>(null);
   const [statusNote, setStatusNote] = useState('');
   const [updatingOrder, setUpdatingOrder] = useState(false);
@@ -249,16 +261,31 @@ export function AdminDashboardView({
   const [shareCatalogModalOpen, setShareCatalogModalOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // IP Security & Personal/Staff Admin Management state
+  // IP Security & Clients Management state (Super Admin + Gerente)
   const [ipRecords, setIpRecords] = useState<IpSecurityRecord[]>([]);
   const [unlockingIpId, setUnlockingIpId] = useState<string | null>(null);
   const [staffUsuarios, setStaffUsuarios] = useState<UsuarioSistemaRecord[]>([]);
+  const [editingClientId, setEditingClientId] = useState<string | null>(null);
   const [staffNameInput, setStaffNameInput] = useState('');
+  const [clientPhoneInput, setClientPhoneInput] = useState('');
+  const [clientRucInput, setClientRucInput] = useState('');
+  const [clientCodeInput, setClientCodeInput] = useState('');
   const [staffEmailInput, setStaffEmailInput] = useState('');
   const [staffUserInput, setStaffUserInput] = useState('');
   const [staffPinInput, setStaffPinInput] = useState('');
-  const [staffEmpresaInput, setStaffEmpresaInput] = useState('Sucursal Central');
+  const [clientManagerIdInput, setClientManagerIdInput] = useState('');
+  const [showClientFormPin, setShowClientFormPin] = useState(false);
+  const [revealedClientPins, setRevealedClientPins] = useState<Record<string, boolean>>({});
+  const [lastSavedClientShare, setLastSavedClientShare] = useState<UsuarioSistemaRecord | null>(
+    null
+  );
   const [savingStaffUser, setSavingStaffUser] = useState(false);
+
+  // Client Portal State (when logged in via CLIENTES tab)
+  const [clientPortalOrders, setClientPortalOrders] = useState<ClientPortalOrderSummary[]>([]);
+  const [loadingClientOrders, setLoadingClientOrders] = useState(false);
+  const [clientOrderSearch, setClientOrderSearch] = useState('');
+  const [clientOrderStatusFilter, setClientOrderStatusFilter] = useState<'all' | OrderStatus>('all');
 
   // Manager Form state (Super Admin CRUD + Manager Self-Service)
   const [editingManagerId, setEditingManagerId] = useState<string | null>(null);
@@ -281,6 +308,7 @@ export function AdminDashboardView({
   const [mgrBankHolder, setMgrBankHolder] = useState('');
   const [mgrActive, setMgrActive] = useState(true);
   const [savingManager, setSavingManager] = useState(false);
+  const [revealedManagerPins, setRevealedManagerPins] = useState<Record<string, boolean>>({});
 
   // New Product Form state
   const [newProdName, setNewProdName] = useState('');
@@ -392,8 +420,127 @@ export function AdminDashboardView({
     return null;
   }, [managerToken, user]);
 
+  const loadClientsDirectory = useCallback(
+    async (currentRole: AdminRoleInfo) => {
+      if (currentRole.role === 'cliente' || currentRole.role === 'personal') {
+        setStaffUsuarios([]);
+        return;
+      }
+      const isAdminRole = currentRole.role === 'super_admin';
+      const byId = new Map<string, UsuarioSistemaRecord>();
+
+      try {
+        const token = await getAuthBearerToken();
+        if (token) {
+          const res = await apiFetch('/api/clients', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const payload = (await res.json()) as {
+              clients?: UsuarioSistemaRecord[];
+              requiresClientSdk?: boolean;
+            };
+            if (Array.isArray(payload.clients)) {
+              for (const row of payload.clients) {
+                if (!row?.id) continue;
+                byId.set(row.id, {
+                  ...row,
+                  role: (row.role as string) === 'personal' ? 'cliente' : row.role,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Fallback to Firestore client SDK below
+      }
+
+      if (user && auth.currentUser?.emailVerified) {
+        const fsRows = await loadUsuariosFromFirestore({
+          isSuperAdmin: isAdminRole,
+          managerUid: user.uid,
+          managerOwnerEmail: user.email || undefined,
+        }).catch(() => [] as UsuarioSistemaRecord[]);
+        for (const row of fsRows) {
+          if (!row?.id) continue;
+          if (
+            !isAdminRole &&
+            currentRole.manager?.id &&
+            row.managerId &&
+            row.managerId !== currentRole.manager.id
+          ) {
+            continue;
+          }
+          byId.set(row.id, {
+            ...row,
+            role: (row.role as string) === 'personal' ? 'cliente' : row.role,
+          });
+        }
+      }
+
+      setStaffUsuarios(
+        Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
+    },
+    [getAuthBearerToken, user]
+  );
+
+  const loadClientPortalOrders = useCallback(
+    async (currentRole: AdminRoleInfo) => {
+      setLoadingClientOrders(true);
+      try {
+        const merged = new Map<string, ClientPortalOrderSummary>();
+        const token = await getAuthBearerToken();
+        if (token) {
+          try {
+            const res = await apiFetch('/api/clients?action=my-orders', {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            const ct = res.headers.get('content-type') || '';
+            if (res.ok && ct.includes('application/json')) {
+              const payload = (await res.json()) as { orders?: ClientPortalOrderSummary[] };
+              if (Array.isArray(payload.orders)) {
+                for (const item of payload.orders) {
+                  if (item?.id) merged.set(item.id, item);
+                }
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        const fsOrders = await loadClientPortalOrdersFromFirestore({
+          credHash: currentRole.credHash,
+          email: user?.email || currentRole.email,
+          userUid: user?.uid,
+          products: productsRef.current,
+          fallbackCurrency: configRef.current.currency,
+        }).catch(() => [] as ClientPortalOrderSummary[]);
+        for (const item of fsOrders) {
+          if (item?.id && !merged.has(item.id)) {
+            merged.set(item.id, item);
+          }
+        }
+
+        setClientPortalOrders(
+          Array.from(merged.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        );
+      } finally {
+        setLoadingClientOrders(false);
+      }
+    },
+    [getAuthBearerToken, user]
+  );
+
   const loadFirestoreDashboard = useCallback(
     async (currentRole: AdminRoleInfo) => {
+      if (currentRole.role === 'cliente' || currentRole.role === 'personal') {
+        await loadClientPortalOrders(currentRole);
+        return;
+      }
+
       const isAdminRole = currentRole.role === 'super_admin';
       const fsData = await loadAdminDashboardFromFirestore({
         isSuperAdmin: isAdminRole,
@@ -401,20 +548,28 @@ export function AdminDashboardView({
         fallbackConfig: configRef.current,
         fallbackProducts: productsRef.current,
       });
+
+      const resolvedManagers =
+        !isAdminRole && fsData.managers.length === 0 && currentRole.manager
+          ? [currentRole.manager]
+          : fsData.managers;
+
       setCustomers(fsData.customers);
       onSyncDashboardData({
         orders: fsData.orders,
         products: fsData.products,
         config: fsData.config,
-        managers: fsData.managers,
+        managers: resolvedManagers,
         whatsappLogs: [],
         notifications: [],
       });
+
+      await loadClientsDirectory(currentRole).catch(() => {});
+
       if (isAdminRole && user && auth.currentUser?.emailVerified) {
-        void Promise.all([
-          loadUsuariosFromFirestore().then((rows) => setStaffUsuarios(rows)),
-          loadIpSecurityRecordsFromFirestore().then((rows) => setIpRecords(rows)),
-        ]).catch(() => {});
+        void loadIpSecurityRecordsFromFirestore()
+          .then((rows) => setIpRecords(rows))
+          .catch(() => {});
       }
       if (
         user &&
@@ -429,7 +584,7 @@ export function AdminDashboardView({
           adminUid: user.uid,
           config: fsData.config,
           products: fsData.products,
-          managers: fsData.managers,
+          managers: resolvedManagers,
           orders: fsData.orders,
           customers: fsData.customers,
         })
@@ -439,7 +594,7 @@ export function AdminDashboardView({
           });
       }
     },
-    [user, onSyncDashboardData]
+    [user, onSyncDashboardData, loadClientsDirectory, loadClientPortalOrders]
   );
 
   const fetchAdminDashboard = useCallback(async () => {
@@ -488,16 +643,16 @@ export function AdminDashboardView({
           });
           const needsServerHydration =
             fsSnapshot.managers.some(
-              (fm) => !data.managers.some((sm) => sm.id === fm.id)
+              (fm) => Boolean(fm?.id) && !data.managers.some((sm) => sm?.id === fm.id)
             ) ||
             fsSnapshot.products.some(
-              (fp) => !data.products.some((sp) => sp.id === fp.id)
+              (fp) => Boolean(fp?.id) && !data.products.some((sp) => sp?.id === fp.id)
             ) ||
             fsSnapshot.orders.some(
-              (fo) => !data.orders.some((so) => so.id === fo.id)
+              (fo) => Boolean(fo?.id) && !data.orders.some((so) => so?.id === fo.id)
             ) ||
             fsSnapshot.customers.some(
-              (fc) => !(data.customers || []).some((sc) => sc.clientCode === fc.clientCode)
+              (fc) => Boolean(fc?.clientCode) && !(data.customers || []).some((sc) => sc?.clientCode === fc.clientCode)
             );
 
           if (needsServerHydration) {
@@ -558,10 +713,21 @@ export function AdminDashboardView({
         orders: data.orders,
         products: data.products,
         config: data.config,
-        managers: data.managers,
+        managers:
+          data.role === 'manager' && data.managers.length === 0 && data.manager
+            ? [data.manager]
+            : data.managers,
         whatsappLogs: data.whatsappLogs,
         notifications: data.notifications,
       });
+      void loadClientsDirectory({
+        role: data.role,
+        email:
+          user?.email ||
+          data.manager?.ownerEmail ||
+          (data.manager?.username ? `@${data.manager.username}` : 'Gerente'),
+        manager: data.manager,
+      }).catch(() => {});
     } catch {
       if (user && roleInfoRef.current) {
         setApiUnavailable(true);
@@ -572,6 +738,7 @@ export function AdminDashboardView({
     getAuthBearerToken,
     user,
     loadFirestoreDashboard,
+    loadClientsDirectory,
     onSyncDashboardData,
     populateManagerForm,
   ]);
@@ -587,9 +754,13 @@ export function AdminDashboardView({
   const onMergeRealtimeOrdersRef = useRef(onMergeRealtimeOrders);
   onMergeRealtimeOrdersRef.current = onMergeRealtimeOrders;
 
+  const loadClientPortalOrdersRef = useRef(loadClientPortalOrders);
+  loadClientPortalOrdersRef.current = loadClientPortalOrders;
+
   // Real-time Firestore orders listener (works on static hosting & cross-device WhatsApp orders)
   useEffect(() => {
     if (!user || !roleInfo) return;
+    if (roleInfo.role === 'cliente' || roleInfo.role === 'personal') return;
     const isAdminUser = roleInfo.role === 'super_admin';
     const unsubscribe = subscribeToFirestoreOrders({
       isSuperAdmin: isAdminUser,
@@ -622,9 +793,13 @@ export function AdminDashboardView({
         parsed &&
         (parsed.role === 'super_admin' ||
           parsed.role === 'manager' ||
+          parsed.role === 'cliente' ||
           parsed.role === 'personal')
       ) {
-        return parsed;
+        return {
+          ...parsed,
+          role: parsed.role === 'personal' ? 'cliente' : parsed.role,
+        };
       }
     } catch {
       // Ignore invalid stored metadata
@@ -682,6 +857,16 @@ export function AdminDashboardView({
       setRoleDeniedReason(null);
       setRoleDeniedDetail(null);
       try {
+        if (managerToken && managerToken.startsWith('vl_')) {
+          const storedMeta = readStoredStaffMeta();
+          if (storedMeta && (storedMeta.role === 'cliente' || storedMeta.role === 'personal')) {
+            setAuthError(null);
+            setRoleInfo({ ...storedMeta, role: 'cliente' });
+            await loadClientPortalOrdersRef.current({ ...storedMeta, role: 'cliente' });
+            return;
+          }
+        }
+
         const idToken = managerToken
           ? managerToken
           : user
@@ -698,6 +883,15 @@ export function AdminDashboardView({
         const contentType = res.headers.get('content-type') || '';
         if (!res.ok || !contentType.includes('application/json')) {
           if (res.status === 401 || res.status === 403) {
+            if (managerToken && managerToken.startsWith('vl_')) {
+              const storedMeta = readStoredStaffMeta();
+              if (storedMeta && (storedMeta.role === 'cliente' || storedMeta.role === 'personal')) {
+                setAuthError(null);
+                setRoleInfo({ ...storedMeta, role: 'cliente' });
+                await loadClientPortalOrdersRef.current({ ...storedMeta, role: 'cliente' });
+                return;
+              }
+            }
             if (user && !managerToken) {
               const fsRole = await resolveViaFirestore();
               if (cancelled) return;
@@ -825,8 +1019,8 @@ export function AdminDashboardView({
 
   // Keep selectedOrder synced with live WebSocket updates
   useEffect(() => {
-    if (!selectedOrder) return;
-    const updated = liveOrders.find((o) => o.id === selectedOrder.id);
+    if (!selectedOrder?.id) return;
+    const updated = liveOrders.find((o) => o?.id === selectedOrder.id);
     if (updated) {
       setSelectedOrder(updated);
     }
@@ -834,22 +1028,24 @@ export function AdminDashboardView({
 
   const isSuperAdmin = roleInfo?.role === 'super_admin';
   const isManager = roleInfo?.role === 'manager';
-  const isPersonal = roleInfo?.role === 'personal';
+  const isCliente = roleInfo?.role === 'cliente' || roleInfo?.role === 'personal';
 
   useEffect(() => {
     if (roleInfo?.role === 'manager' && (activeTab === 'catalog' || activeTab === 'settings')) {
       setActiveTab('orders');
     }
     if (
-      roleInfo?.role === 'personal' &&
-      (activeTab === 'catalog' || activeTab === 'settings' || activeTab === 'managers')
+      (roleInfo?.role === 'cliente' || roleInfo?.role === 'personal') &&
+      activeTab !== 'orders'
     ) {
       setActiveTab('orders');
     }
   }, [roleInfo, activeTab]);
 
   useEffect(() => {
-    onActiveStaffManagerChange?.(roleInfo?.role === 'manager' ? roleInfo.manager : null);
+    onActiveStaffManagerChange?.(
+      roleInfo?.role === 'manager' || roleInfo?.role === 'cliente' ? roleInfo.manager : null
+    );
   }, [roleInfo, onActiveStaffManagerChange]);
 
   const loadWhatsAppCloudStatus = useCallback(async () => {
@@ -881,7 +1077,9 @@ export function AdminDashboardView({
   const refreshManagersFirebaseAccess = useCallback(async () => {
     if (!user || !isSuperAdmin || managers.length === 0) return;
     const entries = await Promise.all(
-      managers.map(async (m) => [m.id, await checkManagerAccessInFirestore(m.ownerEmail)] as const)
+      managers
+        .filter((m) => Boolean(m?.id))
+        .map(async (m) => [m.id, await checkManagerAccessInFirestore(m.ownerEmail)] as const)
     );
     setManagerAccessMap(Object.fromEntries(entries));
   }, [user, isSuperAdmin, managers]);
@@ -919,102 +1117,370 @@ export function AdminDashboardView({
     }
   }
 
-  async function handleSavePersonalUser(e: React.FormEvent) {
+  function populateClientForm(client: UsuarioSistemaRecord | null, preserveShare = false) {
+    if (!preserveShare) {
+      setLastSavedClientShare(null);
+    }
+    if (!client) {
+      setEditingClientId(null);
+      setStaffNameInput('');
+      setClientPhoneInput('');
+      setClientRucInput('');
+      setClientCodeInput('');
+      setStaffEmailInput('');
+      setStaffUserInput('');
+      setStaffPinInput('');
+      setClientManagerIdInput('');
+      setShowClientFormPin(false);
+      return;
+    }
+    setEditingClientId(client.id);
+    setStaffNameInput(client.nombre || '');
+    setClientPhoneInput(client.whatsappNumber || '');
+    setClientRucInput(client.ruc || '');
+    setClientCodeInput(client.clientCode || '');
+    setStaffEmailInput(client.email || '');
+    setStaffUserInput(client.username || '');
+    setStaffPinInput(client.accessPin || '');
+    setClientManagerIdInput(client.managerId || '');
+    setShowClientFormPin(false);
+  }
+
+  function handleGenerateSuggestedClientPin() {
+    const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(8);
+    window.crypto.getRandomValues(bytes);
+    let generated = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      generated += alphabet[bytes[i] % alphabet.length];
+    }
+    setStaffPinInput(generated);
+    setShowClientFormPin(true);
+  }
+
+  function handleGenerateClientCode() {
+    const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const bytes = new Uint8Array(6);
+    window.crypto.getRandomValues(bytes);
+    let suffix = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      suffix += chars[bytes[i] % chars.length];
+    }
+    setClientCodeInput(`CLI-${suffix}`);
+  }
+
+  async function handleSaveClientUser(e: React.FormEvent) {
     e.preventDefault();
-    if (!isSuperAdmin) return;
+    if (!isSuperAdmin && !isManager) return;
     const cleanName = staffNameInput.trim();
+    const cleanPhone = clientPhoneInput.trim();
+    const cleanRuc = clientRucInput.trim();
+    const cleanCode = clientCodeInput.trim().toUpperCase();
     const cleanEmail = staffEmailInput.trim().toLowerCase();
     const cleanUser = staffUserInput.trim().replace(/^@+/, '').toLowerCase();
     const cleanPin = staffPinInput.trim();
 
     if (cleanName.length < 2) {
-      setActionBanner('Ingresa el nombre del Personal / Staff.');
+      setActionBanner('Ingresa el nombre completo del cliente.');
       return;
     }
     if (!cleanEmail && !cleanUser) {
-      setActionBanner('Ingresa al menos un correo Google o un Usuario + PIN para el Personal.');
+      setActionBanner('Asigna un Usuario y Contraseña / PIN (o un correo Google) para el cliente.');
+      return;
+    }
+    if (cleanUser && !/^[a-z0-9._-]{3,40}$/.test(cleanUser)) {
+      setActionBanner(
+        'El usuario del cliente debe tener entre 3 y 40 caracteres (letras minúsculas, números, punto o guion).'
+      );
       return;
     }
     if (cleanUser && cleanPin.length < 4) {
-      setActionBanner('El PIN / clave del Personal debe tener al menos 4 caracteres.');
+      setActionBanner('La contraseña o PIN del cliente debe tener al menos 4 caracteres.');
       return;
     }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setActionBanner('El correo electrónico del cliente no tiene un formato válido.');
+      return;
+    }
+
+    const targetManagerId = isManager
+      ? roleInfo?.manager?.id || undefined
+      : clientManagerIdInput.trim() || undefined;
+    const targetManager = targetManagerId
+      ? managers.find((m) => m.id === targetManagerId) || roleInfo?.manager || null
+      : null;
+    const empresa = targetManager?.companyName || roleInfo?.manager?.companyName || config.storeName;
 
     setSavingStaffUser(true);
     setActionBanner(null);
     try {
-      const userId = `usr_${crypto.randomUUID().slice(0, 8)}`;
-      const empresa = staffEmpresaInput.trim() || config.storeName;
-      await syncUsuarioAndLicencia({
+      const userId = editingClientId || `cli_${crypto.randomUUID().slice(0, 8)}`;
+      const existingClient = editingClientId
+        ? staffUsuarios.find((u) => u.id === editingClientId)
+        : undefined;
+      let savedViaApi = false;
+      let serverRequiresGoogle = false;
+
+      const token = await getAuthBearerToken();
+      if (!apiUnavailable && token) {
+        try {
+          const res = await apiFetch('/api/clients', {
+            method: editingClientId ? 'PUT' : 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              id: userId,
+              nombre: cleanName,
+              username: cleanUser || undefined,
+              pin: cleanPin || undefined,
+              email: cleanEmail || undefined,
+              whatsappNumber: cleanPhone || undefined,
+              ruc: cleanRuc || undefined,
+              clientCode: cleanCode || undefined,
+              managerId: targetManagerId,
+              empresa,
+              activa: existingClient?.activa ?? true,
+            }),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              ok?: boolean;
+              error?: string;
+              requiresGoogleSession?: boolean;
+            };
+            if (res.ok && data.ok) {
+              savedViaApi = true;
+            } else if (data.requiresGoogleSession) {
+              serverRequiresGoogle = true;
+            } else if (!res.ok) {
+              setActionBanner(data.error || 'No se pudo guardar el cliente.');
+              return;
+            }
+          }
+        } catch {
+          // Continue to Firestore direct client SDK sync if signed in via Google
+        }
+      }
+
+      const canWriteFirestore = Boolean(user && auth.currentUser?.emailVerified);
+      if (!savedViaApi && !canWriteFirestore) {
+        setActionBanner(
+          serverRequiresGoogle || isManager
+            ? 'Para crear clientes directamente en Firestore sin servidor Node, inicia sesión con tu correo Google autorizado en la solapa GERENTES.'
+            : 'Inicia sesión con Google Admin para crear o editar clientes en Firestore.'
+        );
+        return;
+      }
+
+      const effectivePin = cleanPin || existingClient?.accessPin || '';
+      const savedClientShareRecord: UsuarioSistemaRecord = {
         id: userId,
-        role: 'personal',
+        role: 'cliente',
         username: cleanUser || undefined,
+        accessPin: effectivePin || undefined,
         email: cleanEmail || undefined,
         nombre: cleanName,
         empresa,
-        activa: true,
-      });
-      if (cleanUser && cleanPin.length >= 4) {
-        await syncPinAccessRecord({
-          role: 'personal',
-          username: cleanUser,
-          pin: cleanPin,
+        whatsappNumber: cleanPhone || undefined,
+        ruc: cleanRuc || undefined,
+        clientCode: cleanCode || undefined,
+        managerId: targetManagerId,
+        managerUid: isManager ? user?.uid : targetManager?.managerUid || user?.uid,
+        managerOwnerEmail: isManager
+          ? user?.email || undefined
+          : targetManager?.ownerEmail || user?.email || undefined,
+        activa: existingClient?.activa ?? true,
+        licenciaActiva: existingClient?.activa ?? true,
+        createdAt: existingClient?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (canWriteFirestore) {
+        await syncUsuarioAndLicencia({
+          id: userId,
+          role: 'cliente',
+          username: cleanUser || undefined,
+          accessPin: effectivePin || undefined,
+          email: cleanEmail || undefined,
           nombre: cleanName,
           empresa,
-          ownerEmail: cleanEmail || undefined,
-          activa: true,
+          whatsappNumber: cleanPhone || undefined,
+          ruc: cleanRuc || undefined,
+          clientCode: cleanCode || undefined,
+          managerId: targetManagerId,
+          managerUid:
+            isManager
+              ? user!.uid
+              : targetManager?.managerUid || existingClient?.managerUid || user!.uid,
+          managerOwnerEmail:
+            isManager
+              ? user!.email || undefined
+              : targetManager?.ownerEmail || existingClient?.managerOwnerEmail || user!.email || undefined,
+          activa: existingClient?.activa ?? true,
         });
+
+        if (cleanUser && effectivePin.length >= 4) {
+          await syncPinAccessRecord({
+            role: 'cliente',
+            username: cleanUser,
+            pin: effectivePin,
+            nombre: cleanName,
+            empresa,
+            managerId: targetManagerId,
+            ownerEmail: cleanEmail || undefined,
+            clientCode: cleanCode || undefined,
+            whatsappNumber: cleanPhone || undefined,
+            ruc: cleanRuc || undefined,
+            activa: existingClient?.activa ?? true,
+          });
+        }
+
+        await syncClientPortalSnapshotsForClients({
+          clients: [savedClientShareRecord],
+          orders: liveOrders,
+          managerUid: savedClientShareRecord.managerUid,
+          managerOwnerEmail: savedClientShareRecord.managerOwnerEmail,
+        }).catch(() => {});
       }
-      const updated = await loadUsuariosFromFirestore();
-      setStaffUsuarios(updated);
-      setStaffNameInput('');
-      setStaffEmailInput('');
-      setStaffUserInput('');
-      setStaffPinInput('');
+
+      if (roleInfo) {
+        await loadClientsDirectory(roleInfo);
+      }
+      setLastSavedClientShare(savedClientShareRecord);
+      populateClientForm(null, true);
       setActionBanner(
-        `Personal "${cleanName}" habilitado en Firestore (${cleanEmail ? `Google: ${cleanEmail}` : `@${cleanUser}`}).`
+        `Cliente "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}${cleanCode ? ` · ${cleanCode}` : ''}. Ya puedes enviarle sus datos por WhatsApp o compartirle el Panel Cliente.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       setActionBanner(
         msg.includes('Missing or insufficient permissions')
-          ? 'Inicia sesión con Google Admin para crear usuarios/licencias en Firestore.'
-          : 'No se pudo guardar el usuario de Personal.'
+          ? 'Firestore rechazó el guardado del cliente. Asegúrate de haber iniciado sesión con tu correo Google autorizado.'
+          : 'No se pudo guardar el cliente.'
       );
     } finally {
       setSavingStaffUser(false);
     }
   }
 
-  async function handleTogglePersonalUser(u: UsuarioSistemaRecord) {
-    if (!isSuperAdmin) return;
+  async function handleToggleClientUser(u: UsuarioSistemaRecord) {
+    if (!isSuperAdmin && !isManager) return;
+    const nextActive = !u.activa;
     try {
-      await syncUsuarioAndLicencia({
-        id: u.id,
-        role: u.role,
-        username: u.username,
-        email: u.email,
-        nombre: u.nombre,
-        empresa: u.empresa,
-        whatsappNumber: u.whatsappNumber,
-        managerId: u.managerId,
-        activa: !u.activa,
-      });
-      setStaffUsuarios(await loadUsuariosFromFirestore());
-      setActionBanner(`Licencia de ${u.nombre} ${!u.activa ? 'activada' : 'pausada'}.`);
+      let toggledViaApi = false;
+      const token = await getAuthBearerToken();
+      if (!apiUnavailable && token) {
+        try {
+          const res = await apiFetch('/api/clients', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              id: u.id,
+              nombre: u.nombre,
+              username: u.username,
+              pin: u.accessPin,
+              email: u.email,
+              whatsappNumber: u.whatsappNumber,
+              ruc: u.ruc,
+              clientCode: u.clientCode,
+              managerId: u.managerId,
+              empresa: u.empresa,
+              activa: nextActive,
+            }),
+          });
+          if (res.ok) toggledViaApi = true;
+        } catch {
+          // Fallback below
+        }
+      }
+
+      if (user && auth.currentUser?.emailVerified) {
+        await syncUsuarioAndLicencia({
+          id: u.id,
+          role: 'cliente',
+          username: u.username,
+          accessPin: u.accessPin,
+          email: u.email,
+          nombre: u.nombre,
+          empresa: u.empresa,
+          whatsappNumber: u.whatsappNumber,
+          ruc: u.ruc,
+          clientCode: u.clientCode,
+          managerId: u.managerId,
+          managerUid: u.managerUid || user.uid,
+          managerOwnerEmail: u.managerOwnerEmail || user.email || undefined,
+          activa: nextActive,
+        });
+        if (u.username && u.accessPin && u.accessPin.length >= 4) {
+          await syncPinAccessRecord({
+            role: 'cliente',
+            username: u.username,
+            pin: u.accessPin,
+            nombre: u.nombre,
+            empresa: u.empresa,
+            managerId: u.managerId,
+            ownerEmail: u.email,
+            clientCode: u.clientCode,
+            whatsappNumber: u.whatsappNumber,
+            ruc: u.ruc,
+            activa: nextActive,
+          });
+        }
+      } else if (!toggledViaApi) {
+        setActionBanner('Inicia sesión con Google para cambiar el estado de clientes en Firestore.');
+        return;
+      }
+
+      if (roleInfo) {
+        await loadClientsDirectory(roleInfo);
+      }
+      setActionBanner(`Acceso de ${u.nombre} ${nextActive ? 'activado' : 'pausado'}.`);
     } catch {
-      setActionBanner('No se pudo actualizar la licencia.');
+      setActionBanner('No se pudo actualizar el acceso del cliente.');
     }
   }
 
-  async function handleDeletePersonalUser(u: UsuarioSistemaRecord) {
-    if (!isSuperAdmin) return;
+  async function handleDeleteClientUser(u: UsuarioSistemaRecord) {
+    if (!isSuperAdmin && !isManager) return;
     try {
-      await deleteUsuarioAndLicencia(u.id, u.email);
+      let deletedViaApi = false;
+      const token = await getAuthBearerToken();
+      if (!apiUnavailable && token) {
+        try {
+          const res = await apiFetch(`/api/clients?id=${encodeURIComponent(u.id)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) deletedViaApi = true;
+        } catch {
+          // Fallback below
+        }
+      }
+
+      if (user && auth.currentUser?.emailVerified) {
+        await deleteUsuarioAndLicencia(u.id, u.email, {
+          role: u.role,
+          username: u.username,
+          accessPin: u.accessPin,
+        });
+      } else if (!deletedViaApi) {
+        setActionBanner('Inicia sesión con Google para eliminar clientes en Firestore.');
+        return;
+      }
+
+      if (editingClientId === u.id) {
+        populateClientForm(null);
+      }
       setStaffUsuarios((prev) => prev.filter((item) => item.id !== u.id));
-      setActionBanner(`Acceso de ${u.nombre} eliminado.`);
+      setActionBanner(`Cliente ${u.nombre} eliminado.`);
     } catch {
-      setActionBanner('No se pudo eliminar el usuario.');
+      setActionBanner('No se pudo eliminar el cliente.');
     }
   }
 
@@ -1252,8 +1718,21 @@ export function AdminDashboardView({
           }
           setSelectedOrder(data.order);
           setStatusNote('');
-          if (user && auth.currentUser?.uid === user.uid && isSuperAdmin) {
-            void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+          if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
+            if (isSuperAdmin) {
+              void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+            }
+            if (staffUsuarios.length > 0) {
+              const updatedOrdersList = liveOrders.map((o) =>
+                o?.id === data.order!.id ? data.order! : o
+              );
+              void syncClientPortalSnapshotsForClients({
+                clients: staffUsuarios,
+                orders: updatedOrdersList,
+                managerUid: user.uid,
+                managerOwnerEmail: user.email || undefined,
+              }).catch(() => {});
+            }
           }
           setActionBanner(
             `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
@@ -1268,6 +1747,17 @@ export function AdminDashboardView({
         const updatedOrder = await updateOrderStatusInFirestore(order, nextStatus);
         setSelectedOrder(updatedOrder);
         setStatusNote('');
+        if (staffUsuarios.length > 0) {
+          const updatedOrdersList = liveOrders.map((o) =>
+            o?.id === updatedOrder.id ? updatedOrder : o
+          );
+          void syncClientPortalSnapshotsForClients({
+            clients: staffUsuarios,
+            orders: updatedOrdersList,
+            managerUid: user.uid,
+            managerOwnerEmail: user.email || undefined,
+          }).catch(() => {});
+        }
         setActionBanner(
           `Pedido ${updatedOrder.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label} en Firestore.`
         );
@@ -1279,6 +1769,218 @@ export function AdminDashboardView({
       setActionBanner('Error al actualizar el estado del pedido.');
     } finally {
       setUpdatingOrder(false);
+    }
+  }
+
+  function handleLoadOrderInCaja(order: Order) {
+    setCajaOrder(order);
+    setActiveTab('cashier');
+  }
+
+  async function handleConfirmCajaCheckout(params: {
+    order: Order;
+    items: OrderItem[];
+    customerName: string;
+    customerPhone: string;
+    ruc: string;
+    shippingAddress: string;
+    paymentMethod: PaymentMethod;
+    discountCents: number;
+    cashReceivedCents?: number;
+    note?: string;
+    notifyWhatsapp: boolean;
+  }): Promise<{ order: Order; ticket: SaleTicket; whatsappUrl?: string } | null> {
+    const {
+      order,
+      items,
+      customerName,
+      customerPhone,
+      ruc,
+      shippingAddress,
+      paymentMethod,
+      discountCents,
+      cashReceivedCents,
+      note,
+      notifyWhatsapp,
+    } = params;
+    const idToken = await getAuthBearerToken();
+    setActionBanner(null);
+
+    try {
+      if (!apiUnavailable && idToken) {
+        const res = await apiFetch(`/api/admin/orders/${order.id}/pos-checkout`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            items: items.map((it) => ({ productId: it.productId, quantity: it.quantity })),
+            customerName,
+            customerPhone,
+            ruc,
+            shippingAddress,
+            paymentMethod,
+            discountCents,
+            cashReceivedCents,
+            note,
+            notifyWhatsapp,
+          }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            order?: Order;
+            ticket?: SaleTicket;
+            whatsappUrl?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.order || !data.ticket) {
+            setActionBanner(data.error || 'Error al registrar el cobro en Caja.');
+            return null;
+          }
+          setSelectedOrder(data.order);
+          setCajaOrder(data.order);
+          const nextOrdersList = liveOrders.map((o) =>
+            o?.id === data.order!.id ? data.order! : o
+          );
+          onSyncDashboardData({
+            orders: nextOrdersList,
+            products,
+            config,
+            managers,
+            whatsappLogs: liveLogs,
+            notifications: liveNotifications,
+          });
+          if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
+            void checkoutOrderInCajaFirestore(data.order, user.uid).catch(() => {});
+            if (staffUsuarios.length > 0) {
+              void syncClientPortalSnapshotsForClients({
+                clients: staffUsuarios,
+                orders: nextOrdersList,
+                managerUid: user.uid,
+                managerOwnerEmail: user.email || undefined,
+              }).catch(() => {});
+            }
+          }
+          setActionBanner(
+            `Ticket ${data.ticket.ticketNumber} emitido para ${data.order.customerName} (${formatMoney(data.ticket.totalCents, data.ticket.currency)}). Ya puedes reenviarlo por WhatsApp o imprimirlo.`
+          );
+          await fetchAdminDashboard();
+          return {
+            order: data.order,
+            ticket: data.ticket,
+            whatsappUrl: data.whatsappUrl,
+          };
+        }
+        setApiUnavailable(true);
+      }
+
+      // Serverless / Firestore-direct POS checkout fallback
+      const subtotalCents = items.reduce(
+        (sum, it) => sum + Math.max(0, it.unitPriceCents * it.quantity),
+        0
+      );
+      const safeDiscount = Math.max(0, Math.min(subtotalCents, Math.round(discountCents)));
+      const totalCents = Math.max(0, subtotalCents - safeDiscount);
+      const changeCents =
+        paymentMethod === 'cash_on_delivery' &&
+        typeof cashReceivedCents === 'number' &&
+        cashReceivedCents >= totalCents
+          ? cashReceivedCents - totalCents
+          : 0;
+      const ticketNumber = order.ticketNumber || generateTicketNumber(order.orderCode);
+      const now = new Date().toISOString();
+      const orderMgr =
+        (order.managerId && managers.find((m) => m?.id === order.managerId)) || effectiveManager;
+
+      const updatedLocalOrder: Order = {
+        ...order,
+        customerName,
+        customerPhone,
+        ruc: ruc || undefined,
+        shippingAddress,
+        notes: note || order.notes,
+        items: items.map((it) => ({
+          ...it,
+          lineTotalCents: it.unitPriceCents * it.quantity,
+        })),
+        totalCents,
+        paymentMethod,
+        paymentStatus: 'paid',
+        status:
+          order.status === 'delivered' || order.status === 'shipped'
+            ? order.status
+            : 'paid',
+        ticketNumber,
+        discountCents: safeDiscount,
+        ...(typeof cashReceivedCents === 'number' ? { cashReceivedCents } : {}),
+        changeCents,
+        updatedAt: now,
+        timeline: [
+          ...order.timeline,
+          {
+            status:
+              order.status === 'delivered' || order.status === 'shipped'
+                ? order.status
+                : 'paid',
+            label: `Cobrado en Caja · ${ticketNumber}`,
+            timestamp: now,
+            note: note || `Ticket ${ticketNumber} emitido`,
+          },
+        ],
+      };
+
+      const builtTicket = buildSaleTicketFromOrder({
+        order: updatedLocalOrder,
+        config,
+        manager: orderMgr,
+        cashierName: roleInfo?.email || orderMgr?.managerName,
+        ticketNumber,
+        discountCents: safeDiscount,
+        cashReceivedCents,
+        note,
+      });
+      updatedLocalOrder.saleTicket = builtTicket;
+
+      let persistedOrder = updatedLocalOrder;
+      if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
+        persistedOrder = await checkoutOrderInCajaFirestore(updatedLocalOrder, user.uid);
+        persistedOrder.saleTicket = builtTicket;
+      }
+
+      setSelectedOrder(persistedOrder);
+      setCajaOrder(persistedOrder);
+      const nextOrdersList = liveOrders.map((o) =>
+        o?.id === persistedOrder.id ? persistedOrder : o
+      );
+      onSyncDashboardData({
+        orders: nextOrdersList,
+        products,
+        config,
+        managers,
+        whatsappLogs: liveLogs,
+        notifications: liveNotifications,
+      });
+      if (user && auth.currentUser?.uid === user.uid && staffUsuarios.length > 0) {
+        void syncClientPortalSnapshotsForClients({
+          clients: staffUsuarios,
+          orders: nextOrdersList,
+          managerUid: user.uid,
+          managerOwnerEmail: user.email || undefined,
+        }).catch(() => {});
+      }
+      setActionBanner(
+        `Cobro confirmado en Caja · Ticket ${builtTicket.ticketNumber} listo para imprimir o reenviar por WhatsApp.`
+      );
+      return {
+        order: persistedOrder,
+        ticket: builtTicket,
+        whatsappUrl: builtTicket.whatsappUrl,
+      };
+    } catch {
+      setActionBanner('No se pudo completar el cobro en Caja. Intenta nuevamente.');
+      return null;
     }
   }
 
@@ -1428,7 +2130,7 @@ export function AdminDashboardView({
   }
 
   async function syncManagerToFirestore(mgr: Manager, _isNew: boolean) {
-    if (!user) return;
+    if (!user || !mgr?.id) return;
     if (isSuperAdmin) {
       await syncManagerToFirestoreDoc(mgr);
       return;
@@ -1519,11 +2221,42 @@ export function AdminDashboardView({
             return;
           }
 
+          const cleanPin = mgrPassword.trim();
+          const managerWithPin: Manager = {
+            ...data.manager,
+            accessPin: cleanPin.length >= 4 ? cleanPin : data.manager.accessPin,
+          };
+
           if (user) {
-            await syncManagerToFirestore(data.manager, !isEditing);
+            await syncManagerToFirestore(managerWithPin, !isEditing);
+            if (isSuperAdmin) {
+              await syncUsuarioAndLicencia({
+                id: managerWithPin.id,
+                role: 'gerente',
+                username: managerWithPin.username,
+                email: managerWithPin.ownerEmail,
+                nombre: managerWithPin.managerName,
+                empresa: managerWithPin.companyName,
+                whatsappNumber: managerWithPin.whatsappNumber,
+                managerId: managerWithPin.id,
+                activa: managerWithPin.active,
+              }).catch(() => {});
+              if (managerWithPin.username && managerWithPin.accessPin) {
+                await syncPinAccessRecord({
+                  role: 'gerente',
+                  username: managerWithPin.username,
+                  pin: managerWithPin.accessPin,
+                  nombre: managerWithPin.managerName,
+                  empresa: managerWithPin.companyName,
+                  managerId: managerWithPin.id,
+                  ownerEmail: managerWithPin.ownerEmail,
+                  activa: managerWithPin.active,
+                }).catch(() => {});
+              }
+            }
           }
 
-          const saved = data.manager;
+          const saved = managerWithPin;
           if (isSuperAdmin) {
             populateManagerForm(null);
           } else {
@@ -1573,7 +2306,12 @@ export function AdminDashboardView({
       const savedManager: Manager = {
         id: targetId || `mgr_${crypto.randomUUID().slice(0, 8)}`,
         username: isSuperAdmin ? cleanUsername || undefined : existingMgr?.username,
-        hasPassword: Boolean(cleanPin.length >= 4 || existingMgr?.hasPassword),
+        hasPassword: Boolean(cleanPin.length >= 4 || existingMgr?.hasPassword || existingMgr?.accessPin),
+        accessPin: isSuperAdmin
+          ? cleanPin.length >= 4
+            ? cleanPin.slice(0, 64)
+            : existingMgr?.accessPin
+          : existingMgr?.accessPin,
         ownerEmail: isSuperAdmin ? cleanOwnerEmail || undefined : existingMgr?.ownerEmail,
         managerName: mgrName.trim(),
         companyName: mgrCompany.trim(),
@@ -2218,6 +2956,54 @@ export function AdminDashboardView({
     return `${window.location.origin}/?catalogo=1&solo=1&gerente=${encodeURIComponent(managerId)}`;
   }
 
+  function buildManagerClientPortalUrl(managerId?: string): string {
+    const params = new URLSearchParams({ vista: 'cliente', solo: '1' });
+    if (managerId && managerId.trim()) {
+      params.set('gerente', managerId.trim());
+    }
+    return `${window.location.origin}/?${params.toString()}`;
+  }
+
+  function buildClientWhatsappShareData(client: {
+    nombre?: string;
+    username?: string;
+    accessPin?: string;
+    whatsappNumber?: string;
+    clientCode?: string;
+    email?: string;
+    empresa?: string;
+    managerId?: string;
+  }): { panelUrl: string; message: string; whatsappUrl: string } {
+    const cleanUser = (client.username || '').trim().replace(/^@+/, '').toLowerCase();
+    const cleanCode = (client.clientCode || '').trim().toUpperCase();
+    const cleanManagerId = (client.managerId || '').trim();
+    const params = new URLSearchParams({ vista: 'cliente', solo: '1' });
+    if (cleanUser) params.set('u', cleanUser);
+    if (cleanCode && !cleanUser) params.set('cliente', cleanCode);
+    if (cleanManagerId) params.set('gerente', cleanManagerId);
+
+    const panelUrl = `${window.location.origin}/?${params.toString()}`;
+    const companyLabel = client.empresa || config.storeName;
+    const lines = [
+      `Hola${client.nombre ? ` ${client.nombre.trim()}` : ''}, ya tienes habilitado tu acceso al *Panel Cliente* de *${companyLabel}* para verificar tus pedidos realizados:`,
+      '',
+      `Link de acceso al Panel Cliente: ${panelUrl}`,
+      ...(cleanUser ? [`Usuario: ${cleanUser}`] : []),
+      ...(client.accessPin ? [`Contraseña / PIN: ${client.accessPin}`] : []),
+      ...(cleanCode ? [`N° de Cliente: ${cleanCode}`] : []),
+      ...(client.email ? [`Correo Google: ${client.email}`] : []),
+      '',
+      'Ingresa al enlace y coloca tu usuario y contraseña en Panel Cliente para consultar tus compras y estados.',
+    ];
+    const message = lines.join('\n');
+    const digits = (client.whatsappNumber || '').replace(/[^\d]/g, '');
+    const whatsappUrl =
+      digits.length >= 7
+        ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+        : `https://wa.me/?text=${encodeURIComponent(message)}`;
+    return { panelUrl, message, whatsappUrl };
+  }
+
   function handleCopyText(key: string, value: string) {
     void navigator.clipboard.writeText(value);
     setCopiedKey(key);
@@ -2277,45 +3063,70 @@ export function AdminDashboardView({
           }
           void loadFirestoreDashboardRef.current(resolvedRole);
         }}
-        onPinAuthenticated={(token, meta, persistence) => {
-          writeStoredStaffMeta(meta, persistence);
-          setAuthError(null);
-          setRoleDeniedEmail(null);
-          setRoleDeniedReason(null);
-          setRoleDeniedDetail(null);
-          setRoleInfo(meta);
-          onRefreshPublicCatalog();
-          onManagerTokenChange?.(token, persistence);
-        }}
-        onLogout={handleLogout}
-        onRetryRoleCheck={() => setRoleRetryTick((prev) => prev + 1)}
-        roleDeniedEmail={roleDeniedEmail}
-        roleDeniedReason={roleDeniedReason}
-        roleDeniedDetail={roleDeniedDetail}
-        externalError={authError}
-        defaultStoreName={config.storeName}
-        defaultWhatsappNumber={config.whatsappNumber}
-      />
-    );
-  }
+          onPinAuthenticated={(token, meta, persistence) => {
+            writeStoredStaffMeta(meta, persistence);
+            setAuthError(null);
+            setRoleDeniedEmail(null);
+            setRoleDeniedReason(null);
+            setRoleDeniedDetail(null);
+            setRoleInfo(meta);
+            onRefreshPublicCatalog();
+            onManagerTokenChange?.(token, persistence);
+            if (meta.role === 'cliente' || meta.role === 'personal') {
+              void loadClientPortalOrders(meta);
+            }
+          }}
+          onLogout={handleLogout}
+          onRetryRoleCheck={() => setRoleRetryTick((prev) => prev + 1)}
+          roleDeniedEmail={roleDeniedEmail}
+          roleDeniedReason={roleDeniedReason}
+          roleDeniedDetail={roleDeniedDetail}
+          externalError={authError}
+          defaultStoreName={config.storeName}
+          defaultWhatsappNumber={config.whatsappNumber}
+        />
+      );
+    }
+
+  const effectiveManager =
+    roleInfo.manager || (managers.length === 1 && managers[0] ? managers[0] : null);
+  const managerClients = staffUsuarios.filter((u) => {
+    if (!u?.id) return false;
+    if (u.role !== 'cliente' && (u.role as string) !== 'personal') return false;
+    if (isManager && effectiveManager?.id && u.managerId) {
+      return u.managerId === effectiveManager.id;
+    }
+    return true;
+  });
+
+  const filteredClientPortalOrders = clientPortalOrders.filter((ord) => {
+    const matchesStatus =
+      clientOrderStatusFilter === 'all' || ord.status === clientOrderStatusFilter;
+    const q = clientOrderSearch.trim().toLowerCase();
+    const matchesQuery =
+      !q ||
+      ord.orderCode.toLowerCase().includes(q) ||
+      (ord.clientCode && ord.clientCode.toLowerCase().includes(q)) ||
+      ord.itemsSummary.toLowerCase().includes(q);
+    return matchesStatus && matchesQuery;
+  });
 
   const availableTabs: Array<{ key: AdminTab; label: string }> = isSuperAdmin
     ? [
         { key: 'orders', label: 'Pedidos en vivo' },
+        { key: 'cashier', label: 'Caja y Tickets' },
         { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
         { key: 'managers', label: `Gerentes (${managers.length})` },
         { key: 'catalog', label: 'Productos' },
         { key: 'settings', label: 'Configuración' },
       ]
-    : isPersonal
-      ? [
-          { key: 'orders', label: 'Pedidos en vivo' },
-          { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
-        ]
+    : isCliente
+      ? [{ key: 'orders', label: `Mis Pedidos (${clientPortalOrders.length})` }]
       : [
           { key: 'orders', label: 'Mis Pedidos' },
+          { key: 'cashier', label: 'Caja y Tickets' },
           { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
-          { key: 'managers', label: 'Mi Empresa y Cobros' },
+          { key: 'managers', label: `Mi Empresa y Clientes (${managerClients.length})` },
         ];
 
   return (
@@ -2327,82 +3138,115 @@ export function AdminDashboardView({
             <p className="text-xs text-stone-500 break-words">
               {isSuperAdmin
                 ? `Administrador General · ${roleInfo.email} · WhatsApp ${config.whatsappNumber}`
-                : isPersonal
-                  ? `Personal / Staff: ${roleInfo.staffName || 'Operador'} · ${roleInfo.staffEmpresa || config.storeName} · ${roleInfo.email}`
-                  : `Gerente: ${roleInfo.manager?.managerName} · ${roleInfo.manager?.companyName} · ${roleInfo.email}`}{' '}
-              · {liveNotifications.length} eventos
+                : isCliente
+                  ? `Cliente: ${roleInfo.staffName || 'Cliente'} · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName}${roleInfo.clientCode ? ` · ${roleInfo.clientCode}` : ''} · ${roleInfo.email}`
+                  : `Gerente: ${effectiveManager?.managerName || roleInfo.staffName || 'Titular'} · ${effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName} · ${roleInfo.email}`}{' '}
+              {!isCliente ? `· ${liveNotifications.length} eventos` : ''}
             </p>
             <h1 className="text-xl sm:text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5 truncate">
               {isSuperAdmin
                 ? 'Centro de Operaciones y Gerencias'
-                : isPersonal
-                  ? `Operaciones · ${roleInfo.staffEmpresa || config.storeName}`
-                  : roleInfo.manager?.companyName}
+                : isCliente
+                  ? `Mis Pedidos · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName}`
+                  : effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName}
             </h1>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShareCatalogModalOpen(true)}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap"
-            >
-              <Send className="w-3.5 h-3.5 shrink-0" />
-              <span>Enviar catálogo</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={pushBusy}
-              onClick={() => {
-                if (pushEnabled) {
-                  setPushModalOpen(true);
-                  void refreshAdminPushStatus();
-                } else {
-                  void handleEnableAdminPush();
-                }
-              }}
-              className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-60 ${
-                pushEnabled
-                  ? 'border-emerald-800 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                  : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
-              }`}
-            >
-              {pushEnabled ? (
-                <BellRing className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Bell className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>
-                {pushBusy
-                  ? 'Configurando...'
-                  : pushEnabled
-                    ? 'Push activo'
-                    : 'Activar Push'}
-              </span>
-            </button>
-
-            {onOpenProfilePreferences && user && (
+          {isCliente ? (
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={onOpenProfilePreferences}
-                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
+                onClick={() => onSelectManagerPreview(roleInfo.manager?.id || null)}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap"
               >
-                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-                <span>Preferencias</span>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Ver catálogo</span>
               </button>
-            )}
+              <button
+                type="button"
+                disabled={loadingClientOrders}
+                onClick={() => void loadClientPortalOrders(roleInfo)}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 shrink-0 ${loadingClientOrders ? 'animate-spin' : ''}`}
+                />
+                <span>{loadingClientOrders ? 'Actualizando...' : 'Actualizar pedidos'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                aria-label="Cerrar sesión"
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap col-span-2 sm:col-span-1"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Salir</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShareCatalogModalOpen(true)}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5 shrink-0" />
+                <span>Enviar catálogo</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              aria-label="Cerrar sesión"
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5 shrink-0" />
-              <span>Salir</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={() => {
+                  if (pushEnabled) {
+                    setPushModalOpen(true);
+                    void refreshAdminPushStatus();
+                  } else {
+                    void handleEnableAdminPush();
+                  }
+                }}
+                className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-60 ${
+                  pushEnabled
+                    ? 'border-emerald-800 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
+                }`}
+              >
+                {pushEnabled ? (
+                  <BellRing className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {pushBusy
+                    ? 'Configurando...'
+                    : pushEnabled
+                      ? 'Push activo'
+                      : 'Activar Push'}
+                </span>
+              </button>
+
+              {onOpenProfilePreferences && user && (
+                <button
+                  type="button"
+                  onClick={onOpenProfilePreferences}
+                  className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Preferencias</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                aria-label="Cerrar sesión"
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50 whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span>Salir</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-xl overflow-x-auto max-w-full self-start w-full lg:w-auto">
@@ -2436,8 +3280,172 @@ export function AdminDashboardView({
         </div>
       )}
 
-      {/* TAB 1: ORDERS IN REAL TIME */}
-      {activeTab === 'orders' && (
+      {/* CLIENT PORTAL VIEW (solapa CLIENTES) */}
+      {isCliente && activeTab === 'orders' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+              <p className="text-xs text-stone-500">Pedidos realizados</p>
+              <p className="text-2xl font-semibold text-stone-900 font-mono-num mt-1">
+                {clientPortalOrders.length}
+              </p>
+            </div>
+            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+              <p className="text-xs text-stone-500">Pagos confirmados</p>
+              <p className="text-2xl font-semibold text-emerald-900 font-mono-num mt-1">
+                {clientPortalOrders.filter((o) => o.paymentStatus === 'paid').length}
+              </p>
+            </div>
+            <div className="bg-white border border-stone-200 rounded-2xl p-5">
+              <p className="text-xs text-stone-500">En proceso / envío</p>
+              <p className="text-2xl font-semibold text-stone-900 font-mono-num mt-1">
+                {
+                  clientPortalOrders.filter(
+                    (o) =>
+                      o.status === 'pending_payment' ||
+                      o.status === 'paid' ||
+                      o.status === 'preparing' ||
+                      o.status === 'shipped'
+                  ).length
+                }
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-stone-900">
+                  Ficha de Cliente y Pedidos Realizados
+                </h2>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {roleInfo.staffName || 'Cliente'}
+                  {roleInfo.clientCode ? ` · Código ${roleInfo.clientCode}` : ''}
+                  {roleInfo.ruc ? ` · RUC ${roleInfo.ruc}` : ''}
+                  {roleInfo.customerPhone ? ` · WhatsApp ${roleInfo.customerPhone}` : ''}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <input
+                  type="search"
+                  value={clientOrderSearch}
+                  onChange={(e) => setClientOrderSearch(e.target.value)}
+                  placeholder="Buscar N° pedido o producto..."
+                  className="min-h-[40px] px-3.5 py-2 text-xs border border-stone-200 rounded-xl w-full sm:w-56"
+                />
+                <select
+                  value={clientOrderStatusFilter}
+                  onChange={(e) =>
+                    setClientOrderStatusFilter(e.target.value as 'all' | OrderStatus)
+                  }
+                  className="min-h-[40px] px-3 py-2 text-xs border border-stone-200 rounded-xl bg-white"
+                >
+                  <option value="all">Todos los estados</option>
+                  {(Object.keys(ORDER_STATUS_META) as OrderStatus[]).map((st) => (
+                    <option key={st} value={st}>
+                      {ORDER_STATUS_META[st].label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {loadingClientOrders ? (
+              <div className="py-10 text-center text-xs text-stone-500">
+                Consultando tus pedidos realizados...
+              </div>
+            ) : filteredClientPortalOrders.length === 0 ? (
+              <div className="py-12 text-center border border-dashed border-stone-200 rounded-xl space-y-3 px-4">
+                <ShoppingBag className="w-8 h-8 text-stone-300 mx-auto" />
+                <div>
+                  <p className="text-sm font-medium text-stone-900">
+                    Aún no hay pedidos vinculados a tu usuario
+                  </p>
+                  <p className="text-xs text-stone-500 mt-1 max-w-md mx-auto">
+                    Cuando realices un pedido en el catálogo usando tu WhatsApp, correo o código{' '}
+                    {roleInfo.clientCode ? `(${roleInfo.clientCode})` : 'de cliente'}, aparecerá aquí
+                    con su estado actualizado.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectManagerPreview(roleInfo.manager?.id || null)}
+                  className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Ir al catálogo para hacer un pedido
+                </button>
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
+                {filteredClientPortalOrders.map((ord) => {
+                  const statusMeta =
+                    ORDER_STATUS_META[ord.status] || ORDER_STATUS_META.pending_payment;
+                  const waPhone = (
+                    effectiveManager?.whatsappNumber ||
+                    config.whatsappNumber ||
+                    ''
+                  ).replace(/[^\d]/g, '');
+                  const waHref = waPhone
+                    ? `https://wa.me/${waPhone}?text=${encodeURIComponent(
+                        `Hola, consulto sobre mi pedido ${ord.orderCode} (${formatMoney(
+                          ord.totalCents,
+                          ord.currency
+                        )}).`
+                      )}`
+                    : null;
+
+                  return (
+                    <div
+                      key={ord.id}
+                      className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-num text-sm font-semibold text-stone-900">
+                            {ord.orderCode}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${statusMeta.bgClass} ${statusMeta.textClass}`}
+                          >
+                            {statusMeta.label}
+                          </span>
+                          <span className="text-[11px] font-medium text-stone-600 bg-stone-100 px-2 py-0.5 rounded-md">
+                            {PAYMENT_STATUS_LABELS[ord.paymentStatus]}
+                          </span>
+                        </div>
+                        <p className="text-xs text-stone-700 truncate">{ord.itemsSummary}</p>
+                        <p className="text-[11px] text-stone-500 font-mono-num">
+                          {formatDateTime(ord.createdAt)} · {PAYMENT_METHOD_LABELS[ord.paymentMethod]}
+                        </p>
+                      </div>
+                      <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                        <span className="font-mono-num text-sm font-semibold text-stone-900">
+                          {formatMoney(ord.totalCents, ord.currency)}
+                        </span>
+                        {waHref && (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            Consultar
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1: ORDERS IN REAL TIME (ADMIN / GERENTE) */}
+      {!isCliente && activeTab === 'orders' && (
         <div className="space-y-6">
           {/* 4-column KPI strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -2503,7 +3511,9 @@ export function AdminDashboardView({
                 </div>
               ) : (
                 <div className="divide-y divide-stone-100">
-                  {filteredOrders.map((order) => {
+                  {filteredOrders
+                    .filter((order) => Boolean(order?.id))
+                    .map((order) => {
                     const meta = ORDER_STATUS_META[order.status];
                     const selected = selectedOrder?.id === order.id;
                     return (
@@ -2679,12 +3689,43 @@ export function AdminDashboardView({
                         </button>
                       ))}
                     </div>
+
+                    {selectedOrder.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => handleLoadOrderInCaja(selectedOrder)}
+                        className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+                      >
+                        <Receipt className="w-4 h-4 shrink-0" />
+                        <span>
+                          {selectedOrder.ticketNumber
+                            ? `Ver / Reemitir Ticket en Caja (${selectedOrder.ticketNumber})`
+                            : 'Cargar artículos en Caja y emitir Ticket'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB 1b: POS CAJA & SALE TICKET EMISSION */}
+      {!isCliente && activeTab === 'cashier' && (
+        <PosCashierTicketView
+          orders={liveOrders}
+          products={products}
+          config={config}
+          effectiveManager={effectiveManager}
+          managers={managers}
+          selectedOrderForCaja={cajaOrder}
+          whatsappCloudConfigured={integrations.whatsappCloudConfigured}
+          cashierName={roleInfo.email || effectiveManager?.managerName}
+          onSelectOrderForCaja={(order) => setCajaOrder(order)}
+          onConfirmCajaCheckout={handleConfirmCajaCheckout}
+        />
       )}
 
       {/* TAB 2: WHATSAPP CATALOG DISPATCHER */}
@@ -2743,7 +3784,7 @@ export function AdminDashboardView({
                       Administrador General · {config.storeName} ({config.whatsappNumber})
                     </option>
                     {managers
-                      .filter((m) => m.active)
+                      .filter((m) => Boolean(m?.id && m.active))
                       .map((mgr) => (
                         <option key={mgr.id} value={mgr.id}>
                           {mgr.companyName} · {mgr.managerName} ({mgr.whatsappNumber})
@@ -2786,7 +3827,9 @@ export function AdminDashboardView({
                   Filtrar productos a destacar (vacío = catálogo completo)
                 </p>
                 <div className="max-h-52 overflow-y-auto border border-stone-200 rounded-xl divide-y divide-stone-100">
-                  {products.map((p) => {
+                  {products
+                    .filter((p) => Boolean(p?.id))
+                    .map((p) => {
                     const checked = waSelectedProductIds.includes(p.id);
                     return (
                       <label
@@ -3336,204 +4379,864 @@ export function AdminDashboardView({
             </form>
           </div>
 
-          {/* Managers List / Self Catalog Link */}
-          <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
-            <div>
-              <h2 className="text-lg font-semibold text-stone-900">
-                {isSuperAdmin
-                  ? `Gerentes registrados (${managers.length})`
-                  : 'Tu enlace de catálogo WhatsApp'}
-              </h2>
-              <p className="text-xs text-stone-500 mt-1">
-                Cada gerente cuenta con su propio enlace personalizado: los pedidos se envían a su
-                número de WhatsApp y muestran sus datos de cobro al cliente.
-              </p>
-            </div>
+          {/* Right Column: Managers List (Super Admin) OR Catalog Link + Client Management (Gerente) */}
+          {isManager ? (
+            <div className="lg:col-span-7 space-y-6">
+              {/* Gerente's Own WhatsApp Catalog Link (always visible for Gerente, never shows "no hay gerentes") */}
+              {effectiveManager?.id && (
+                <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={
+                          resolveAssetUrl(effectiveManager.logoUrl || config.logoUrl) ||
+                          '/brand-logo.png'
+                        }
+                        alt={effectiveManager.companyName}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = '/brand-logo.png';
+                        }}
+                        className="w-12 h-12 object-contain rounded-xl bg-stone-50 border border-stone-200 p-1 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <h2 className="text-lg font-semibold text-stone-900 truncate">
+                          Tu enlace de catálogo WhatsApp
+                        </h2>
+                        <p className="text-xs text-stone-500 font-mono-num truncate">
+                          {effectiveManager.companyName} · {effectiveManager.whatsappNumber}
+                          {effectiveManager.companyRuc ? ` · RUC ${effectiveManager.companyRuc}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg self-start sm:self-center">
+                      Titular activo
+                    </span>
+                  </div>
 
-            {managers.length === 0 ? (
-              <div className="py-12 text-center border border-dashed border-stone-200 rounded-xl">
-                <p className="text-sm font-medium text-stone-900">
-                  Aún no hay gerentes registrados
-                </p>
-                <p className="text-xs text-stone-500 mt-1 max-w-sm mx-auto">
-                  Carga el primer gerente con su empresa, número de WhatsApp y alias o cuenta
-                  bancaria para que envíe el catálogo a sus clientes.
+                  <div className="space-y-2">
+                    <div>
+                      <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider mb-1">
+                        Enlace externo: Solo Catálogo
+                      </p>
+                      <div className="bg-stone-50 border border-stone-200 rounded-xl p-3 text-xs font-mono-num text-stone-700 break-all select-all">
+                        {buildManagerCatalogUrl(effectiveManager.id)}
+                      </div>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider mb-1">
+                        Enlace externo: Solo Panel Cliente
+                      </p>
+                      <div className="bg-stone-50 border border-stone-200 rounded-xl p-3 text-xs font-mono-num text-stone-700 break-all select-all">
+                        {buildManagerClientPortalUrl(effectiveManager.id)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyText(
+                          `mgr-self-link-${effectiveManager.id}`,
+                          buildManagerCatalogUrl(effectiveManager.id)
+                        )
+                      }
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100"
+                    >
+                      {copiedKey === `mgr-self-link-${effectiveManager.id}` ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      {copiedKey === `mgr-self-link-${effectiveManager.id}`
+                        ? 'Catálogo copiado'
+                        : 'Copiar Solo Catálogo'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyText(
+                          `mgr-self-client-portal-${effectiveManager.id}`,
+                          buildManagerClientPortalUrl(effectiveManager.id)
+                        )
+                      }
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50"
+                    >
+                      {copiedKey === `mgr-self-client-portal-${effectiveManager.id}` ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-800" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      {copiedKey === `mgr-self-client-portal-${effectiveManager.id}`
+                        ? 'Panel Cliente copiado'
+                        : 'Copiar Panel Cliente'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSelectManagerPreview(effectiveManager.id)}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-stone-700 border border-stone-200 rounded-xl hover:bg-stone-50"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Ver mi catálogo como cliente
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Gerente Client Creation & Client Credentials List */}
+              <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-semibold text-stone-900">
+                      {editingClientId ? 'Editar Cliente' : 'Crear Cliente (Usuario y Contraseña)'}
+                    </h2>
+                    <p className="text-xs text-stone-500 mt-0.5">
+                      Crea usuarios y contraseñas para tus clientes. Podrán ingresar en la solapa{' '}
+                      <strong>CLIENTES</strong> y verificar el estado de sus pedidos realizados.
+                    </p>
+                  </div>
+                  {editingClientId && (
+                    <button
+                      type="button"
+                      onClick={() => populateClientForm(null)}
+                      className="text-xs font-medium text-stone-500 hover:text-stone-900 underline self-start"
+                    >
+                      Nuevo cliente
+                    </button>
+                  )}
+                </div>
+
+                <form
+                  onSubmit={handleSaveClientUser}
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-stone-50 border border-stone-200 rounded-xl p-4"
+                >
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Nombre del cliente *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      value={staffNameInput}
+                      onChange={(e) => setStaffNameInput(e.target.value)}
+                      placeholder="Ej. María González"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      WhatsApp del cliente
+                    </label>
+                    <input
+                      type="tel"
+                      inputMode="tel"
+                      value={clientPhoneInput}
+                      onChange={(e) => setClientPhoneInput(e.target.value)}
+                      placeholder="+595981234567"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      RUC / CI (para cruzar pedidos)
+                    </label>
+                    <input
+                      type="text"
+                      value={clientRucInput}
+                      onChange={(e) => setClientRucInput(e.target.value)}
+                      placeholder="Ej. 4512345-0"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-medium text-stone-700">
+                        N° Cliente (opcional)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleGenerateClientCode}
+                        className="text-[11px] font-medium text-emerald-900 hover:underline"
+                      >
+                        Generar N° CLI
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={clientCodeInput}
+                      onChange={(e) => setClientCodeInput(e.target.value.toUpperCase())}
+                      placeholder="CLI-ABC123"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Usuario de acceso {!staffEmailInput.trim() ? '*' : '(opcional)'}
+                    </label>
+                    <input
+                      type="text"
+                      required={!staffEmailInput.trim()}
+                      minLength={3}
+                      maxLength={40}
+                      pattern="[a-zA-Z0-9._\-]+"
+                      value={staffUserInput}
+                      onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
+                      placeholder="ej. maria.cli"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-medium text-stone-700">
+                        Contraseña / PIN {staffUserInput.trim() ? '*' : ''}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleGenerateSuggestedClientPin}
+                        className="text-[11px] font-medium text-emerald-900 hover:underline"
+                      >
+                        Sugerir clave
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <input
+                        type={showClientFormPin ? 'text' : 'password'}
+                        required={Boolean(staffUserInput.trim()) && !editingClientId}
+                        minLength={4}
+                        maxLength={64}
+                        value={staffPinInput}
+                        onChange={(e) => setStaffPinInput(e.target.value)}
+                        placeholder={editingClientId ? 'Dejar vacío o cambiar' : 'Mín. 4 caracteres'}
+                        className="w-full min-h-[42px] pl-3 pr-10 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowClientFormPin((prev) => !prev)}
+                        aria-label={showClientFormPin ? 'Ocultar clave' : 'Mostrar clave'}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-stone-700"
+                      >
+                        {showClientFormPin ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      Correo Google del cliente (opcional)
+                    </label>
+                    <input
+                      type="email"
+                      value={staffEmailInput}
+                      onChange={(e) => setStaffEmailInput(e.target.value)}
+                      placeholder="cliente@gmail.com"
+                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 flex flex-col sm:flex-row gap-2.5">
+                    <button
+                      type="submit"
+                      disabled={savingStaffUser}
+                      className="flex-1 min-h-[44px] px-4 py-2.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {savingStaffUser
+                        ? 'Guardando cliente...'
+                        : editingClientId
+                          ? 'Guardar cambios del cliente'
+                          : 'Crear Cliente con acceso'}
+                    </button>
+                    {(() => {
+                      const hasFormDraft = Boolean(
+                        staffNameInput.trim() &&
+                          (staffUserInput.trim() || staffEmailInput.trim() || clientCodeInput.trim())
+                      );
+                      const shareSource = hasFormDraft
+                        ? {
+                            nombre: staffNameInput.trim(),
+                            username: staffUserInput.trim().replace(/^@+/, '').toLowerCase(),
+                            accessPin: staffPinInput.trim(),
+                            whatsappNumber: clientPhoneInput.trim(),
+                            clientCode: clientCodeInput.trim().toUpperCase(),
+                            email: staffEmailInput.trim().toLowerCase(),
+                            empresa:
+                              effectiveManager?.companyName ||
+                              roleInfo?.staffEmpresa ||
+                              config.storeName,
+                            managerId: effectiveManager?.id,
+                          }
+                        : lastSavedClientShare;
+
+                      if (!shareSource) {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActionBanner(
+                                'Completa el nombre, usuario y contraseña del cliente (o crea el cliente) para enviar sus datos por WhatsApp.'
+                              )
+                            }
+                            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 whitespace-nowrap"
+                          >
+                            <MessageCircle className="w-4 h-4 shrink-0" />
+                            <span>Enviar datos por WhatsApp</span>
+                          </button>
+                        );
+                      }
+
+                      const shareData = buildClientWhatsappShareData(shareSource);
+                      return (
+                        <a
+                          href={shareData.whatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 whitespace-nowrap"
+                        >
+                          <MessageCircle className="w-4 h-4 shrink-0" />
+                          <span>Enviar datos por WhatsApp</span>
+                        </a>
+                      );
+                    })()}
+                  </div>
+                </form>
+
+                {lastSavedClientShare && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
+                    {(() => {
+                      const share = buildClientWhatsappShareData(lastSavedClientShare);
+                      return (
+                        <>
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <p className="text-xs font-semibold text-emerald-950">
+                                Cliente listo: {lastSavedClientShare.nombre}
+                              </p>
+                              <p className="text-[11px] text-emerald-900/80 mt-0.5">
+                                Envía por WhatsApp sus credenciales y el enlace directo al Panel
+                                Cliente.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setLastSavedClientShare(null)}
+                              aria-label="Cerrar resumen de envío"
+                              className="text-emerald-800/70 hover:text-emerald-950 p-1"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+
+                          <div className="bg-white border border-emerald-200/80 rounded-lg px-3 py-2 text-[11px] font-mono-num text-stone-700 break-all space-y-1">
+                            <div>
+                              <span className="text-stone-500">Panel Cliente:</span> {share.panelUrl}
+                            </div>
+                            {lastSavedClientShare.username && (
+                              <div>
+                                <span className="text-stone-500">Usuario:</span> @
+                                {lastSavedClientShare.username}
+                                {lastSavedClientShare.accessPin
+                                  ? ` · Clave: ${lastSavedClientShare.accessPin}`
+                                  : ''}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <a
+                              href={share.whatsappUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              Enviar datos de {lastSavedClientShare.nombre} por WhatsApp
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCopyText('last-saved-cli-share', share.message)
+                              }
+                              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-950 bg-white border border-emerald-200 rounded-xl hover:bg-emerald-50"
+                            >
+                              {copiedKey === 'last-saved-cli-share' ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedKey === 'last-saved-cli-share'
+                                ? 'Datos y link copiados'
+                                : 'Copiar datos y link'}
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <h3 className="font-semibold text-stone-900">
+                      Clientes registrados ({managerClients.length})
+                    </h3>
+                    <span className="text-stone-500">Acceso Panel Cliente y CLIENTES</span>
+                  </div>
+
+                  {managerClients.length === 0 ? (
+                    <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
+                      <p className="text-xs font-medium text-stone-800">
+                        Aún no creaste clientes con acceso
+                      </p>
+                      <p className="text-[11px] text-stone-500 mt-1">
+                        Crea el primer cliente con su usuario y contraseña arriba para que pueda
+                        verificar sus pedidos realizados.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
+                      {managerClients.map((u) => {
+                        const clientShare = buildClientWhatsappShareData({
+                          ...u,
+                          empresa:
+                            u.empresa ||
+                            effectiveManager?.companyName ||
+                            roleInfo?.staffEmpresa ||
+                            config.storeName,
+                          managerId: u.managerId || effectiveManager?.id,
+                        });
+                        return (
+                          <div key={u.id} className="p-3.5 space-y-2 text-xs">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-semibold text-stone-900">{u.nombre}</span>
+                                  {u.clientCode && (
+                                    <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
+                                      {u.clientCode}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`font-medium ${
+                                      u.activa ? 'text-emerald-800' : 'text-rose-700'
+                                    }`}
+                                  >
+                                    {u.activa ? 'Activo' : 'Pausado'}
+                                  </span>
+                                </div>
+                                <p className="text-stone-500 font-mono-num mt-0.5">
+                                  {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
+                                  {u.whatsappNumber && u.ruc ? ' · ' : ''}
+                                  {u.ruc ? `RUC ${u.ruc}` : ''}
+                                  {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
+                                  {u.email || ''}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <a
+                                  href={clientShare.whatsappUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  Enviar por WhatsApp
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => populateClientForm(u)}
+                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  Editar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleClientUser(u)}
+                                  className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
+                                >
+                                  {u.activa ? 'Pausar' : 'Activar'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteClientUser(u)}
+                                  aria-label={`Eliminar ${u.nombre}`}
+                                  className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {(u.username || u.accessPin) && (
+                              <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                                <span className="inline-flex items-center gap-1 text-stone-700">
+                                  <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                                  Usuario:{' '}
+                                  <strong className="font-mono-num text-stone-900">
+                                    @{u.username}
+                                  </strong>
+                                </span>
+                                <span className="text-stone-300">·</span>
+                                <span className="inline-flex items-center gap-1 text-stone-700">
+                                  Clave:{' '}
+                                  {u.accessPin ? (
+                                    <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                      {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-stone-400 italic">Oculta</span>
+                                  )}
+                                </span>
+                                {u.accessPin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRevealedClientPins((prev) => ({
+                                          ...prev,
+                                          [u.id]: !prev[u.id],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
+                                    >
+                                      {revealedClientPins[u.id] ? (
+                                        <>
+                                          <EyeOff className="w-3.5 h-3.5" />
+                                          Ocultar
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Eye className="w-3.5 h-3.5" />
+                                          Ver
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleCopyText(`cli-creds-${u.id}`, clientShare.message)
+                                      }
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
+                                    >
+                                      {copiedKey === `cli-creds-${u.id}` ? (
+                                        <>
+                                          <Check className="w-3 h-3" />
+                                          Copiado
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          Copiar acceso y link
+                                        </>
+                                      )}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-semibold text-stone-900">
+                  Gerentes registrados ({managers.length})
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  Cada gerente cuenta con su propio enlace personalizado: los pedidos se envían a su
+                  número de WhatsApp y muestran sus datos de cobro al cliente.
                 </p>
               </div>
-            ) : (
-              <div className="divide-y divide-stone-100">
-                {managers.map((mgr) => {
-                  const catalogLink = buildManagerCatalogUrl(mgr.id);
-                  const copyId = `mgr-link-${mgr.id}`;
-                  return (
-                    <div key={mgr.id} className="py-4 space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <div className="flex items-start gap-3 min-w-0">
-                          <img
-                            src={resolveAssetUrl(mgr.logoUrl || config.logoUrl) || '/brand-logo.png'}
-                            alt={mgr.companyName}
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.src = '/brand-logo.png';
-                            }}
-                            className="w-11 h-11 object-contain rounded-xl bg-stone-50 border border-stone-200 p-1 shrink-0 mt-0.5"
-                          />
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-semibold text-stone-900">
-                                {mgr.companyName}
-                              </span>
-                              <span aria-hidden="true" className="text-stone-300">
-                                ·
-                              </span>
-                              <span className="text-xs text-stone-700">{mgr.managerName}</span>
-                              <span aria-hidden="true" className="text-stone-300">
-                                ·
-                              </span>
-                              <span
-                                className={`text-xs font-medium ${
-                                  mgr.active ? 'text-emerald-800' : 'text-stone-400'
-                                }`}
-                              >
-                                {mgr.active ? 'Activo' : 'Pausado'}
-                              </span>
-                            </div>
-                          <p className="text-xs text-stone-600 font-mono-num">
-                            WhatsApp: {mgr.whatsappNumber}
-                            {mgr.companyRuc ? ` · RUC ${mgr.companyRuc}` : ''}
-                            {mgr.username ? ` · Usuario: @${mgr.username}` : ''}
-                            {mgr.hasPassword ? ' · Clave asignada' : ''}
-                            {mgr.ownerEmail ? ` · ${mgr.ownerEmail}` : ''}
-                          </p>
-                          {(mgr.paymentAlias || mgr.bankName || mgr.bankAccountNumber) && (
-                            <p className="text-xs text-stone-500">
-                              Cobro:{' '}
-                              {mgr.paymentAlias ? `Alias ${mgr.paymentAlias}` : ''}
-                              {mgr.paymentAlias && mgr.bankAccountNumber ? ' · ' : ''}
-                              {mgr.bankName ? `${mgr.bankName} ` : ''}
-                              {mgr.bankAccountNumber ? (
-                                <span className="font-mono-num">{mgr.bankAccountNumber}</span>
-                              ) : null}
+
+              {managers.length === 0 ? (
+                <div className="py-12 text-center border border-dashed border-stone-200 rounded-xl">
+                  <p className="text-sm font-medium text-stone-900">
+                    Aún no hay gerentes registrados
+                  </p>
+                  <p className="text-xs text-stone-500 mt-1 max-w-sm mx-auto">
+                    Carga el primer gerente con su empresa, número de WhatsApp y alias o cuenta
+                    bancaria para que envíe el catálogo a sus clientes.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {managers
+                    .filter((mgr) => Boolean(mgr?.id))
+                    .map((mgr) => {
+                    const catalogLink = buildManagerCatalogUrl(mgr.id);
+                    const copyId = `mgr-link-${mgr.id}`;
+                    return (
+                      <div key={mgr.id} className="py-4 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <img
+                              src={resolveAssetUrl(mgr.logoUrl || config.logoUrl) || '/brand-logo.png'}
+                              alt={mgr.companyName}
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                e.currentTarget.src = '/brand-logo.png';
+                              }}
+                              className="w-11 h-11 object-contain rounded-xl bg-stone-50 border border-stone-200 p-1 shrink-0 mt-0.5"
+                            />
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-stone-900">
+                                  {mgr.companyName}
+                                </span>
+                                <span aria-hidden="true" className="text-stone-300">
+                                  ·
+                                </span>
+                                <span className="text-xs text-stone-700">{mgr.managerName}</span>
+                                <span aria-hidden="true" className="text-stone-300">
+                                  ·
+                                </span>
+                                <span
+                                  className={`text-xs font-medium ${
+                                    mgr.active ? 'text-emerald-800' : 'text-stone-400'
+                                  }`}
+                                >
+                                  {mgr.active ? 'Activo' : 'Pausado'}
+                                </span>
+                              </div>
+                            <p className="text-xs text-stone-600 font-mono-num">
+                              WhatsApp: {mgr.whatsappNumber}
+                              {mgr.companyRuc ? ` · RUC ${mgr.companyRuc}` : ''}
+                              {mgr.ownerEmail ? ` · ${mgr.ownerEmail}` : ''}
                             </p>
-                          )}
+
+                            {isSuperAdmin && (mgr.username || mgr.accessPin || mgr.hasPassword) && (
+                              <div className="mt-1.5 inline-flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs">
+                                <span className="inline-flex items-center gap-1 text-stone-700 font-medium">
+                                  <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                                  Usuario:{' '}
+                                  <span className="font-mono-num font-semibold text-stone-900">
+                                    {mgr.username ? `@${mgr.username}` : 'Sin usuario'}
+                                  </span>
+                                </span>
+                                <span aria-hidden="true" className="text-stone-300">
+                                  ·
+                                </span>
+                                <span className="inline-flex items-center gap-1 text-stone-700 font-medium">
+                                  Clave:{' '}
+                                  {mgr.accessPin ? (
+                                    <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                      {revealedManagerPins[mgr.id] ? mgr.accessPin : '••••••'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-stone-500 italic">
+                                      No visible aún (pulsa Editar y guarda la clave)
+                                    </span>
+                                  )}
+                                </span>
+                                {mgr.accessPin && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRevealedManagerPins((prev) => ({
+                                          ...prev,
+                                          [mgr.id]: !prev[mgr.id],
+                                        }))
+                                      }
+                                      aria-label={
+                                        revealedManagerPins[mgr.id]
+                                          ? 'Ocultar clave del gerente'
+                                          : 'Mostrar clave del gerente'
+                                      }
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
+                                    >
+                                      {revealedManagerPins[mgr.id] ? (
+                                        <>
+                                          <EyeOff className="w-3.5 h-3.5" />
+                                          Ocultar
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Eye className="w-3.5 h-3.5" />
+                                          Ver
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleCopyText(
+                                          `mgr-creds-${mgr.id}`,
+                                          `Usuario: ${mgr.username || ''} | Clave: ${mgr.accessPin || ''}`
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5 rounded"
+                                    >
+                                      {copiedKey === `mgr-creds-${mgr.id}` ? (
+                                        <>
+                                          <Check className="w-3 h-3" />
+                                          Copiado
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          Copiar acceso
+                                        </>
+                                      )}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+
+                            {(mgr.paymentAlias || mgr.bankName || mgr.bankAccountNumber) && (
+                              <p className="text-xs text-stone-500">
+                                Cobro:{' '}
+                                {mgr.paymentAlias ? `Alias ${mgr.paymentAlias}` : ''}
+                                {mgr.paymentAlias && mgr.bankAccountNumber ? ' · ' : ''}
+                                {mgr.bankName ? `${mgr.bankName} ` : ''}
+                                {mgr.bankAccountNumber ? (
+                                  <span className="font-mono-num">{mgr.bankAccountNumber}</span>
+                                ) : null}
+                              </p>
+                            )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {isSuperAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => populateManagerForm(mgr)}
+                                  className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-stone-700 bg-stone-100 rounded-lg hover:bg-stone-200"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  Editar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleManagerActive(mgr)}
+                                  className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-stone-700 border border-stone-200 rounded-lg hover:bg-stone-50"
+                                >
+                                  {mgr.active ? 'Pausar' : 'Activar'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteManager(mgr)}
+                                  aria-label={`Eliminar ${mgr.managerName}`}
+                                  className="min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText(copyId, catalogLink)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-emerald-50 rounded-lg hover:bg-emerald-100"
+                          >
+                            {copiedKey === copyId ? (
+                              <Check className="w-3.5 h-3.5" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            {copiedKey === copyId
+                              ? 'Enlace de catálogo copiado'
+                              : 'Copiar enlace de catálogo del gerente'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelectManagerPreview(mgr.id)}
+                            className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 border border-stone-200 rounded-lg hover:bg-stone-50"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            Ver catálogo como cliente
+                          </button>
                           {isSuperAdmin && (
                             <>
-                              <button
-                                type="button"
-                                onClick={() => populateManagerForm(mgr)}
-                                className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-stone-700 bg-stone-100 rounded-lg hover:bg-stone-200"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                                Editar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleToggleManagerActive(mgr)}
-                                className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-stone-700 border border-stone-200 rounded-lg hover:bg-stone-50"
-                              >
-                                {mgr.active ? 'Pausar' : 'Activar'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteManager(mgr)}
-                                aria-label={`Eliminar ${mgr.managerName}`}
-                                className="min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
+                              {managerAccessMap[mgr.id] === 'active' ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  Acceso Google activo en Firebase
+                                </span>
+                              ) : managerAccessMap[mgr.id] === 'missing' ||
+                                managerAccessMap[mgr.id] === 'inactive' ||
+                                managerAccessMap[mgr.id] === 'error' ? (
+                                <button
+                                  type="button"
+                                  disabled={syncingManagerAccessId === mgr.id}
+                                  onClick={() => void handleSyncSingleManagerAccess(mgr)}
+                                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`w-3.5 h-3.5 ${syncingManagerAccessId === mgr.id ? 'animate-spin' : ''}`}
+                                  />
+                                  {syncingManagerAccessId === mgr.id
+                                    ? 'Sincronizando...'
+                                    : managerAccessMap[mgr.id] === 'inactive'
+                                      ? 'Pausado en Firebase · Resincronizar'
+                                      : 'Sincronizar acceso en Firebase'}
+                                </button>
+                              ) : !mgr.ownerEmail ? (
+                                <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                                  Sin correo Google asignado
+                                </span>
+                              ) : null}
                             </>
                           )}
                         </div>
                       </div>
-
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => handleCopyText(copyId, catalogLink)}
-                          className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-900 bg-emerald-50 rounded-lg hover:bg-emerald-100"
-                        >
-                          {copiedKey === copyId ? (
-                            <Check className="w-3.5 h-3.5" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          {copiedKey === copyId
-                            ? 'Enlace de catálogo copiado'
-                            : 'Copiar enlace de catálogo del gerente'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSelectManagerPreview(mgr.id)}
-                          className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-stone-700 border border-stone-200 rounded-lg hover:bg-stone-50"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          Ver catálogo como cliente
-                        </button>
-                        {isSuperAdmin && (
-                          <>
-                            {managerAccessMap[mgr.id] === 'active' ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg">
-                                <ShieldCheck className="w-3.5 h-3.5" />
-                                Acceso Google activo en Firebase
-                              </span>
-                            ) : managerAccessMap[mgr.id] === 'missing' ||
-                              managerAccessMap[mgr.id] === 'inactive' ||
-                              managerAccessMap[mgr.id] === 'error' ? (
-                              <button
-                                type="button"
-                                disabled={syncingManagerAccessId === mgr.id}
-                                onClick={() => void handleSyncSingleManagerAccess(mgr)}
-                                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50"
-                              >
-                                <RefreshCw
-                                  className={`w-3.5 h-3.5 ${syncingManagerAccessId === mgr.id ? 'animate-spin' : ''}`}
-                                />
-                                {syncingManagerAccessId === mgr.id
-                                  ? 'Sincronizando...'
-                                  : managerAccessMap[mgr.id] === 'inactive'
-                                    ? 'Pausado en Firebase · Resincronizar'
-                                    : 'Sincronizar acceso en Firebase'}
-                              </button>
-                            ) : !mgr.ownerEmail ? (
-                              <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
-                                Sin correo Google asignado
-                              </span>
-                            ) : null}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {isSuperAdmin && (
             <div className="lg:col-span-12 bg-white border border-stone-200 rounded-2xl p-6 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-semibold text-stone-900">
-                    Personal / Staff y Licencias (<span className="font-mono-num">usuarios</span> /{' '}
+                    Clientes registrados y Licencias (<span className="font-mono-num">usuarios</span> /{' '}
                     <span className="font-mono-num">licencias</span>)
                   </h2>
                   <p className="text-xs text-stone-500 mt-0.5">
-                    Habilita cuentas de Personal por correo Google o Usuario + PIN para operar pedidos en la solapa <strong>PERSONAL</strong>.
+                    Crea o administra cuentas de Clientes (Usuario + Contraseña o correo Google) para que ingresen en la solapa <strong>CLIENTES</strong> y verifiquen sus pedidos realizados.
                   </p>
                 </div>
-                <span className="text-xs font-medium text-stone-600 font-mono-num">
-                  {staffUsuarios.length} registros
-                </span>
+                <div className="flex items-center gap-3">
+                  {editingClientId && (
+                    <button
+                      type="button"
+                      onClick={() => populateClientForm(null)}
+                      className="text-xs font-medium text-stone-600 hover:text-stone-900 underline"
+                    >
+                      Nuevo cliente
+                    </button>
+                  )}
+                  <span className="text-xs font-medium text-stone-600 font-mono-num">
+                    {managerClients.length} clientes
+                  </span>
+                </div>
               </div>
 
-              <form onSubmit={handleSavePersonalUser} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end bg-stone-50 border border-stone-200 rounded-xl p-4">
+              <form
+                onSubmit={handleSaveClientUser}
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end bg-stone-50 border border-stone-200 rounded-xl p-4"
+              >
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre *
+                    Nombre del cliente *
                   </label>
                   <input
                     type="text"
@@ -3541,21 +5244,71 @@ export function AdminDashboardView({
                     minLength={2}
                     value={staffNameInput}
                     onChange={(e) => setStaffNameInput(e.target.value)}
-                    placeholder="Ej. Laura Gómez"
+                    placeholder="Ej. María González"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Empresa / Sucursal
+                    Comercio / Gerente asignado
+                  </label>
+                  <select
+                    value={clientManagerIdInput}
+                    onChange={(e) => setClientManagerIdInput(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
+                  >
+                    <option value="">Catálogo General ({config.storeName})</option>
+                    {managers
+                      .filter((m) => Boolean(m?.id))
+                      .map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.companyName} · {m.managerName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    WhatsApp
                   </label>
                   <input
-                    type="text"
-                    value={staffEmpresaInput}
-                    onChange={(e) => setStaffEmpresaInput(e.target.value)}
-                    placeholder="Sucursal Central"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
+                    type="tel"
+                    inputMode="tel"
+                    value={clientPhoneInput}
+                    onChange={(e) => setClientPhoneInput(e.target.value)}
+                    placeholder="+595981234567"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                   />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-stone-700">
+                      RUC / N° Cliente
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleGenerateClientCode}
+                      className="text-[11px] font-medium text-emerald-900 hover:underline"
+                    >
+                      Generar CLI
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={clientRucInput}
+                      onChange={(e) => setClientRucInput(e.target.value)}
+                      placeholder="RUC"
+                      className="w-full min-h-[42px] px-2.5 py-2 text-xs border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                    <input
+                      type="text"
+                      value={clientCodeInput}
+                      onChange={(e) => setClientCodeInput(e.target.value.toUpperCase())}
+                      placeholder="CLI-..."
+                      className="w-full min-h-[42px] px-2.5 py-2 text-xs border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
@@ -3565,90 +5318,241 @@ export function AdminDashboardView({
                     type="email"
                     value={staffEmailInput}
                     onChange={(e) => setStaffEmailInput(e.target.value)}
-                    placeholder="personal@gmail.com"
+                    placeholder="cliente@gmail.com"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Usuario (opcional)
+                    Usuario {!staffEmailInput.trim() ? '*' : '(opcional)'}
                   </label>
                   <input
                     type="text"
+                    required={!staffEmailInput.trim()}
                     value={staffUserInput}
                     onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
-                    placeholder="laura.staff"
+                    placeholder="maria.cliente"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    PIN / Clave
-                  </label>
-                  <input
-                    type="text"
-                    value={staffPinInput}
-                    onChange={(e) => setStaffPinInput(e.target.value)}
-                    placeholder="Mín. 4 dígitos"
-                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
-                  />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-stone-700">
+                      Contraseña / PIN
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleGenerateSuggestedClientPin}
+                      className="text-[11px] font-medium text-emerald-900 hover:underline"
+                    >
+                      Sugerir clave
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showClientFormPin ? 'text' : 'password'}
+                      value={staffPinInput}
+                      onChange={(e) => setStaffPinInput(e.target.value)}
+                      placeholder="Mín. 4 dígitos"
+                      className="w-full min-h-[42px] pl-3 pr-10 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowClientFormPin((prev) => !prev)}
+                      aria-label={showClientFormPin ? 'Ocultar clave' : 'Mostrar clave'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-stone-700"
+                    >
+                      {showClientFormPin ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="submit"
-                  disabled={savingStaffUser}
-                  className="min-h-[42px] px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
-                >
-                  {savingStaffUser ? 'Guardando...' : 'Habilitar Personal'}
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="submit"
+                    disabled={savingStaffUser}
+                    className="flex-1 min-h-[42px] px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    {savingStaffUser
+                      ? 'Guardando...'
+                      : editingClientId
+                        ? 'Guardar cambios'
+                        : 'Registrar Cliente'}
+                  </button>
+                  {(() => {
+                    const hasDraft = Boolean(
+                      staffNameInput.trim() &&
+                        (staffUserInput.trim() || staffEmailInput.trim() || clientCodeInput.trim())
+                    );
+                    const targetMgr = clientManagerIdInput
+                      ? managers.find((m) => m.id === clientManagerIdInput)
+                      : null;
+                    const src = hasDraft
+                      ? {
+                          nombre: staffNameInput.trim(),
+                          username: staffUserInput.trim().replace(/^@+/, '').toLowerCase(),
+                          accessPin: staffPinInput.trim(),
+                          whatsappNumber: clientPhoneInput.trim(),
+                          clientCode: clientCodeInput.trim().toUpperCase(),
+                          email: staffEmailInput.trim().toLowerCase(),
+                          empresa: targetMgr?.companyName || config.storeName,
+                          managerId: clientManagerIdInput || undefined,
+                        }
+                      : lastSavedClientShare;
+                    if (!src) return null;
+                    const share = buildClientWhatsappShareData(src);
+                    return (
+                      <a
+                        href={share.whatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 whitespace-nowrap"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        WhatsApp
+                      </a>
+                    );
+                  })()}
+                </div>
               </form>
 
-              {staffUsuarios.length > 0 && (
+              {managerClients.length > 0 && (
                 <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
-                  {staffUsuarios.map((u) => (
-                    <div
-                      key={u.id}
-                      className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-stone-900">{u.nombre}</span>
-                          <span className="uppercase text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
-                            {u.role}
-                          </span>
-                          <span
-                            className={`font-medium ${
-                              u.activa ? 'text-emerald-800' : 'text-rose-700'
-                            }`}
-                          >
-                            {u.activa ? 'Licencia activa' : 'Pausada'}
-                          </span>
+                  {managerClients.map((u) => {
+                    const adminClientShare = buildClientWhatsappShareData({
+                      ...u,
+                      empresa: u.empresa || config.storeName,
+                    });
+                    return (
+                      <div
+                        key={u.id}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-stone-900">{u.nombre}</span>
+                            {u.clientCode && (
+                              <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
+                                {u.clientCode}
+                              </span>
+                            )}
+                            <span
+                              className={`font-medium ${
+                                u.activa ? 'text-emerald-800' : 'text-rose-700'
+                              }`}
+                            >
+                              {u.activa ? 'Acceso activo' : 'Pausado'}
+                            </span>
+                          </div>
+                          <p className="text-stone-500 font-mono-num truncate">
+                            {u.empresa ? `${u.empresa} · ` : ''}
+                            {u.whatsappNumber ? `${u.whatsappNumber} · ` : ''}
+                            {u.ruc ? `RUC ${u.ruc} · ` : ''}
+                            {u.email || ''}
+                          </p>
+                          {(u.username || u.accessPin) && (
+                            <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1">
+                              <span className="text-stone-700">
+                                Usuario: <strong className="font-mono-num">@{u.username}</strong>
+                              </span>
+                              {u.accessPin && (
+                                <>
+                                  <span className="text-stone-300">·</span>
+                                  <span className="text-stone-700">
+                                    Clave:{' '}
+                                    <span className="font-mono-num font-semibold bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                      {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                    </span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRevealedClientPins((prev) => ({
+                                        ...prev,
+                                        [u.id]: !prev[u.id],
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900"
+                                  >
+                                    {revealedClientPins[u.id] ? (
+                                      <>
+                                        <EyeOff className="w-3.5 h-3.5" />
+                                        Ocultar
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Eye className="w-3.5 h-3.5" />
+                                        Ver
+                                      </>
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleCopyText(
+                                        `admin-cli-creds-${u.id}`,
+                                        adminClientShare.message
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline"
+                                  >
+                                    {copiedKey === `admin-cli-creds-${u.id}` ? (
+                                      <>
+                                        <Check className="w-3 h-3" />
+                                        Copiado
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3 h-3" />
+                                        Copiar acceso y link
+                                      </>
+                                    )}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <p className="text-stone-500 font-mono-num mt-0.5 truncate">
-                          {u.empresa ? `${u.empresa} · ` : ''}
-                          {u.username ? `@${u.username}` : ''}
-                          {u.username && u.email ? ' · ' : ''}
-                          {u.email || ''}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <a
+                            href={adminClientShare.whatsappUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            Enviar por WhatsApp
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => populateClientForm(u)}
+                            className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 rounded-lg font-medium text-stone-700 hover:bg-stone-200"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleClientUser(u)}
+                            className="min-h-[34px] px-3 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
+                          >
+                            {u.activa ? 'Pausar' : 'Activar'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteClientUser(u)}
+                            aria-label={`Eliminar ${u.nombre}`}
+                            className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePersonalUser(u)}
-                          className="min-h-[34px] px-3 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
-                        >
-                          {u.activa ? 'Pausar' : 'Activar'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeletePersonalUser(u)}
-                          aria-label={`Eliminar ${u.nombre}`}
-                          className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3854,7 +5758,9 @@ export function AdminDashboardView({
               Inventario activo ({products.length})
             </h2>
             <div className="divide-y divide-stone-100">
-              {products.map((p) => (
+              {products
+                .filter((p) => Boolean(p?.id))
+                .map((p) => (
                 <div key={p.id} className="py-3.5 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3 min-w-0">
                     <img
@@ -3999,7 +5905,7 @@ export function AdminDashboardView({
                         placeholder={
                           cfgLogoUrl.startsWith('data:image/')
                             ? 'Logo cargado desde dispositivo (listo para guardar)'
-                            : 'O pega URL HTTPS del logo (vacío = Vida Libre)'
+                            : 'O pega URL HTTPS del logo (vacío = Venta Libre)'
                         }
                         className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
                       />
@@ -4476,7 +6382,9 @@ export function AdminDashboardView({
                 </div>
               ) : (
                 <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
-                  {ipRecords.map((rec) => {
+                  {ipRecords
+                    .filter((rec) => Boolean(rec?.id))
+                    .map((rec) => {
                     const lockedUntilMs = rec.bloqueadoHasta ? Date.parse(rec.bloqueadoHasta) : 0;
                     const isLocked = lockedUntilMs > Date.now();
                     return (
@@ -4609,7 +6517,7 @@ export function AdminDashboardView({
                     Catálogo General · {config.storeName}
                   </option>
                   {managers
-                    .filter((m) => m.active)
+                    .filter((m) => Boolean(m?.id && m.active))
                     .map((mgr) => (
                       <option key={mgr.id} value={mgr.id}>
                         {mgr.companyName} · {mgr.managerName}
@@ -4698,6 +6606,49 @@ export function AdminDashboardView({
                     <ExternalLink className="w-3.5 h-3.5" />
                     Probar vista solo catálogo (sin Admin ni Gerencia)
                   </a>
+
+                  <div className="pt-2 border-t border-stone-200 space-y-2">
+                    <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider">
+                      Enlace externo: Panel Cliente aislado
+                    </p>
+                    <p className="text-xs font-mono-num text-stone-700 break-all select-all bg-stone-50 border border-stone-200 rounded-xl p-2.5">
+                      {buildManagerClientPortalUrl(waManagerId || (!isSuperAdmin ? effectiveManager?.id : undefined))}
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyText(
+                            'modal-client-portal-link',
+                            buildManagerClientPortalUrl(
+                              waManagerId || (!isSuperAdmin ? effectiveManager?.id : undefined)
+                            )
+                          )
+                        }
+                        className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-50"
+                      >
+                        {copiedKey === 'modal-client-portal-link' ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-800" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedKey === 'modal-client-portal-link'
+                          ? 'Panel Cliente copiado'
+                          : 'Copiar Panel Cliente'}
+                      </button>
+                      <a
+                        href={buildManagerClientPortalUrl(
+                          waManagerId || (!isSuperAdmin ? effectiveManager?.id : undefined)
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Abrir Panel Cliente
+                      </a>
+                    </div>
+                  </div>
                 </div>
               );
             })()}

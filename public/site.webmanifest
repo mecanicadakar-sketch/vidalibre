@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Vida Libre Catalogo",
-  "short_name": "Vida Libre",
+  "name": "Venta Libre Catalogo",
+  "short_name": "Venta Libre",
   "description": "Catálogo interactivo por WhatsApp, gestión de pedidos y notificaciones push en tiempo real.",
   "start_url": "/",
   "scope": "/",

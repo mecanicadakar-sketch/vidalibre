@@ -189,7 +189,7 @@ export function CartCheckoutDrawer({
         '+595975635770'
       ).replace(/[^\d]/g, '');
       const lines = [
-        `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Vida Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
+        `Hola *${activeManager?.companyName || storeConfig?.storeName || 'Venta Libre Catalogo'}*, confirmo mi pedido *${orderCode}*:`,
         `• Cliente: ${fallbackOrder.customerName} (${clientCode})`,
         fallbackOrder.ruc ? `• RUC / Doc: ${fallbackOrder.ruc}` : '',
         `• Teléfono: ${fallbackOrder.customerPhone}`,

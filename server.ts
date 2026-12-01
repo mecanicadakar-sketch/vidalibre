@@ -13,7 +13,14 @@ import { getAuth } from 'firebase-admin/auth';
 import checkIpHandler from './api/check-ip.js';
 import authAdminHandler from './api/auth-admin.js';
 import authPinHandler from './api/auth-pin.js';
-import { verifySessionToken } from './api/_firebase.js';
+import clientsHandler from './api/clients.js';
+import {
+  computePinAccessId,
+  resetIpAttempts,
+  signSessionToken,
+  verifyAnySessionCaller,
+  verifySessionToken,
+} from './api/_firebase.js';
 import type {
   ChannelToggles,
   CurrencyCode,
@@ -33,6 +40,7 @@ import type {
   RealtimeNotification,
   StoreConfig,
   UserNotificationPreferences,
+  UsuarioSistemaRecord,
   WhatsAppCloudCredentialsStatus,
   WhatsAppMessageLog,
 } from './src/types.ts';
@@ -81,6 +89,7 @@ interface PersistedStore {
   whatsappCloud?: StoredWhatsAppCloudCredentials;
   vapidKeys?: { publicKey: string; privateKey: string };
   managers: StoredManager[];
+  usuarios: UsuarioSistemaRecord[];
   products: Product[];
   orders: StoredOrder[];
   customers: CustomerProfile[];
@@ -351,7 +360,7 @@ function createInitialStore(): PersistedStore {
 
   return {
     config: {
-      storeName: 'Vida Libre Catalogo',
+      storeName: 'Venta Libre Catalogo',
       whatsappNumber: process.env.WHATSAPP_BUSINESS_NUMBER || DEFAULT_ADMIN_WHATSAPP,
       currency: 'USD',
       welcomeMessage:
@@ -363,6 +372,7 @@ function createInitialStore(): PersistedStore {
       updatedAt: now,
     },
     managers: [],
+    usuarios: [],
     products: initialProducts,
     orders: [],
     customers: [],
@@ -414,8 +424,12 @@ function loadStore(): PersistedStore {
       loadedConfig.updatedAt = new Date().toISOString();
       migrated = true;
     }
-    if (loadedConfig.storeName === 'Mercadía Studio' || loadedConfig.storeName === 'Mercadía WhatsApp Commerce') {
-      loadedConfig.storeName = 'Vida Libre Catalogo';
+    if (
+      loadedConfig.storeName === 'Mercadía Studio' ||
+      loadedConfig.storeName === 'Mercadía WhatsApp Commerce' ||
+      loadedConfig.storeName === 'Vida Libre Catalogo'
+    ) {
+      loadedConfig.storeName = 'Venta Libre Catalogo';
       loadedConfig.updatedAt = new Date().toISOString();
       migrated = true;
     }
@@ -498,6 +512,7 @@ function loadStore(): PersistedStore {
       whatsappCloud: loadedWhatsappCloud,
       vapidKeys: loadedVapid,
       managers: Array.isArray(parsed.managers) ? parsed.managers : [],
+      usuarios: Array.isArray(parsed.usuarios) ? parsed.usuarios : [],
       products:
         Array.isArray(parsed.products) && parsed.products.length > 0
           ? parsed.products
@@ -560,11 +575,12 @@ function sanitizeOrderForClient(order: StoredOrder): Order {
   return publicFields;
 }
 
-function sanitizeManagerForAdmin(manager: StoredManager): Manager {
-  const { passwordHash, ...rest } = manager;
+function sanitizeManagerForAdmin(manager: StoredManager, includeAccessPin = false): Manager {
+  const { passwordHash, accessPin, ...rest } = manager;
   return {
     ...rest,
-    hasPassword: Boolean(passwordHash),
+    hasPassword: Boolean(passwordHash || accessPin),
+    ...(includeAccessPin && accessPin ? { accessPin } : {}),
   };
 }
 
@@ -1147,8 +1163,16 @@ async function verifyAnyUserBearer(authHeader: string | undefined): Promise<Veri
 interface StaffUser {
   uid: string;
   email: string;
-  role: 'super_admin' | 'manager' | 'unauthorized';
+  role: 'super_admin' | 'manager' | 'cliente' | 'unauthorized';
   manager: Manager | null;
+  clientMeta?: {
+    nombre?: string;
+    empresa?: string;
+    clientCode?: string;
+    customerPhone?: string;
+    ruc?: string;
+    credHash?: string;
+  };
 }
 
 function upsertServerManagerFromRecord(mgr: Manager) {
@@ -1239,7 +1263,25 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
     }
     const matchedMgr = sess.managerId
       ? store.managers.find((m) => m.id === sess.managerId)
-      : store.managers.find((m) => m.username && m.username === sess.username);
+      : sess.role === 'manager'
+        ? store.managers.find((m) => m.username && m.username === sess.username)
+        : undefined;
+    if (sess.role === 'cliente' || sess.role === 'personal') {
+      return {
+        uid: String(sess.uid || sess.username || 'cliente'),
+        email: String(sess.email || `@${sess.username || 'cliente'}`),
+        role: 'cliente',
+        manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
+        clientMeta: {
+          nombre: typeof sess.nombre === 'string' ? sess.nombre : undefined,
+          empresa: typeof sess.empresa === 'string' ? sess.empresa : undefined,
+          clientCode: typeof sess.clientCode === 'string' ? sess.clientCode : undefined,
+          customerPhone: typeof sess.customerPhone === 'string' ? sess.customerPhone : undefined,
+          ruc: typeof sess.ruc === 'string' ? sess.ruc : undefined,
+          credHash: typeof sess.credHash === 'string' ? sess.credHash : undefined,
+        },
+      };
+    }
     return {
       uid: String(sess.uid || matchedMgr?.id || sess.username || 'staff'),
       email: String(sess.email || `@${sess.username || 'staff'}`),
@@ -1344,7 +1386,7 @@ async function requireStaff(req: AuthedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Se requiere iniciar sesión con una cuenta verificada.' });
     return;
   }
-  if (staff.role === 'unauthorized') {
+  if (staff.role === 'unauthorized' || staff.role === 'cliente') {
     res.status(403).json({
       error: 'Esta cuenta no está habilitada como Administrador General ni como Gerente activo.',
     });
@@ -2191,9 +2233,11 @@ async function startServer() {
     if (firebaseTarget && store.managers.length === 0 && store.orders.length === 0) {
       const fsProducts = await runFirestoreActiveProductsQueryRest();
       if (fsProducts.length > 0) {
-        const mergedMap = new Map<string, Product>(store.products.map((p) => [p.id, p]));
+        const mergedMap = new Map<string, Product>(
+          store.products.filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+        );
         for (const fp of fsProducts) {
-          if (!mergedMap.has(fp.id)) {
+          if (fp?.id && !mergedMap.has(fp.id)) {
             mergedMap.set(fp.id, fp);
           }
         }
@@ -3075,8 +3119,396 @@ async function startServer() {
   app.all(['/api/auth-admin', '/api/auth-admin.js'], (req: Request, res: Response) => {
     void authAdminHandler(req, res);
   });
-  app.all(['/api/auth-pin', '/api/auth-pin.js'], (req: Request, res: Response) => {
+  app.all(['/api/auth-pin', '/api/auth-pin.js'], async (req: Request, res: Response) => {
+    if (req.method === 'POST') {
+      const body = (req.body || {}) as { role?: string; username?: string; pin?: string };
+      const requestedRole =
+        body.role === 'cliente' || body.role === 'personal' ? 'cliente' : 'gerente';
+      const cleanUser = normalizeManagerUsername(String(body.username || ''));
+      const cleanPin = String(body.pin || '').trim();
+
+      if (cleanUser && cleanPin.length >= 4) {
+        if (requestedRole === 'gerente') {
+          const localMgr = store.managers.find((m) => m.username && m.username === cleanUser);
+          const pinOk =
+            localMgr &&
+            ((localMgr.passwordHash && verifyManagerPassword(cleanPin, localMgr.passwordHash)) ||
+              (localMgr.accessPin && localMgr.accessPin === cleanPin));
+          if (localMgr && pinOk) {
+            if (!localMgr.active) {
+              res.status(403).json({
+                error: 'Esta cuenta de gerente está pausada. Contacta al Administrador General.',
+              });
+              return;
+            }
+            const credHash = computePinAccessId('gerente', cleanUser, cleanPin);
+            const uid = `pin_gerente_${cleanUser}`;
+            const token = signSessionToken({
+              role: 'manager',
+              staffRole: 'gerente',
+              username: cleanUser,
+              uid,
+              nombre: localMgr.managerName,
+              empresa: localMgr.companyName,
+              managerId: localMgr.id,
+              email: localMgr.ownerEmail || `@${cleanUser}`,
+              credHash,
+            });
+            await resetIpAttempts(req.ip || '127.0.0.1').catch(() => {});
+            res.json({
+              ok: true,
+              token,
+              role: 'manager',
+              staffRole: 'gerente',
+              email: localMgr.ownerEmail || `@${cleanUser}`,
+              nombre: localMgr.managerName,
+              empresa: localMgr.companyName,
+              managerId: localMgr.id,
+              credHash,
+              manager: sanitizeManagerForAdmin(localMgr),
+              ipStatus: {
+                ip: req.ip || 'Local',
+                intentos: 0,
+                maxIntentos: 3,
+                bloqueado: false,
+                bloqueadoHasta: null,
+                minutosRestantes: 0,
+              },
+            });
+            return;
+          }
+        } else {
+          const localClient = store.usuarios.find(
+            (u) =>
+              (u.role === 'cliente' || u.role === 'personal') &&
+              u.username &&
+              u.username.toLowerCase() === cleanUser &&
+              u.accessPin &&
+              u.accessPin === cleanPin
+          );
+          if (localClient) {
+            if (!localClient.activa || !localClient.licenciaActiva) {
+              res.status(403).json({
+                error: 'Esta cuenta de cliente está pausada. Contacta al comercio o al Administrador.',
+              });
+              return;
+            }
+            const credHash = computePinAccessId('cliente', cleanUser, cleanPin);
+            const matchedMgr = localClient.managerId
+              ? store.managers.find((m) => m.id === localClient.managerId)
+              : undefined;
+            const uid = `pin_cliente_${cleanUser}`;
+            const token = signSessionToken({
+              role: 'cliente',
+              staffRole: 'cliente',
+              username: cleanUser,
+              uid,
+              nombre: localClient.nombre,
+              empresa: localClient.empresa || matchedMgr?.companyName || store.config.storeName,
+              managerId: localClient.managerId || undefined,
+              email: localClient.email || `@${cleanUser}`,
+              clientCode: localClient.clientCode || undefined,
+              customerPhone: localClient.whatsappNumber || undefined,
+              ruc: localClient.ruc || undefined,
+              credHash,
+            });
+            await resetIpAttempts(req.ip || '127.0.0.1').catch(() => {});
+            res.json({
+              ok: true,
+              token,
+              role: 'cliente',
+              staffRole: 'cliente',
+              email: localClient.email || `@${cleanUser}`,
+              nombre: localClient.nombre,
+              empresa: localClient.empresa || matchedMgr?.companyName || store.config.storeName,
+              managerId: localClient.managerId || null,
+              clientCode: localClient.clientCode || null,
+              customerPhone: localClient.whatsappNumber || null,
+              ruc: localClient.ruc || null,
+              credHash,
+              manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
+              ipStatus: {
+                ip: req.ip || 'Local',
+                intentos: 0,
+                maxIntentos: 3,
+                bloqueado: false,
+                bloqueadoHasta: null,
+                minutosRestantes: 0,
+              },
+            });
+            return;
+          }
+        }
+      }
+    }
     void authPinHandler(req, res);
+  });
+
+  app.all(['/api/clients', '/api/clients.js'], async (req: Request, res: Response) => {
+    const caller = await verifyAnySessionCaller(req.headers.authorization);
+    const urlObj = new URL(req.url || '/api/clients', 'http://localhost');
+    const action = urlObj.searchParams.get('action') || '';
+
+    if (!caller) {
+      res.status(401).json({ error: 'Sesión requerida para consultar clientes o pedidos.' });
+      return;
+    }
+
+    if (req.method === 'GET' && action === 'my-orders') {
+      const cleanCode = String(caller.clientCode || '').trim().toUpperCase();
+      const cleanEmail = String(caller.email || '').trim().toLowerCase();
+      const cleanPhoneDigits = String(caller.customerPhone || '').replace(/[^\d]/g, '');
+      const cleanRuc = String(caller.ruc || '').trim().toUpperCase();
+
+      const baseUrl = getBaseUrl(req);
+      const localMatches = store.orders
+        .filter((o) => {
+          if (caller.managerId && o.managerId && o.managerId !== caller.managerId) return false;
+          if (cleanCode && (o.clientCode || '').trim().toUpperCase() === cleanCode) return true;
+          if (
+            cleanEmail &&
+            cleanEmail.includes('@') &&
+            (o.customerEmail || '').trim().toLowerCase() === cleanEmail
+          ) {
+            return true;
+          }
+          const orderDigits = (o.customerPhone || '').replace(/[^\d]/g, '');
+          if (cleanPhoneDigits.length >= 7 && orderDigits.length >= 7) {
+            if (orderDigits.slice(-7) === cleanPhoneDigits.slice(-7)) return true;
+          }
+          if (cleanRuc && cleanRuc.length >= 4 && (o.ruc || '').trim().toUpperCase() === cleanRuc) {
+            return true;
+          }
+          return false;
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 50)
+        .map((o) => ({
+          id: o.id,
+          orderCode: o.orderCode,
+          clientCode: o.clientCode,
+          customerName: o.customerName,
+          customerPhone: o.customerPhone,
+          ruc: o.ruc,
+          customerEmail: o.customerEmail,
+          shippingAddress: o.shippingAddress,
+          billingDate: o.billingDate,
+          totalCents: o.totalCents,
+          currency: o.currency,
+          status: o.status,
+          paymentStatus: o.paymentStatus,
+          paymentMethod: o.paymentMethod,
+          itemsSummary:
+            o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
+          items: o.items,
+          managerId: o.managerId,
+          managerCompany: o.managerCompany,
+          managerWhatsapp: o.managerWhatsapp,
+          trackingToken: o.accessToken,
+          trackingUrl: `${baseUrl}/?pedido=${encodeURIComponent(o.id)}&token=${encodeURIComponent(o.accessToken)}`,
+          createdAt: o.createdAt,
+          updatedAt: o.updatedAt,
+        }));
+
+      if (localMatches.length > 0) {
+        res.json({ ok: true, orders: localMatches, source: 'express_store' });
+        return;
+      }
+      void clientsHandler(req, res);
+      return;
+    }
+
+    if (caller.role !== 'super_admin' && caller.role !== 'manager') {
+      res.status(403).json({ error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
+      return;
+    }
+
+    // In local Express mode, store clients in store.usuarios if Firebase Admin SDK is not configured
+    const hasAdminSa = Boolean(
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+        (process.env.FIREBASE_CLIENT_EMAIL?.trim() && process.env.FIREBASE_PRIVATE_KEY?.trim())
+    );
+    if (hasAdminSa) {
+      void clientsHandler(req, res);
+      return;
+    }
+
+    if (req.method === 'GET') {
+      const scoped = store.usuarios
+        .filter((u) => {
+          if (u.role !== 'cliente' && u.role !== 'personal') return false;
+          if (caller.role === 'manager' && caller.managerId) {
+            return u.managerId === caller.managerId;
+          }
+          return true;
+        })
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      res.json({ ok: true, clients: scoped, source: 'express_store' });
+      return;
+    }
+
+    if (req.method === 'POST' || req.method === 'PUT') {
+      const body = (req.body || {}) as {
+        id?: string;
+        nombre?: string;
+        username?: string;
+        pin?: string;
+        accessPin?: string;
+        email?: string;
+        whatsappNumber?: string;
+        ruc?: string;
+        clientCode?: string;
+        empresa?: string;
+        managerId?: string;
+        activa?: boolean;
+      };
+      const clientId = String(body.id || `cli_${crypto.randomUUID().slice(0, 8)}`).replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
+      const nombre = String(body.nombre || '').trim().slice(0, 120);
+      const username = body.username ? normalizeManagerUsername(String(body.username)) : '';
+      const rawPin = String(body.pin || body.accessPin || '').trim().slice(0, 64);
+      const email = body.email ? String(body.email).trim().toLowerCase().slice(0, 254) : '';
+      const whatsappNumber = body.whatsappNumber
+        ? String(body.whatsappNumber).trim().slice(0, 24)
+        : '';
+      const ruc = body.ruc ? String(body.ruc).trim().slice(0, 32) : '';
+      const clientCode = body.clientCode ? String(body.clientCode).trim().toUpperCase().slice(0, 24) : '';
+      const targetManagerId =
+        caller.role === 'manager' ? caller.managerId : String(body.managerId || '').trim() || undefined;
+      const activa = body.activa !== false;
+
+      if (nombre.length < 2) {
+        res.status(400).json({ error: 'Ingresa el nombre del cliente (mín. 2 caracteres).' });
+        return;
+      }
+      if (!username && !email) {
+        res.status(400).json({
+          error: 'Ingresa un Usuario + Contraseña/PIN o un correo Google para el cliente.',
+        });
+        return;
+      }
+      if (username && !isValidManagerUsername(username)) {
+        res.status(400).json({
+          error: 'El usuario debe tener entre 3 y 40 caracteres (letras, números, ".", "_" o "-").',
+        });
+        return;
+      }
+
+      const existingIdx = store.usuarios.findIndex((u) => u.id === clientId);
+      const existing = existingIdx >= 0 ? store.usuarios[existingIdx] : undefined;
+      if (
+        existing &&
+        caller.role === 'manager' &&
+        caller.managerId &&
+        existing.managerId &&
+        existing.managerId !== caller.managerId
+      ) {
+        res.status(403).json({ error: 'No tienes permiso para modificar clientes de otra sucursal.' });
+        return;
+      }
+
+      const effectivePin = rawPin || existing?.accessPin || '';
+      if (username && effectivePin.length < 4) {
+        res.status(400).json({
+          error: 'La contraseña o PIN del cliente debe tener al menos 4 caracteres.',
+        });
+        return;
+      }
+
+      const duplicateUser = username
+        ? store.usuarios.find(
+            (u) =>
+              u.id !== clientId &&
+              (u.role === 'cliente' || u.role === 'personal') &&
+              u.username?.toLowerCase() === username
+          )
+        : undefined;
+      if (duplicateUser) {
+        res.status(400).json({ error: `Ya existe un cliente registrado con el usuario @${username}.` });
+        return;
+      }
+
+      const matchedMgr = targetManagerId
+        ? store.managers.find((m) => m.id === targetManagerId)
+        : undefined;
+      const empresa =
+        String(body.empresa || '').trim().slice(0, 120) ||
+        matchedMgr?.companyName ||
+        store.config.storeName;
+
+      const now = new Date().toISOString();
+      const record: UsuarioSistemaRecord = {
+        id: clientId,
+        role: 'cliente',
+        username: username || undefined,
+        accessPin: effectivePin || undefined,
+        email: email || undefined,
+        nombre,
+        empresa,
+        whatsappNumber: whatsappNumber || undefined,
+        ruc: ruc || undefined,
+        clientCode: clientCode || undefined,
+        managerId: targetManagerId || undefined,
+        managerUid: caller.uid || undefined,
+        managerOwnerEmail:
+          caller.email && caller.email.includes('@') ? caller.email.toLowerCase() : undefined,
+        activa,
+        licenciaActiva: activa,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      };
+
+      if (existingIdx >= 0) {
+        store.usuarios[existingIdx] = record;
+      } else {
+        store.usuarios = [record, ...store.usuarios];
+      }
+
+      if (clientCode && /^CLI-[A-Z0-9]{4,12}$/.test(clientCode)) {
+        const custIdx = store.customers.findIndex((c) => c.clientCode === clientCode);
+        const custProfile: CustomerProfile = {
+          clientCode,
+          customerName: nombre,
+          customerPhone: whatsappNumber || '+595981000000',
+          ruc: ruc || 'Sin especificar',
+          customerEmail: email || undefined,
+          createdAt: custIdx >= 0 ? store.customers[custIdx].createdAt : now,
+          updatedAt: now,
+        };
+        if (custIdx >= 0) {
+          store.customers[custIdx] = { ...store.customers[custIdx], ...custProfile };
+        } else {
+          store.customers = [custProfile, ...store.customers];
+        }
+      }
+
+      saveStore();
+      res.json({ ok: true, client: record, source: 'express_store' });
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      const clientId = String(urlObj.searchParams.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const existing = store.usuarios.find((u) => u.id === clientId);
+      if (
+        existing &&
+        caller.role === 'manager' &&
+        caller.managerId &&
+        existing.managerId &&
+        existing.managerId !== caller.managerId
+      ) {
+        res.status(403).json({ error: 'No puedes eliminar clientes de otro comercio.' });
+        return;
+      }
+      store.usuarios = store.usuarios.filter((u) => u.id !== clientId);
+      saveStore();
+      res.json({ ok: true, id: clientId });
+      return;
+    }
+
+    res.status(405).json({ error: 'Método no permitido' });
   });
 
   // --- PROTECTED STAFF & ADMIN ENDPOINTS ---
@@ -3099,7 +3531,7 @@ async function startServer() {
         orders: store.orders.map(sanitizeOrderForClient),
         products: store.products,
         config: store.config,
-        managers: store.managers.map(sanitizeManagerForAdmin),
+        managers: store.managers.map((m) => sanitizeManagerForAdmin(m, true)),
         customers: store.customers,
         whatsappLogs: store.whatsappLogs,
         notifications: store.notifications.filter((n) => n.role === 'admin'),
@@ -3107,7 +3539,13 @@ async function startServer() {
       return;
     }
 
-    const managerId = staff.manager!.id;
+    if (!staff.manager?.id) {
+      res.status(403).json({
+        error: 'No se encontró una gerencia activa asociada a esta sesión.',
+      });
+      return;
+    }
+    const managerId = staff.manager.id;
     const managerOrders = store.orders.filter((o) => o.managerId === managerId);
     const managerClientCodes = new Set(
       managerOrders.map((o) => o.clientCode).filter((c): c is string => Boolean(c))
@@ -3118,7 +3556,7 @@ async function startServer() {
       orders: managerOrders.map(sanitizeOrderForClient),
       products: store.products,
       config: store.config,
-      managers: [staff.manager!],
+      managers: [staff.manager],
       customers: store.customers.filter((c) => managerClientCodes.has(c.clientCode)),
       whatsappLogs: store.whatsappLogs.filter((l) => l.managerId === managerId),
       notifications: store.notifications.filter(
@@ -3181,7 +3619,9 @@ async function startServer() {
     }
 
     if (Array.isArray(body.products)) {
-      const existingProducts = new Map<string, Product>(store.products.map((p) => [p.id, p]));
+      const existingProducts = new Map<string, Product>(
+        store.products.filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+      );
       for (const incoming of body.products.slice(0, 200)) {
         if (!incoming || !incoming.id || !incoming.name) continue;
         const safeImg = isSafeProductImageUrl(String(incoming.imageUrl || ''))
@@ -3208,7 +3648,9 @@ async function startServer() {
     }
 
     if (Array.isArray(body.managers)) {
-      const existingById = new Map<string, StoredManager>(store.managers.map((m) => [m.id, m]));
+      const existingById = new Map<string, StoredManager>(
+        store.managers.filter((m) => Boolean(m?.id)).map((m) => [m.id, m])
+      );
       for (const incoming of body.managers.slice(0, 100)) {
         if (!incoming || !incoming.id || !incoming.managerName) continue;
         const prev = existingById.get(incoming.id);
@@ -3311,7 +3753,7 @@ async function startServer() {
   app.get('/api/admin/managers', requireStaff, (req: AuthedRequest, res: Response) => {
     const staff = req.staffUser!;
     if (staff.role === 'super_admin') {
-      res.json({ managers: store.managers.map(sanitizeManagerForAdmin) });
+      res.json({ managers: store.managers.map((m) => sanitizeManagerForAdmin(m, true)) });
       return;
     }
     res.json({ managers: staff.manager ? [staff.manager] : [] });
@@ -3373,13 +3815,13 @@ async function startServer() {
       res.status(400).json({ error: 'Ya existe un gerente registrado con ese usuario.' });
       return;
     }
-    if (password && (password.length < 6 || password.length > 128)) {
-      res.status(400).json({ error: 'La clave del gerente debe tener entre 6 y 128 caracteres.' });
+    if (password && (password.length < 4 || password.length > 64)) {
+      res.status(400).json({ error: 'La clave o PIN del gerente debe tener entre 4 y 64 caracteres.' });
       return;
     }
     if (username && !password) {
       res.status(400).json({
-        error: 'Ingresa una clave de al menos 6 caracteres para el usuario del gerente.',
+        error: 'Ingresa una clave o PIN de al menos 4 caracteres para el usuario del gerente.',
       });
       return;
     }
@@ -3401,6 +3843,7 @@ async function startServer() {
       id,
       username,
       passwordHash: password ? hashManagerPassword(password) : undefined,
+      accessPin: password ? password.slice(0, 64) : undefined,
       ownerEmail,
       managerName,
       companyName,
@@ -3418,7 +3861,7 @@ async function startServer() {
 
     store.managers = [newManager, ...store.managers];
     saveStore();
-    res.status(201).json({ manager: sanitizeManagerForAdmin(newManager) });
+    res.status(201).json({ manager: sanitizeManagerForAdmin(newManager, true) });
   });
 
   app.put('/api/admin/managers/:id', requireStaff, (req: AuthedRequest, res: Response) => {
@@ -3480,13 +3923,13 @@ async function startServer() {
     }
 
     const incomingPassword = body.password !== undefined ? String(body.password) : '';
-    if (incomingPassword && (incomingPassword.length < 6 || incomingPassword.length > 128)) {
-      res.status(400).json({ error: 'La clave debe tener entre 6 y 128 caracteres.' });
+    if (incomingPassword && (incomingPassword.length < 4 || incomingPassword.length > 64)) {
+      res.status(400).json({ error: 'La clave o PIN debe tener entre 4 y 64 caracteres.' });
       return;
     }
-    if (nextUsername && !current.passwordHash && !incomingPassword) {
+    if (nextUsername && !current.passwordHash && !current.accessPin && !incomingPassword) {
       res.status(400).json({
-        error: 'Debes asignar una clave de al menos 6 caracteres para habilitar este usuario.',
+        error: 'Debes asignar una clave o PIN de al menos 4 caracteres para habilitar este usuario.',
       });
       return;
     }
@@ -3533,6 +3976,10 @@ async function startServer() {
       ...current,
       username: nextUsername,
       passwordHash: incomingPassword ? hashManagerPassword(incomingPassword) : current.passwordHash,
+      accessPin:
+        staff.role === 'super_admin' && incomingPassword
+          ? incomingPassword.slice(0, 64)
+          : current.accessPin,
       ownerEmail: nextOwnerEmail,
       managerName,
       companyName,
@@ -3567,7 +4014,7 @@ async function startServer() {
 
     store.managers[idx] = updated;
     saveStore();
-    res.json({ manager: sanitizeManagerForAdmin(updated) });
+    res.json({ manager: sanitizeManagerForAdmin(updated, staff.role === 'super_admin') });
   });
 
   app.delete('/api/admin/managers/:id', requireSuperAdmin, (req: AuthedRequest, res: Response) => {
@@ -3677,6 +4124,259 @@ async function startServer() {
     }
 
     res.json({ order: publicOrder, whatsappUrl });
+  });
+
+  app.post('/api/admin/orders/:id/pos-checkout', requireStaff, async (req: AuthedRequest, res: Response) => {
+    const staff = req.staffUser!;
+    const order = store.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'Pedido no encontrado.' });
+      return;
+    }
+    if (staff.role === 'manager' && order.managerId !== staff.manager?.id) {
+      res.status(403).json({ error: 'Solo puedes cobrar pedidos asignados a tu gerencia.' });
+      return;
+    }
+    if (order.status === 'cancelled') {
+      res.status(400).json({ error: 'No se puede cobrar en caja un pedido cancelado.' });
+      return;
+    }
+
+    const body = req.body as {
+      items?: Array<{ productId: string; quantity: number }>;
+      customerName?: string;
+      customerPhone?: string;
+      ruc?: string;
+      shippingAddress?: string;
+      paymentMethod?: PaymentMethod;
+      discountCents?: number;
+      cashReceivedCents?: number;
+      note?: string;
+      notifyWhatsapp?: boolean;
+    };
+
+    const nextItems: OrderItem[] = [];
+    if (Array.isArray(body.items) && body.items.length > 0) {
+      for (const entry of body.items.slice(0, 30)) {
+        const pid = String(entry.productId || '').trim();
+        const qty = Math.max(1, Math.min(999, Math.round(Number(entry.quantity || 1))));
+        if (!pid) continue;
+        const catalogProd = store.products.find((p) => p.id === pid);
+        const existingItem = order.items.find((it) => it.productId === pid);
+        const unitPriceCents =
+          catalogProd?.priceCents ?? existingItem?.unitPriceCents ?? 0;
+        const name = catalogProd?.name || existingItem?.name || pid;
+        const imageUrl =
+          catalogProd?.imageUrl ||
+          existingItem?.imageUrl ||
+          '/src/assets/images/product_espresso_set_1795709295047.jpg';
+        nextItems.push({
+          productId: pid,
+          name,
+          imageUrl,
+          unitPriceCents,
+          quantity: qty,
+          lineTotalCents: unitPriceCents * qty,
+        });
+      }
+    }
+
+    const finalItems = nextItems.length > 0 ? nextItems : order.items;
+    const subtotalCents = finalItems.reduce((sum, item) => sum + item.lineTotalCents, 0);
+    const discountCents = Math.max(
+      0,
+      Math.min(subtotalCents, Math.round(Number(body.discountCents || 0)))
+    );
+    const totalCents = Math.max(0, subtotalCents - discountCents);
+
+    const paymentMethod: PaymentMethod =
+      body.paymentMethod === 'stripe_card' ||
+      body.paymentMethod === 'whatsapp_transfer' ||
+      body.paymentMethod === 'cash_on_delivery'
+        ? body.paymentMethod
+        : order.paymentMethod;
+
+    const cashReceivedCents =
+      typeof body.cashReceivedCents === 'number' && Number.isFinite(body.cashReceivedCents)
+        ? Math.max(0, Math.round(body.cashReceivedCents))
+        : paymentMethod === 'cash_on_delivery'
+          ? totalCents
+          : undefined;
+    const changeCents =
+      paymentMethod === 'cash_on_delivery' &&
+      typeof cashReceivedCents === 'number' &&
+      cashReceivedCents >= totalCents
+        ? cashReceivedCents - totalCents
+        : 0;
+
+    if (body.customerName && body.customerName.trim().length >= 2) {
+      order.customerName = body.customerName.trim().slice(0, 120);
+    }
+    if (body.customerPhone && body.customerPhone.trim().length >= 7) {
+      order.customerPhone = body.customerPhone.trim().slice(0, 24);
+    }
+    if (typeof body.ruc === 'string') {
+      order.ruc = body.ruc.trim().slice(0, 32) || undefined;
+    }
+    if (body.shippingAddress && body.shippingAddress.trim().length >= 4) {
+      order.shippingAddress = body.shippingAddress.trim().slice(0, 300);
+    }
+    const note = body.note ? String(body.note).trim().slice(0, 200) : undefined;
+    if (note) {
+      order.notes = note;
+    }
+
+    const ticketNumber =
+      order.ticketNumber ||
+      `TKT-${order.orderCode.replace(/[^A-Z0-9]/gi, '').slice(-4).toUpperCase() || 'POS'}-${Math.floor(100 + Math.random() * 900)}`;
+
+    order.items = finalItems;
+    order.totalCents = totalCents;
+    order.paymentMethod = paymentMethod;
+    order.paymentStatus = 'paid';
+    order.ticketNumber = ticketNumber;
+    order.discountCents = discountCents;
+    if (typeof cashReceivedCents === 'number') {
+      order.cashReceivedCents = cashReceivedCents;
+    }
+    order.changeCents = changeCents;
+
+    const now = new Date().toISOString();
+    if (order.status === 'pending_payment') {
+      order.status = 'paid';
+    }
+    order.updatedAt = now;
+    order.timeline.push({
+      status: order.status,
+      label: `Cobrado en Caja · ${ticketNumber}`,
+      timestamp: now,
+      note:
+        note ||
+        `Ticket ${ticketNumber} emitido (${formatMoney(totalCents, order.currency)})`,
+    });
+
+    const mgr = order.managerId
+      ? store.managers.find((m) => m.id === order.managerId)
+      : staff.manager || null;
+    const companyName = order.managerCompany || mgr?.companyName || store.config.storeName;
+    const companyRuc = mgr?.companyRuc;
+    const baseUrl = getBaseUrl(req);
+    const trackingUrl = `${baseUrl}/?pedido=${encodeURIComponent(order.id)}&token=${encodeURIComponent(order.accessToken)}`;
+
+    const ticketItemLines = finalItems.map(
+      (it) =>
+        `• ${it.quantity}x ${it.name} (${formatMoney(it.unitPriceCents, order.currency)}) = *${formatMoney(it.lineTotalCents, order.currency)}*`
+    );
+    const methodLabel =
+      paymentMethod === 'cash_on_delivery'
+        ? 'Efectivo'
+        : paymentMethod === 'whatsapp_transfer'
+          ? 'Transferencia bancaria'
+          : 'Tarjeta / POS';
+
+    const waLines = [
+      `*TICKET DE VENTA · ${ticketNumber}*`,
+      `*${companyName}*${companyRuc ? ` · RUC ${companyRuc}` : ''}`,
+      `Pedido: ${order.orderCode}${order.clientCode ? ` · Cliente ${order.clientCode}` : ''}`,
+      `Estado: *PAGADO*`,
+      '',
+      `*Cliente:* ${order.customerName}`,
+      ...(order.ruc ? [`RUC / CI: ${order.ruc}`] : []),
+      ...(order.customerPhone ? [`WhatsApp: ${order.customerPhone}`] : []),
+      ...(order.shippingAddress ? [`Dirección: ${order.shippingAddress}`] : []),
+      '',
+      `*Artículos:*`,
+      ...ticketItemLines,
+      '',
+      ...(discountCents > 0
+        ? [
+            `Subtotal: ${formatMoney(subtotalCents, order.currency)}`,
+            `Descuento: -${formatMoney(discountCents, order.currency)}`,
+          ]
+        : []),
+      `*TOTAL COBRADO: ${formatMoney(totalCents, order.currency)}*`,
+      `Método de pago: ${methodLabel}`,
+      ...(paymentMethod === 'cash_on_delivery' &&
+      typeof cashReceivedCents === 'number' &&
+      cashReceivedCents > 0
+        ? [
+            `Recibido: ${formatMoney(cashReceivedCents, order.currency)} · Vuelto: ${formatMoney(changeCents, order.currency)}`,
+          ]
+        : []),
+      ...(note ? [`Nota: ${note}`] : []),
+      '',
+      `Seguimiento en vivo: ${trackingUrl}`,
+    ];
+    const waText = waLines.join('\n');
+    const whatsappUrl = `https://wa.me/${normalizePhone(order.customerPhone)}?text=${encodeURIComponent(waText)}`;
+
+    const ticket = {
+      ticketNumber,
+      issuedAt: now,
+      orderId: order.id,
+      orderCode: order.orderCode,
+      clientCode: order.clientCode,
+      customerName: order.customerName,
+      customerPhone: order.customerPhone,
+      ruc: order.ruc,
+      customerEmail: order.customerEmail,
+      shippingAddress: order.shippingAddress,
+      items: finalItems,
+      subtotalCents,
+      discountCents,
+      totalCents,
+      currency: order.currency,
+      paymentMethod,
+      paymentStatus: order.paymentStatus,
+      ...(typeof cashReceivedCents === 'number' ? { cashReceivedCents } : {}),
+      changeCents,
+      cashierName: staff.email || mgr?.managerName || 'Caja',
+      companyName,
+      companyRuc,
+      companyLogoUrl: mgr?.logoUrl || store.config.logoUrl,
+      companyWhatsapp: order.managerWhatsapp || mgr?.whatsappNumber || store.config.whatsappNumber,
+      note,
+      whatsappUrl,
+      trackingUrl,
+    };
+    order.saleTicket = ticket;
+    saveStore();
+
+    const publicOrder = sanitizeOrderForClient(order);
+    broadcastEvent({ role: 'admin', managerId: order.managerId }, 'order:updated', publicOrder);
+    broadcastEvent({ role: 'customer', orderId: order.id }, 'order:updated', publicOrder);
+
+    await dispatchPushNotification({
+      role: 'customer',
+      topic: 'paymentAlerts',
+      recipientEmail: order.customerEmail,
+      recipientPhone: order.customerPhone,
+      orderId: order.id,
+      orderCode: order.orderCode,
+      title: `Ticket emitido · ${ticketNumber}`,
+      body: `Cobro confirmado por ${formatMoney(totalCents, order.currency)} (${order.orderCode}).`,
+      url: `/?pedido=${order.id}&token=${order.accessToken}`,
+    });
+
+    if (body.notifyWhatsapp) {
+      const cloudRes = await sendWhatsAppCloudMessage(order.customerPhone, waText);
+      const logEntry: WhatsAppMessageLog = {
+        id: `wa_${crypto.randomUUID()}`,
+        direction: 'outbound',
+        phone: order.customerPhone,
+        customerName: order.customerName,
+        message: `Ticket ${ticketNumber} (${order.orderCode}): ${formatMoney(totalCents, order.currency)}`,
+        deliveryMode: cloudRes.sent ? 'cloud_api' : 'deep_link',
+        orderId: order.id,
+        managerId: order.managerId,
+        timestamp: now,
+      };
+      store.whatsappLogs = [logEntry, ...store.whatsappLogs].slice(0, 100);
+      saveStore();
+      broadcastEvent({ role: 'admin', managerId: order.managerId }, 'whatsapp:message', logEntry);
+    }
+
+    res.json({ ok: true, order: publicOrder, ticket, whatsappUrl });
   });
 
   app.post('/api/admin/whatsapp/send-catalog', requireStaff, async (req: AuthedRequest, res: Response) => {
@@ -4378,7 +5078,7 @@ async function startServer() {
       app.get('/', (_req: Request, res: Response) => {
         res.json({
           ok: true,
-          service: 'Vida Libre API',
+          service: 'Venta Libre API',
           health: '/api/health',
         });
       });
@@ -4414,7 +5114,7 @@ async function startServer() {
 
           if (msg.role === 'admin' && msg.token) {
             const staff = await verifyStaffBearer(`Bearer ${msg.token}`);
-            if (staff && staff.role !== 'unauthorized') {
+            if (staff && staff.role !== 'unauthorized' && staff.role !== 'cliente') {
               clientMeta.role = 'admin';
               clientMeta.staffRole = staff.role;
               clientMeta.uid = staff.uid;

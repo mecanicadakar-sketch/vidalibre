@@ -459,7 +459,7 @@ export async function sendAdminTestPush(bearerToken: string): Promise<{
         };
       }
       if (registration && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        await registration.showNotification('Notificación de prueba · Vida Libre', {
+        await registration.showNotification('Notificación de prueba · Venta Libre', {
           body: 'Service Worker activo para alertas del panel administrativo.',
           icon: '/icon-192.png',
           badge: '/icon-192.png',
@@ -480,7 +480,7 @@ export async function sendAdminTestPush(bearerToken: string): Promise<{
   }
 
   if (registration && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    await registration.showNotification('Notificación de prueba · Vida Libre', {
+    await registration.showNotification('Notificación de prueba · Venta Libre', {
       body: 'Alertas del sistema activas mediante Service Worker en este navegador.',
       icon: '/icon-192.png',
       badge: '/icon-192.png',

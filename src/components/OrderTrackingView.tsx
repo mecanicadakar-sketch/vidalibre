@@ -124,6 +124,14 @@ export function OrderTrackingView({
         <div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mb-2">
             <span className="font-mono-num font-semibold text-stone-900">{order.orderCode}</span>
+            {order.ticketNumber && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono-num font-semibold text-emerald-900">
+                  Ticket {order.ticketNumber}
+                </span>
+              </>
+            )}
             {order.clientCode && (
               <>
                 <span aria-hidden="true">·</span>
@@ -386,6 +394,14 @@ export function OrderTrackingView({
           </div>
 
           <div className="pt-4 mt-2 border-t border-stone-200 space-y-2 text-sm">
+            {order.ticketNumber && (
+              <div className="flex items-center justify-between text-stone-600">
+                <span>Ticket de venta</span>
+                <span className="font-mono-num font-semibold text-emerald-900">
+                  {order.ticketNumber}
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between text-stone-600">
               <span>Método de pago</span>
               <span>{PAYMENT_METHOD_LABELS[order.paymentMethod]}</span>
@@ -397,6 +413,30 @@ export function OrderTrackingView({
                 {order.paymentReference ? ` · ${order.paymentReference}` : ''}
               </span>
             </div>
+            {order.discountCents !== undefined && order.discountCents > 0 && (
+              <div className="flex items-center justify-between text-stone-600">
+                <span>Descuento aplicado</span>
+                <span className="font-mono-num text-emerald-900">
+                  -{formatMoney(order.discountCents, order.currency)}
+                </span>
+              </div>
+            )}
+            {order.cashReceivedCents !== undefined && order.cashReceivedCents > 0 && (
+              <>
+                <div className="flex items-center justify-between text-stone-600">
+                  <span>Efectivo recibido</span>
+                  <span className="font-mono-num">
+                    {formatMoney(order.cashReceivedCents, order.currency)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-stone-600">
+                  <span>Vuelto</span>
+                  <span className="font-mono-num">
+                    {formatMoney(order.changeCents ?? 0, order.currency)}
+                  </span>
+                </div>
+              </>
+            )}
             <div className="flex items-center justify-between pt-2 border-t border-stone-100">
               <span className="font-semibold text-stone-900">Total</span>
               <span className="text-lg font-semibold text-stone-900 font-mono-num">

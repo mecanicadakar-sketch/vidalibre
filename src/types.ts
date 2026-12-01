@@ -77,6 +77,36 @@ export interface CustomerProfile {
   updatedAt: string;
 }
 
+export interface SaleTicket {
+  ticketNumber: string;
+  issuedAt: string;
+  orderId: string;
+  orderCode: string;
+  clientCode?: string;
+  customerName: string;
+  customerPhone: string;
+  ruc?: string;
+  customerEmail?: string;
+  shippingAddress?: string;
+  items: OrderItem[];
+  subtotalCents: number;
+  discountCents: number;
+  totalCents: number;
+  currency: CurrencyCode;
+  paymentMethod: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  cashReceivedCents?: number;
+  changeCents?: number;
+  cashierName?: string;
+  companyName: string;
+  companyRuc?: string;
+  companyLogoUrl?: string;
+  companyWhatsapp?: string;
+  note?: string;
+  whatsappUrl?: string;
+  trackingUrl?: string;
+}
+
 export interface Order {
   id: string;
   orderCode: string;
@@ -98,6 +128,11 @@ export interface Order {
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   paymentReference?: string;
+  ticketNumber?: string;
+  discountCents?: number;
+  cashReceivedCents?: number;
+  changeCents?: number;
+  saleTicket?: SaleTicket;
   managerId?: string;
   managerUid?: string;
   managerName?: string;
@@ -127,6 +162,7 @@ export interface Manager {
   id: string;
   username?: string;
   hasPassword?: boolean;
+  accessPin?: string;
   ownerEmail?: string;
   managerName: string;
   companyName: string;
@@ -157,15 +193,21 @@ export interface PublicManagerProfile {
   managerUid?: string;
 }
 
-export type StaffTabRole = 'gerente' | 'personal' | 'admin';
+export type StaffTabRole = 'gerente' | 'cliente' | 'admin';
+export type LegacyStaffRole = StaffTabRole | 'personal';
 export type SessionPersistenceMode = 'local' | 'session';
 
 export interface AdminRoleInfo {
-  role: 'super_admin' | 'manager' | 'personal';
+  role: 'super_admin' | 'manager' | 'cliente' | 'personal';
   email: string;
   manager: Manager | null;
+  managerId?: string;
   staffName?: string;
   staffEmpresa?: string;
+  clientCode?: string;
+  customerPhone?: string;
+  ruc?: string;
+  credHash?: string;
 }
 
 export interface IpCheckStatus {
@@ -189,13 +231,18 @@ export interface IpSecurityRecord {
 
 export interface UsuarioSistemaRecord {
   id: string;
-  role: StaffTabRole;
+  role: LegacyStaffRole;
   username?: string;
+  accessPin?: string;
   email?: string;
   nombre: string;
   empresa?: string;
   whatsappNumber?: string;
+  ruc?: string;
+  clientCode?: string;
   managerId?: string;
+  managerUid?: string;
+  managerOwnerEmail?: string;
   activa: boolean;
   licenciaActiva: boolean;
   uid?: string;
@@ -206,11 +253,54 @@ export interface UsuarioSistemaRecord {
 export interface LicenciaAccesoRecord {
   id: string;
   email: string;
-  role: StaffTabRole;
+  role: LegacyStaffRole;
   activa: boolean;
   nombre: string;
   empresa?: string;
   managerId?: string;
+  managerUid?: string;
+  managerOwnerEmail?: string;
+  updatedAt: string;
+}
+
+export interface ClientPortalOrderSummary {
+  id: string;
+  orderCode: string;
+  clientCode?: string;
+  customerName: string;
+  customerPhone?: string;
+  ruc?: string;
+  customerEmail?: string;
+  shippingAddress?: string;
+  billingDate?: string;
+  totalCents: number;
+  currency: CurrencyCode;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  paymentMethod: PaymentMethod;
+  ticketNumber?: string;
+  discountCents?: number;
+  cashReceivedCents?: number;
+  changeCents?: number;
+  itemsSummary: string;
+  items?: OrderItem[];
+  managerId?: string;
+  managerCompany?: string;
+  managerWhatsapp?: string;
+  trackingToken?: string;
+  trackingUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClientPortalSnapshot {
+  id: string;
+  managerId?: string;
+  managerUid?: string;
+  managerOwnerEmail?: string;
+  clientName: string;
+  clientCode?: string;
+  orders: ClientPortalOrderSummary[];
   updatedAt: string;
 }
 

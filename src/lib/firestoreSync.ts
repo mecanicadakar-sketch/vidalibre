@@ -16,9 +16,11 @@ import {
 import type { User } from 'firebase/auth';
 import type {
   AdminRoleInfo,
+  ClientPortalOrderSummary,
   CurrencyCode,
   CustomerProfile,
   IpSecurityRecord,
+  LegacyStaffRole,
   Manager,
   Order,
   OrderItem,
@@ -80,7 +82,7 @@ export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<v
   if (!hasVerifiedSession()) return;
   const docRef = doc(db, 'storeConfig', 'main');
   const payload: Record<string, unknown> = {
-    storeName: ensureMinLen(config.storeName, 2, 80, 'Vida Libre Catalogo'),
+    storeName: ensureMinLen(config.storeName, 2, 80, 'Venta Libre Catalogo'),
     logoUrl: sanitizeSafeImageUrl(config.logoUrl, ''),
     whatsappNumber: sanitizeStrictPhone(config.whatsappNumber, '+595975635770').slice(0, 20),
     currency: config.currency,
@@ -263,6 +265,10 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   if (cleanUsername && /^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
     baseFields.username = cleanUsername;
   }
+  const cleanAccessPin = manager.accessPin?.trim().slice(0, 64);
+  if (cleanAccessPin && cleanAccessPin.length >= 4) {
+    baseFields.accessPin = cleanAccessPin;
+  }
   const cleanOwnerEmail = manager.ownerEmail?.trim().toLowerCase().slice(0, 254);
   if (cleanOwnerEmail) {
     baseFields.ownerEmail = cleanOwnerEmail;
@@ -368,13 +374,25 @@ function buildOrderFirestoreFields(order: Order): Record<string, unknown> {
     baseFields.managerUid = order.managerUid;
   }
   if (order.customerEmail) {
-    baseFields.customerEmail = order.customerEmail.trim().slice(0, 254);
+    baseFields.customerEmail = order.customerEmail.trim().toLowerCase().slice(0, 254);
   }
   if (order.locationUrl && /^https:\/\/[^\s]+$/.test(order.locationUrl.trim())) {
     baseFields.locationUrl = order.locationUrl.trim().slice(0, 500);
   }
   if (order.notes) {
     baseFields.notes = order.notes.trim().slice(0, 400);
+  }
+  if (order.ticketNumber) {
+    baseFields.ticketNumber = order.ticketNumber.trim().slice(0, 32);
+  }
+  if (typeof order.discountCents === 'number' && Number.isFinite(order.discountCents)) {
+    baseFields.discountCents = Math.max(0, Math.round(order.discountCents));
+  }
+  if (typeof order.cashReceivedCents === 'number' && Number.isFinite(order.cashReceivedCents)) {
+    baseFields.cashReceivedCents = Math.max(0, Math.round(order.cashReceivedCents));
+  }
+  if (typeof order.changeCents === 'number' && Number.isFinite(order.changeCents)) {
+    baseFields.changeCents = Math.max(0, Math.round(order.changeCents));
   }
 
   return baseFields;
@@ -563,7 +581,7 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
         id: 'mgr-casa-central',
         ownerEmail: 'mecanicadakar@gmail.com',
         managerName: 'Administrador General',
-        companyName: config.storeName || 'Vida Libre Catalogo',
+        companyName: config.storeName || 'Venta Libre Catalogo',
         logoUrl: config.logoUrl,
         whatsappNumber: config.whatsappNumber || '+595975635770',
         paymentAlias: config.paymentAlias,
@@ -836,6 +854,59 @@ export async function updateOrderStatusInFirestore(
   }
 }
 
+export async function checkoutOrderInCajaFirestore(
+  order: Order,
+  fallbackOwnerUid: string
+): Promise<Order> {
+  if (!hasVerifiedSession()) return order;
+  const docId = sanitizeId(order.id);
+  const docRef = doc(db, 'orders', docId);
+  const baseFields = buildOrderFirestoreFields(order);
+  try {
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const existingData = snap.data();
+      await updateDoc(docRef, {
+        customerName: baseFields.customerName,
+        customerPhone: baseFields.customerPhone,
+        ...(baseFields.ruc ? { ruc: baseFields.ruc } : {}),
+        shippingAddress: baseFields.shippingAddress,
+        ...(baseFields.notes ? { notes: baseFields.notes } : {}),
+        itemIds: baseFields.itemIds,
+        itemQtys: baseFields.itemQtys,
+        totalCents: baseFields.totalCents,
+        paymentMethod: baseFields.paymentMethod,
+        paymentStatus: 'paid',
+        status: existingData.status === 'delivered' || existingData.status === 'shipped' ? existingData.status : 'paid',
+        ...(baseFields.ticketNumber ? { ticketNumber: baseFields.ticketNumber } : {}),
+        ...(typeof baseFields.discountCents === 'number' ? { discountCents: baseFields.discountCents } : {}),
+        ...(typeof baseFields.cashReceivedCents === 'number'
+          ? { cashReceivedCents: baseFields.cashReceivedCents }
+          : {}),
+        ...(typeof baseFields.changeCents === 'number' ? { changeCents: baseFields.changeCents } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await syncOrderToFirestore(
+        {
+          ...order,
+          status: order.status === 'delivered' || order.status === 'shipped' ? order.status : 'paid',
+          paymentStatus: 'paid',
+        },
+        auth.currentUser?.uid || fallbackOwnerUid || 'admin'
+      );
+    }
+    return {
+      ...order,
+      status: order.status === 'delivered' || order.status === 'shipped' ? order.status : 'paid',
+      paymentStatus: 'paid',
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `orders/${docId}`);
+  }
+}
+
 export async function deleteProductFromFirestore(productId: string): Promise<void> {
   if (!hasVerifiedSession()) return;
   const docId = sanitizeId(productId);
@@ -912,6 +983,10 @@ function mapFirestoreOrderDoc(
     status,
     paymentMethod: (d.paymentMethod as Order['paymentMethod']) || 'whatsapp_transfer',
     paymentStatus: (d.paymentStatus as Order['paymentStatus']) || 'unpaid',
+    ticketNumber: typeof d.ticketNumber === 'string' ? d.ticketNumber : undefined,
+    discountCents: typeof d.discountCents === 'number' ? d.discountCents : undefined,
+    cashReceivedCents: typeof d.cashReceivedCents === 'number' ? d.cashReceivedCents : undefined,
+    changeCents: typeof d.changeCents === 'number' ? d.changeCents : undefined,
     whatsappDispatched: false,
     timeline: [
       {
@@ -937,7 +1012,9 @@ export function subscribeToFirestoreOrders(params: {
   if (!isSuperAdmin && !userUid) {
     return () => {};
   }
-  const productLookup = new Map<string, Product>(products.map((p) => [p.id, p]));
+  const productLookup = new Map<string, Product>(
+    (products || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+  );
   const ordersQuery = isSuperAdmin
     ? collection(db, 'orders')
     : query(collection(db, 'orders'), where('managerUid', '==', userUid!));
@@ -959,7 +1036,7 @@ export function subscribeToFirestoreOrders(params: {
       } else {
         for (const change of snapshot.docChanges()) {
           if (change.type === 'added' && !knownIds.has(change.doc.id)) {
-            const added = mapped.find((o) => o.id === change.doc.id);
+            const added = mapped.find((o) => o?.id === change.doc.id);
             if (added) addedOrders.push(added);
           }
         }
@@ -1052,6 +1129,8 @@ export async function loadAdminDashboardFromFirestore(params: {
           return {
             id: String(d.id || docSnap.id),
             username: typeof d.username === 'string' ? d.username : undefined,
+            hasPassword: Boolean(typeof d.accessPin === 'string' && d.accessPin.length >= 4),
+            accessPin: typeof d.accessPin === 'string' ? d.accessPin : undefined,
             ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : undefined,
             managerName: String(d.managerName || 'Gerente'),
             companyName: String(d.companyName || 'Sucursal'),
@@ -1079,7 +1158,9 @@ export async function loadAdminDashboardFromFirestore(params: {
     }
   }
 
-  const productLookup = new Map<string, Product>(loadedProducts.map((p) => [p.id, p]));
+  const productLookup = new Map<string, Product>(
+    loadedProducts.filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+  );
 
   let loadedOrders: Order[] = [];
   try {
@@ -1234,7 +1315,7 @@ export async function loadAuthenticatedCatalogFromFirestore(
 }
 
 export async function computePinAccessHash(
-  role: 'gerente' | 'personal',
+  role: 'gerente' | 'cliente' | 'personal',
   username: string,
   pin: string
 ): Promise<string> {
@@ -1248,24 +1329,28 @@ export async function computePinAccessHash(
 }
 
 export async function syncPinAccessRecord(params: {
-  role: 'gerente' | 'personal';
+  role: 'gerente' | 'cliente' | 'personal';
   username: string;
   pin: string;
   nombre: string;
   empresa?: string;
   managerId?: string;
   ownerEmail?: string;
+  clientCode?: string;
+  whatsappNumber?: string;
+  ruc?: string;
   activa: boolean;
-}): Promise<void> {
-  if (!hasVerifiedSession()) return;
+}): Promise<string | null> {
+  if (!hasVerifiedSession()) return null;
   const cleanUser = params.username.trim().replace(/^@+/, '').toLowerCase().slice(0, 40);
-  if (!/^[a-z0-9._-]{3,40}$/.test(cleanUser) || !params.pin || params.pin.length < 4) return;
+  if (!/^[a-z0-9._-]{3,40}$/.test(cleanUser) || !params.pin || params.pin.length < 4) return null;
 
-  const credHash = await computePinAccessHash(params.role, cleanUser, params.pin);
+  const normalizedRole = params.role === 'personal' ? 'cliente' : params.role;
+  const credHash = await computePinAccessHash(normalizedRole, cleanUser, params.pin);
   const docRef = doc(db, 'pinAccess', credHash);
   const payload: Record<string, unknown> = {
     id: credHash,
-    role: params.role,
+    role: normalizedRole,
     username: cleanUser,
     nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
     activa: Boolean(params.activa),
@@ -1274,23 +1359,33 @@ export async function syncPinAccessRecord(params: {
   if (params.empresa) payload.empresa = params.empresa.trim().slice(0, 120);
   if (params.managerId) payload.managerId = sanitizeId(params.managerId);
   if (params.ownerEmail) payload.ownerEmail = params.ownerEmail.trim().toLowerCase().slice(0, 254);
+  if (params.clientCode) payload.clientCode = params.clientCode.trim().toUpperCase().slice(0, 24);
+  if (params.whatsappNumber) payload.whatsappNumber = params.whatsappNumber.trim().slice(0, 24);
+  if (params.ruc) payload.ruc = params.ruc.trim().slice(0, 32);
 
   try {
     await setDoc(docRef, payload);
+    return credHash;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `pinAccess/${credHash}`);
+    return null;
   }
 }
 
 export async function syncUsuarioAndLicencia(params: {
   id: string;
-  role: StaffTabRole;
+  role: StaffTabRole | LegacyStaffRole;
   username?: string;
+  accessPin?: string;
   email?: string;
   nombre: string;
   empresa?: string;
   whatsappNumber?: string;
+  ruc?: string;
+  clientCode?: string;
   managerId?: string;
+  managerUid?: string;
+  managerOwnerEmail?: string;
   activa: boolean;
 }): Promise<void> {
   if (!hasVerifiedSession()) return;
@@ -1298,20 +1393,41 @@ export async function syncUsuarioAndLicencia(params: {
   const userRef = doc(db, 'usuarios', userId);
   const cleanEmail = params.email?.trim().toLowerCase().slice(0, 254) || '';
   const cleanUsername = params.username?.trim().replace(/^@+/, '').toLowerCase().slice(0, 40) || '';
+  const cleanPin = params.accessPin?.trim().slice(0, 64) || '';
+  const normalizedRole: StaffTabRole =
+    params.role === 'personal' ? 'cliente' : (params.role as StaffTabRole);
+  const resolvedManagerUid =
+    params.managerUid || (normalizedRole === 'cliente' ? auth.currentUser?.uid : undefined);
+  const resolvedManagerOwnerEmail = (
+    params.managerOwnerEmail ||
+    (normalizedRole === 'cliente' ? auth.currentUser?.email || undefined : undefined)
+  )
+    ?.trim()
+    .toLowerCase()
+    .slice(0, 254);
 
   const userPayload: Record<string, unknown> = {
     id: userId,
-    role: params.role,
+    role: normalizedRole,
     nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
     activa: Boolean(params.activa),
     licenciaActiva: Boolean(params.activa),
     updatedAt: serverTimestamp(),
   };
   if (cleanUsername) userPayload.username = cleanUsername;
+  if (cleanPin.length >= 4) userPayload.accessPin = cleanPin;
   if (cleanEmail) userPayload.email = cleanEmail;
   if (params.empresa) userPayload.empresa = params.empresa.trim().slice(0, 120);
   if (params.whatsappNumber) userPayload.whatsappNumber = params.whatsappNumber.trim().slice(0, 24);
+  if (params.ruc) userPayload.ruc = params.ruc.trim().slice(0, 32);
+  if (params.clientCode) userPayload.clientCode = params.clientCode.trim().toUpperCase().slice(0, 24);
   if (params.managerId) userPayload.managerId = sanitizeId(params.managerId);
+  if (resolvedManagerUid && /^[a-zA-Z0-9_-]{1,128}$/.test(resolvedManagerUid)) {
+    userPayload.managerUid = resolvedManagerUid;
+  }
+  if (resolvedManagerOwnerEmail) {
+    userPayload.managerOwnerEmail = resolvedManagerOwnerEmail;
+  }
 
   try {
     const existingSnap = await getDoc(userRef);
@@ -1333,13 +1449,19 @@ export async function syncUsuarioAndLicencia(params: {
     const licPayload: Record<string, unknown> = {
       id: emailHash,
       email: cleanEmail,
-      role: params.role,
+      role: normalizedRole,
       activa: Boolean(params.activa),
       nombre: ensureMinLen(params.nombre, 2, 120, 'Usuario'),
       updatedAt: serverTimestamp(),
     };
     if (params.empresa) licPayload.empresa = params.empresa.trim().slice(0, 120);
     if (params.managerId) licPayload.managerId = sanitizeId(params.managerId);
+    if (resolvedManagerUid && /^[a-zA-Z0-9_-]{1,128}$/.test(resolvedManagerUid)) {
+      licPayload.managerUid = resolvedManagerUid;
+    }
+    if (resolvedManagerOwnerEmail) {
+      licPayload.managerOwnerEmail = resolvedManagerOwnerEmail;
+    }
     try {
       await setDoc(licRef, licPayload);
     } catch (err) {
@@ -1348,7 +1470,15 @@ export async function syncUsuarioAndLicencia(params: {
   }
 }
 
-export async function deleteUsuarioAndLicencia(userId: string, email?: string): Promise<void> {
+export async function deleteUsuarioAndLicencia(
+  userId: string,
+  email?: string,
+  pinCredentials?: {
+    role?: StaffTabRole | LegacyStaffRole;
+    username?: string;
+    accessPin?: string;
+  }
+): Promise<void> {
   if (!hasVerifiedSession()) return;
   try {
     await deleteDoc(doc(db, 'usuarios', sanitizeId(userId)));
@@ -1363,41 +1493,322 @@ export async function deleteUsuarioAndLicencia(userId: string, email?: string): 
       // Non-fatal if missing
     }
   }
+  if (pinCredentials?.username && pinCredentials?.accessPin && pinCredentials.accessPin.length >= 4) {
+    const rawRole = pinCredentials.role === 'gerente' ? 'gerente' : 'cliente';
+    const hashesToDelete = [
+      await computePinAccessHash(rawRole, pinCredentials.username, pinCredentials.accessPin),
+    ];
+    if (rawRole === 'cliente') {
+      hashesToDelete.push(
+        await computePinAccessHash('personal', pinCredentials.username, pinCredentials.accessPin)
+      );
+    }
+    for (const credHash of hashesToDelete) {
+      await deleteDoc(doc(db, 'pinAccess', credHash)).catch(() => {});
+      await deleteDoc(doc(db, 'clientPortalSnapshots', credHash)).catch(() => {});
+    }
+  }
 }
 
-export async function loadUsuariosFromFirestore(): Promise<UsuarioSistemaRecord[]> {
+function mapUsuarioDoc(docSnap: QueryDocumentSnapshot): UsuarioSistemaRecord {
+  const d = docSnap.data();
+  const rawRole = String(d.role || 'cliente');
+  return {
+    id: String(d.id || docSnap.id),
+    role: rawRole === 'personal' ? 'cliente' : (rawRole as StaffTabRole),
+    username: typeof d.username === 'string' ? d.username : undefined,
+    accessPin: typeof d.accessPin === 'string' ? d.accessPin : undefined,
+    email: typeof d.email === 'string' ? d.email : undefined,
+    nombre: String(d.nombre || 'Cliente'),
+    empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
+    whatsappNumber: typeof d.whatsappNumber === 'string' ? d.whatsappNumber : undefined,
+    ruc: typeof d.ruc === 'string' ? d.ruc : undefined,
+    clientCode: typeof d.clientCode === 'string' ? d.clientCode : undefined,
+    managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+    managerUid: typeof d.managerUid === 'string' ? d.managerUid : undefined,
+    managerOwnerEmail: typeof d.managerOwnerEmail === 'string' ? d.managerOwnerEmail : undefined,
+    activa: d.activa !== false,
+    licenciaActiva: d.licenciaActiva !== false,
+    uid: typeof d.uid === 'string' ? d.uid : undefined,
+    createdAt: timestampToIso(d.createdAt),
+    updatedAt: timestampToIso(d.updatedAt),
+  };
+}
+
+export async function loadUsuariosFromFirestore(options?: {
+  isSuperAdmin?: boolean;
+  managerUid?: string;
+  managerOwnerEmail?: string;
+}): Promise<UsuarioSistemaRecord[]> {
   if (!hasVerifiedSession()) return [];
   try {
-    const snap = await getDocs(collection(db, 'usuarios'));
-    return snap.docs.map((docSnap) => {
-      const d = docSnap.data();
-      return {
-        id: String(d.id || docSnap.id),
-        role: (d.role as StaffTabRole) || 'personal',
-        username: typeof d.username === 'string' ? d.username : undefined,
-        email: typeof d.email === 'string' ? d.email : undefined,
-        nombre: String(d.nombre || 'Usuario'),
-        empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
-        whatsappNumber: typeof d.whatsappNumber === 'string' ? d.whatsappNumber : undefined,
-        managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
-        activa: d.activa !== false,
-        licenciaActiva: d.licenciaActiva !== false,
-        uid: typeof d.uid === 'string' ? d.uid : undefined,
-        createdAt: timestampToIso(d.createdAt),
-        updatedAt: timestampToIso(d.updatedAt),
-      };
-    });
+    if (options?.isSuperAdmin !== false && !options?.managerUid && !options?.managerOwnerEmail) {
+      const snap = await getDocs(collection(db, 'usuarios'));
+      return snap.docs.map(mapUsuarioDoc);
+    }
+
+    if (options?.isSuperAdmin) {
+      const snap = await getDocs(collection(db, 'usuarios'));
+      return snap.docs.map(mapUsuarioDoc);
+    }
+
+    const byId = new Map<string, UsuarioSistemaRecord>();
+    if (options?.managerUid) {
+      try {
+        const uidSnap = await getDocs(
+          query(collection(db, 'usuarios'), where('managerUid', '==', options.managerUid))
+        );
+        for (const docSnap of uidSnap.docs) {
+          const item = mapUsuarioDoc(docSnap);
+          byId.set(item.id, item);
+        }
+      } catch {
+        // Continue with ownerEmail query
+      }
+    }
+    if (options?.managerOwnerEmail) {
+      try {
+        const cleanOwner = options.managerOwnerEmail.trim().toLowerCase();
+        const emailSnap = await getDocs(
+          query(collection(db, 'usuarios'), where('managerOwnerEmail', '==', cleanOwner))
+        );
+        for (const docSnap of emailSnap.docs) {
+          const item = mapUsuarioDoc(docSnap);
+          byId.set(item.id, item);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   } catch {
     return [];
   }
 }
 
+function normalizePhoneDigits(raw?: string): string {
+  return String(raw || '').replace(/[^\d]/g, '');
+}
+
+function doesOrderBelongToClientRecord(order: Order, client: UsuarioSistemaRecord): boolean {
+  if (client.managerId && order.managerId && order.managerId !== client.managerId) {
+    return false;
+  }
+  const clientCode = (client.clientCode || '').trim().toUpperCase();
+  if (clientCode && (order.clientCode || '').trim().toUpperCase() === clientCode) {
+    return true;
+  }
+  const clientEmail = (client.email || '').trim().toLowerCase();
+  if (
+    clientEmail &&
+    clientEmail.includes('@') &&
+    (order.customerEmail || '').trim().toLowerCase() === clientEmail
+  ) {
+    return true;
+  }
+  const clientDigits = normalizePhoneDigits(client.whatsappNumber);
+  const orderDigits = normalizePhoneDigits(order.customerPhone);
+  if (clientDigits.length >= 7 && orderDigits.length >= 7) {
+    if (orderDigits.slice(-7) === clientDigits.slice(-7)) {
+      return true;
+    }
+  }
+  const clientRuc = (client.ruc || '').trim().toUpperCase();
+  if (clientRuc && clientRuc.length >= 4 && (order.ruc || '').trim().toUpperCase() === clientRuc) {
+    return true;
+  }
+  return false;
+}
+
+export async function syncClientPortalSnapshotForClient(params: {
+  client: UsuarioSistemaRecord;
+  orders: Order[];
+  managerUid?: string;
+  managerOwnerEmail?: string;
+}): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const { client, orders } = params;
+  if (!client.username || !client.accessPin || client.accessPin.length < 4) return;
+
+  const credHash = await computePinAccessHash('cliente', client.username, client.accessPin);
+  const matchedOrders: ClientPortalOrderSummary[] = orders
+    .filter((o) => doesOrderBelongToClientRecord(o, client))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 50)
+    .map((o) => ({
+      id: o.id,
+      orderCode: o.orderCode,
+      ...(o.clientCode ? { clientCode: o.clientCode } : {}),
+      customerName: o.customerName,
+      totalCents: Math.max(0, Math.round(o.totalCents)),
+      currency: o.currency,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      paymentMethod: o.paymentMethod,
+      ...(o.ticketNumber ? { ticketNumber: o.ticketNumber } : {}),
+      ...(typeof o.discountCents === 'number' ? { discountCents: o.discountCents } : {}),
+      ...(typeof o.cashReceivedCents === 'number' ? { cashReceivedCents: o.cashReceivedCents } : {}),
+      ...(typeof o.changeCents === 'number' ? { changeCents: o.changeCents } : {}),
+      itemsSummary:
+        o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ').slice(0, 240) ||
+        'Pedido del catálogo',
+      ...(o.managerId ? { managerId: o.managerId } : {}),
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+    }));
+
+  const resolvedManagerUid =
+    params.managerUid || client.managerUid || auth.currentUser?.uid || undefined;
+  const resolvedOwnerEmail = (
+    params.managerOwnerEmail ||
+    client.managerOwnerEmail ||
+    auth.currentUser?.email ||
+    undefined
+  )
+    ?.trim()
+    .toLowerCase()
+    .slice(0, 254);
+
+  const payload: Record<string, unknown> = {
+    id: credHash,
+    clientName: ensureMinLen(client.nombre, 2, 120, 'Cliente'),
+    orders: matchedOrders,
+    updatedAt: serverTimestamp(),
+  };
+  if (client.managerId) payload.managerId = sanitizeId(client.managerId);
+  if (resolvedManagerUid && /^[a-zA-Z0-9_-]{1,128}$/.test(resolvedManagerUid)) {
+    payload.managerUid = resolvedManagerUid;
+  }
+  if (resolvedOwnerEmail) payload.managerOwnerEmail = resolvedOwnerEmail;
+  if (client.clientCode) payload.clientCode = client.clientCode.trim().toUpperCase().slice(0, 24);
+
+  try {
+    await setDoc(doc(db, 'clientPortalSnapshots', credHash), payload);
+  } catch (err) {
+    console.warn(`No se pudo actualizar clientPortalSnapshots/${credHash}:`, err);
+  }
+}
+
+export async function syncClientPortalSnapshotsForClients(params: {
+  clients: UsuarioSistemaRecord[];
+  orders: Order[];
+  managerUid?: string;
+  managerOwnerEmail?: string;
+}): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  for (const client of params.clients) {
+    if (client.role !== 'cliente' && (client.role as string) !== 'personal') continue;
+    await syncClientPortalSnapshotForClient({
+      client,
+      orders: params.orders,
+      managerUid: params.managerUid,
+      managerOwnerEmail: params.managerOwnerEmail,
+    });
+  }
+}
+
+export async function loadClientPortalOrdersFromFirestore(params: {
+  credHash?: string;
+  email?: string;
+  userUid?: string;
+  products: Product[];
+  fallbackCurrency: CurrencyCode;
+}): Promise<ClientPortalOrderSummary[]> {
+  const results = new Map<string, ClientPortalOrderSummary>();
+
+  if (params.credHash && /^[a-f0-9]{64}$/.test(params.credHash)) {
+    try {
+      const snap = await getDoc(doc(db, 'clientPortalSnapshots', params.credHash));
+      if (snap.exists()) {
+        const d = snap.data();
+        const list = Array.isArray(d.orders) ? (d.orders as ClientPortalOrderSummary[]) : [];
+        for (const item of list) {
+          if (item && item.id) {
+            results.set(item.id, item);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  if (hasVerifiedSession() && auth.currentUser) {
+    const productLookup = new Map<string, Product>(
+      (params.products || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+    );
+    const cleanEmail = (params.email || auth.currentUser.email || '').trim().toLowerCase();
+    const uid = params.userUid || auth.currentUser.uid;
+
+    if (cleanEmail && cleanEmail.includes('@')) {
+      try {
+        const q = query(collection(db, 'orders'), where('customerEmail', '==', cleanEmail));
+        const snap = await getDocs(q);
+        for (const docSnap of snap.docs) {
+          const o = mapFirestoreOrderDoc(docSnap, productLookup, params.fallbackCurrency);
+          results.set(o.id, {
+            id: o.id,
+            orderCode: o.orderCode,
+            clientCode: o.clientCode,
+            customerName: o.customerName,
+            totalCents: o.totalCents,
+            currency: o.currency,
+            status: o.status,
+            paymentStatus: o.paymentStatus,
+            paymentMethod: o.paymentMethod,
+            itemsSummary:
+              o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
+            managerId: o.managerId,
+            createdAt: o.createdAt,
+            updatedAt: o.updatedAt,
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    if (uid) {
+      try {
+        const q = query(collection(db, 'orders'), where('ownerUid', '==', uid));
+        const snap = await getDocs(q);
+        for (const docSnap of snap.docs) {
+          const o = mapFirestoreOrderDoc(docSnap, productLookup, params.fallbackCurrency);
+          results.set(o.id, {
+            id: o.id,
+            orderCode: o.orderCode,
+            clientCode: o.clientCode,
+            customerName: o.customerName,
+            totalCents: o.totalCents,
+            currency: o.currency,
+            status: o.status,
+            paymentStatus: o.paymentStatus,
+            paymentMethod: o.paymentMethod,
+            itemsSummary:
+              o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
+            managerId: o.managerId,
+            createdAt: o.createdAt,
+            updatedAt: o.updatedAt,
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  return Array.from(results.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
 export interface GoogleLicenseCheckResult {
   authorized: boolean;
-  role?: 'super_admin' | 'manager' | 'personal';
+  role?: 'super_admin' | 'manager' | 'cliente';
   nombre?: string;
   empresa?: string;
   managerId?: string;
+  clientCode?: string;
+  customerPhone?: string;
+  ruc?: string;
   reason?: 'no_license' | 'inactive' | 'role_mismatch' | 'permission_denied';
 }
 
@@ -1422,8 +1833,8 @@ export async function verifyGoogleLicenseInFirestore(
         role:
           licRole === 'admin'
             ? 'super_admin'
-            : licRole === 'personal'
-              ? 'personal'
+            : licRole === 'cliente' || licRole === 'personal'
+              ? 'cliente'
               : 'manager',
         nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
         empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
@@ -1444,10 +1855,17 @@ export async function verifyGoogleLicenseInFirestore(
       return {
         authorized: true,
         role:
-          uRole === 'admin' ? 'super_admin' : uRole === 'personal' ? 'personal' : 'manager',
+          uRole === 'admin'
+            ? 'super_admin'
+            : uRole === 'cliente' || uRole === 'personal'
+              ? 'cliente'
+              : 'manager',
         nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
         empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
         managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+        clientCode: typeof d.clientCode === 'string' ? d.clientCode : undefined,
+        customerPhone: typeof d.whatsappNumber === 'string' ? d.whatsappNumber : undefined,
+        ruc: typeof d.ruc === 'string' ? d.ruc : undefined,
       };
     }
 
@@ -1512,7 +1930,7 @@ export async function resolveFirestoreRoleForUser(
   defaults?: { storeName?: string; whatsappNumber?: string }
 ): Promise<FirestoreRoleResolution> {
   const emailLower = (fbUser.email || '').trim().toLowerCase();
-  const fallbackStoreName = defaults?.storeName || 'Vida Libre Catalogo';
+  const fallbackStoreName = defaults?.storeName || 'Venta Libre Catalogo';
   const fallbackWhatsapp = defaults?.whatsappNumber || '+595975635770';
 
   if (!emailLower) {
@@ -1574,14 +1992,46 @@ export async function resolveFirestoreRoleForUser(
       deniedDetail: null,
     };
   }
-  if (licenseCheck.authorized && licenseCheck.role === 'personal') {
+  if (licenseCheck.authorized && licenseCheck.role === 'cliente') {
+    let clientManager: Manager | null = null;
+    if (licenseCheck.managerId) {
+      try {
+        const pubSnap = await getDoc(doc(db, 'publicManagers', sanitizeId(licenseCheck.managerId)));
+        if (pubSnap.exists()) {
+          const pm = pubSnap.data();
+          clientManager = {
+            id: String(pm.id || licenseCheck.managerId),
+            managerName: String(pm.managerName || 'Gerente'),
+            companyName: String(pm.companyName || licenseCheck.empresa || fallbackStoreName),
+            companyRuc: typeof pm.companyRuc === 'string' ? pm.companyRuc : undefined,
+            logoUrl: typeof pm.logoUrl === 'string' && pm.logoUrl.trim() ? pm.logoUrl.trim() : undefined,
+            whatsappNumber: String(pm.whatsappNumber || fallbackWhatsapp),
+            paymentAlias: typeof pm.paymentAlias === 'string' ? pm.paymentAlias : undefined,
+            bankName: typeof pm.bankName === 'string' ? pm.bankName : undefined,
+            bankAccountNumber:
+              typeof pm.bankAccountNumber === 'string' ? pm.bankAccountNumber : undefined,
+            bankAccountHolder:
+              typeof pm.bankAccountHolder === 'string' ? pm.bankAccountHolder : undefined,
+            active: pm.active !== false,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      } catch {
+        clientManager = null;
+      }
+    }
     return {
       roleInfo: {
-        role: 'personal',
+        role: 'cliente',
         email: fbUser.email || emailLower,
-        manager: null,
-        staffName: licenseCheck.nombre || fbUser.displayName || 'Personal autorizado',
-        staffEmpresa: licenseCheck.empresa || fallbackStoreName,
+        manager: clientManager,
+        staffName: licenseCheck.nombre || fbUser.displayName || 'Cliente autorizado',
+        staffEmpresa:
+          licenseCheck.empresa || clientManager?.companyName || fallbackStoreName,
+        clientCode: licenseCheck.clientCode,
+        customerPhone: licenseCheck.customerPhone,
+        ruc: licenseCheck.ruc,
       },
       deniedReason: null,
       deniedDetail: null,

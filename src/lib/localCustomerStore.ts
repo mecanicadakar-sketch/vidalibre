@@ -28,30 +28,60 @@ function safeWriteJson(key: string, value: unknown): void {
   }
 }
 
+function readCustomersMap(): Record<string, CustomerProfile> {
+  const parsed = safeReadJson<unknown>(CUSTOMERS_STORAGE_KEY, {});
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+  return parsed as Record<string, CustomerProfile>;
+}
+
+function readOrdersList(): StoredOrderEntry[] {
+  const parsed = safeReadJson<unknown>(ORDERS_STORAGE_KEY, []);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (entry): entry is StoredOrderEntry =>
+      Boolean(
+        entry &&
+          typeof entry === 'object' &&
+          'order' in entry &&
+          entry.order &&
+          typeof entry.order === 'object' &&
+          typeof (entry.order as { id?: unknown }).id === 'string' &&
+          Boolean((entry.order as { id: string }).id)
+      )
+  );
+}
+
 export function saveLocalCustomerProfile(profile: CustomerProfile): CustomerProfile {
+  if (!profile || typeof profile.clientCode !== 'string') return profile;
   const cleanCode = profile.clientCode.trim().toUpperCase();
+  if (!cleanCode) return profile;
   const normalized: CustomerProfile = {
     ...profile,
     clientCode: cleanCode,
     updatedAt: profile.updatedAt || new Date().toISOString(),
   };
-  const all = safeReadJson<Record<string, CustomerProfile>>(CUSTOMERS_STORAGE_KEY, {});
+  const all = readCustomersMap();
   all[cleanCode] = normalized;
   safeWriteJson(CUSTOMERS_STORAGE_KEY, all);
   return normalized;
 }
 
 export function findLocalCustomerProfile(clientCode: string): CustomerProfile | null {
+  if (typeof clientCode !== 'string') return null;
   const cleanCode = clientCode.trim().toUpperCase();
   if (!cleanCode) return null;
-  const all = safeReadJson<Record<string, CustomerProfile>>(CUSTOMERS_STORAGE_KEY, {});
-  return all[cleanCode] || null;
+  const all = readCustomersMap();
+  const matched = all[cleanCode];
+  return matched && typeof matched === 'object' ? matched : null;
 }
 
 export function saveLocalCustomerOrder(order: Order, trackingToken = ''): void {
-  const list = safeReadJson<StoredOrderEntry[]>(ORDERS_STORAGE_KEY, []);
+  if (!order || !order.id) return;
+  const list = readOrdersList();
   const token = trackingToken || `local_${order.id}`;
-  const existingIdx = list.findIndex((entry) => entry.order.id === order.id);
+  const existingIdx = list.findIndex((entry) => entry.order?.id === order.id);
   if (existingIdx >= 0) {
     list[existingIdx] = { order, trackingToken: token };
   } else {
@@ -61,17 +91,18 @@ export function saveLocalCustomerOrder(order: Order, trackingToken = ''): void {
 }
 
 export function getLocalOrdersForCustomer(clientCode: string): CustomerOrderSummary[] {
+  if (typeof clientCode !== 'string') return [];
   const cleanCode = clientCode.trim().toUpperCase();
   if (!cleanCode) return [];
-  const list = safeReadJson<StoredOrderEntry[]>(ORDERS_STORAGE_KEY, []);
+  const list = readOrdersList();
   return list
-    .filter((entry) => (entry.order.clientCode || '').toUpperCase() === cleanCode)
+    .filter((entry) => (entry.order?.clientCode || '').toUpperCase() === cleanCode)
     .map((entry) => ({
       ...entry.order,
-      trackingToken: entry.trackingToken,
+      trackingToken: entry.trackingToken || '',
       trackingUrl:
         typeof window !== 'undefined'
-          ? `${window.location.origin}/?pedido=${encodeURIComponent(entry.order.id)}&token=${encodeURIComponent(entry.trackingToken)}`
+          ? `${window.location.origin}/?pedido=${encodeURIComponent(entry.order.id)}&token=${encodeURIComponent(entry.trackingToken || '')}`
           : '',
     }));
 }

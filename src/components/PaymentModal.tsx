@@ -6,7 +6,7 @@ import { formatMoney } from '../lib/format.ts';
 
 interface PaymentModalProps {
   open: boolean;
-  order: Order;
+  order: Order | null;
   accessToken: string;
   onClose: () => void;
   onPaymentSuccess: (updatedOrder: Order) => void;
@@ -34,7 +34,7 @@ export function PaymentModal({
 }: PaymentModalProps) {
   const [checkoutMode, setCheckoutMode] = useState<'loading' | 'stripe' | 'sandbox'>('loading');
   const [stripeUrl, setStripeUrl] = useState<string | null>(null);
-  const [cardHolder, setCardHolder] = useState(order.customerName);
+  const [cardHolder, setCardHolder] = useState(order?.customerName || '');
   const [cardNumber, setCardNumber] = useState('');
   const [expiry, setExpiry] = useState('');
   const [cvc, setCvc] = useState('');
@@ -42,7 +42,14 @@ export function PaymentModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (order?.customerName) {
+      setCardHolder((prev) => prev || order.customerName);
+    }
+  }, [order?.customerName, open]);
+
+  useEffect(() => {
+    if (!open || !order?.id) return;
+    const orderId = order.id;
     let active = true;
 
     async function initCheckout() {
@@ -52,7 +59,7 @@ export function PaymentModal({
         const res = await apiFetch('/api/payments/create-checkout', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ orderId: order.id, accessToken }),
+          body: JSON.stringify({ orderId, accessToken }),
         });
         const contentType = res.headers.get('content-type') || '';
         if (!contentType.includes('application/json')) {
@@ -90,12 +97,13 @@ export function PaymentModal({
     return () => {
       active = false;
     };
-  }, [open, order.id, accessToken]);
+  }, [open, order?.id, accessToken]);
 
-  if (!open) return null;
+  if (!open || !order) return null;
 
   async function handleSandboxPay(e: React.FormEvent) {
     e.preventDefault();
+    if (!order?.id) return;
     const digits = cardNumber.replace(/\D/g, '');
     if (digits.length < 13) {
       setErrorMsg('Ingresa un número de tarjeta válido.');

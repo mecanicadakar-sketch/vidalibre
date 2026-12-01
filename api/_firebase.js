@@ -235,22 +235,34 @@ function parseFirestoreValue(val) {
   return undefined;
 }
 
+function toFirestoreValue(v) {
+  if (v === undefined) return undefined;
+  if (v === null) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number' && Number.isInteger(v)) return { integerValue: String(v) };
+  if (typeof v === 'number') return { doubleValue: v };
+  if (v instanceof Date) return { timestampValue: v.toISOString() };
+  if (typeof v === 'string') return { stringValue: v };
+  if (Array.isArray(v)) {
+    const values = [];
+    for (const item of v) {
+      const fv = toFirestoreValue(item);
+      if (fv !== undefined) values.push(fv);
+    }
+    return { arrayValue: { values } };
+  }
+  if (typeof v === 'object') {
+    return { mapValue: { fields: toFirestoreFields(v) } };
+  }
+  return undefined;
+}
+
 function toFirestoreFields(obj) {
   const fields = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (v === undefined) continue;
-    if (v === null) {
-      fields[k] = { nullValue: null };
-    } else if (typeof v === 'boolean') {
-      fields[k] = { booleanValue: v };
-    } else if (typeof v === 'number' && Number.isInteger(v)) {
-      fields[k] = { integerValue: String(v) };
-    } else if (typeof v === 'number') {
-      fields[k] = { doubleValue: v };
-    } else if (v instanceof Date) {
-      fields[k] = { timestampValue: v.toISOString() };
-    } else if (typeof v === 'string') {
-      fields[k] = { stringValue: v };
+    const fv = toFirestoreValue(v);
+    if (fv !== undefined) {
+      fields[k] = fv;
     }
   }
   return fields;
@@ -472,7 +484,8 @@ function getSigningSecret() {
 }
 
 export function computePinAccessId(role, username, pin) {
-  const cleanRole = role === 'personal' ? 'personal' : 'gerente';
+  const cleanRole =
+    role === 'personal' ? 'personal' : role === 'cliente' ? 'cliente' : 'gerente';
   const cleanUser = String(username || '').trim().replace(/^@+/, '').toLowerCase();
   return crypto
     .createHash('sha256')
@@ -554,4 +567,106 @@ export async function verifyAdminCaller(authHeader) {
     return { kind: 'firebase_admin', uid: decoded.uid, email: decoded.email, rawToken: token };
   }
   return null;
+}
+
+export function hashEmailSha256(email) {
+  return crypto
+    .createHash('sha256')
+    .update(String(email || '').trim().toLowerCase())
+    .digest('hex');
+}
+
+export async function verifyAnySessionCaller(authHeader) {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const pinSession = verifySessionToken(token);
+  if (pinSession) {
+    const normalizedRole =
+      pinSession.role === 'personal' ? 'cliente' : pinSession.role || 'cliente';
+    return {
+      kind: 'session_token',
+      role: normalizedRole,
+      staffRole: pinSession.staffRole || normalizedRole,
+      uid: pinSession.uid || null,
+      email: pinSession.email || '',
+      username: pinSession.username || '',
+      nombre: pinSession.nombre || '',
+      managerId: pinSession.managerId || null,
+      clientCode: pinSession.clientCode || null,
+      customerPhone: pinSession.customerPhone || null,
+      ruc: pinSession.ruc || null,
+      credHash: pinSession.credHash || null,
+      rawToken: null,
+    };
+  }
+
+  const cfg = loadFirebaseAppletConfig();
+  const decoded = await verifyFirebaseIdTokenZeroConfig(token, cfg.projectId);
+  if (!decoded || !decoded.email || decoded.email_verified !== true) return null;
+
+  const cleanEmail = decoded.email.toLowerCase();
+  if (cleanEmail === BOOTSTRAP_ADMIN_EMAIL) {
+    return {
+      kind: 'firebase',
+      role: 'super_admin',
+      uid: decoded.uid,
+      email: decoded.email,
+      rawToken: token,
+    };
+  }
+
+  const adminDoc = await firestoreRestGetDoc(`admins/${decoded.uid}`, token);
+  if (adminDoc) {
+    return {
+      kind: 'firebase',
+      role: 'super_admin',
+      uid: decoded.uid,
+      email: decoded.email,
+      rawToken: token,
+    };
+  }
+
+  const emailHash = hashEmailSha256(cleanEmail);
+  const mgrAccess = await firestoreRestGetDoc(`managerAccess/${emailHash}`, token);
+  if (mgrAccess && mgrAccess.active !== false) {
+    return {
+      kind: 'firebase',
+      role: 'manager',
+      uid: decoded.uid,
+      email: decoded.email,
+      managerId: mgrAccess.managerId || null,
+      nombre: mgrAccess.managerName || '',
+      rawToken: token,
+    };
+  }
+
+  const licDoc = await firestoreRestGetDoc(`licencias/${emailHash}`, token);
+  if (licDoc && licDoc.activa !== false) {
+    const rawRole = String(licDoc.role || 'cliente');
+    const resolvedRole =
+      rawRole === 'admin'
+        ? 'super_admin'
+        : rawRole === 'gerente'
+          ? 'manager'
+          : 'cliente';
+    return {
+      kind: 'firebase',
+      role: resolvedRole,
+      uid: decoded.uid,
+      email: decoded.email,
+      managerId: licDoc.managerId || null,
+      nombre: licDoc.nombre || '',
+      rawToken: token,
+    };
+  }
+
+  return {
+    kind: 'firebase',
+    role: 'cliente',
+    uid: decoded.uid,
+    email: decoded.email,
+    rawToken: token,
+  };
 }

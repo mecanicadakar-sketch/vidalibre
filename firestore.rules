@@ -44,6 +44,19 @@ service cloud.firestore {
       );
     }
 
+    function isManagerOf(managerId) {
+      return isVerifiedEmail()
+        && isValidId(managerId)
+        && exists(/databases/$(database)/documents/managers/$(managerId))
+        && (
+          get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+          || (
+            'managerUid' in get(/databases/$(database)/documents/managers/$(managerId)).data
+            && get(/databases/$(database)/documents/managers/$(managerId)).data.managerUid == request.auth.uid
+          )
+        );
+    }
+
     function isValidCurrency(currency) {
       return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
     }
@@ -89,9 +102,10 @@ service cloud.firestore {
 
     function isValidManager(data) {
       return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'username', 'accessPin', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')))
+        && (!('accessPin' in data) || (data.accessPin is string && data.accessPin.size() >= 4 && data.accessPin.size() <= 64))
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
@@ -168,7 +182,7 @@ service cloud.firestore {
 
     function isValidOrder(data) {
       return data.keys().hasAll(['id', 'orderCode', 'ownerUid', 'customerName', 'customerPhone', 'shippingAddress', 'itemIds', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'orderCode', 'clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'billingDate', 'managerId', 'managerUid', 'customerEmail', 'shippingAddress', 'locationUrl', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orderCode', 'clientCode', 'ownerUid', 'customerName', 'customerPhone', 'ruc', 'billingDate', 'managerId', 'managerUid', 'customerEmail', 'shippingAddress', 'locationUrl', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'ticketNumber', 'discountCents', 'cashReceivedCents', 'changeCents', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && data.orderCode is string && data.orderCode.size() >= 3 && data.orderCode.size() <= 32
         && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')))
@@ -190,6 +204,10 @@ service cloud.firestore {
         && data.status in ['pending_payment', 'paid', 'preparing', 'shipped', 'delivered', 'cancelled']
         && data.paymentMethod in ['stripe_card', 'whatsapp_transfer', 'cash_on_delivery']
         && data.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && (!('ticketNumber' in data) || (data.ticketNumber is string && data.ticketNumber.size() <= 32))
+        && (!('discountCents' in data) || (data.discountCents is int && data.discountCents >= 0 && data.discountCents <= 1000000000))
+        && (!('cashReceivedCents' in data) || (data.cashReceivedCents is int && data.cashReceivedCents >= 0 && data.cashReceivedCents <= 1000000000))
+        && (!('changeCents' in data) || (data.changeCents is int && data.changeCents >= 0 && data.changeCents <= 1000000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -248,15 +266,20 @@ service cloud.firestore {
 
     function isValidUsuarioSistema(data) {
       return data.keys().hasAll(['id', 'role', 'nombre', 'activa', 'licenciaActiva', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'role', 'username', 'email', 'nombre', 'empresa', 'whatsappNumber', 'managerId', 'activa', 'licenciaActiva', 'uid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'role', 'username', 'accessPin', 'email', 'nombre', 'empresa', 'whatsappNumber', 'ruc', 'clientCode', 'managerId', 'managerUid', 'managerOwnerEmail', 'activa', 'licenciaActiva', 'uid', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
-        && data.role in ['gerente', 'personal', 'admin']
+        && data.role in ['gerente', 'cliente', 'personal', 'admin']
         && (!('username' in data) || (data.username is string && data.username.size() <= 40))
+        && (!('accessPin' in data) || (data.accessPin is string && data.accessPin.size() >= 4 && data.accessPin.size() <= 64))
         && (!('email' in data) || (data.email is string && data.email.size() <= 254))
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
         && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
         && (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24))
+        && (!('ruc' in data) || (data.ruc is string && data.ruc.size() <= 32))
+        && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() <= 24))
         && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerUid' in data) || isValidId(data.managerUid))
+        && (!('managerOwnerEmail' in data) || (data.managerOwnerEmail is string && data.managerOwnerEmail.size() <= 254))
         && data.activa is bool
         && data.licenciaActiva is bool
         && (!('uid' in data) || isValidId(data.uid))
@@ -266,28 +289,47 @@ service cloud.firestore {
 
     function isValidLicencia(data) {
       return data.keys().hasAll(['id', 'email', 'role', 'activa', 'nombre', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'managerUid', 'managerOwnerEmail', 'updatedAt'])
         && isValidId(data.id)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
-        && data.role in ['gerente', 'personal', 'admin']
+        && data.role in ['gerente', 'cliente', 'personal', 'admin']
         && data.activa is bool
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
         && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
         && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerUid' in data) || isValidId(data.managerUid))
+        && (!('managerOwnerEmail' in data) || (data.managerOwnerEmail is string && data.managerOwnerEmail.size() <= 254))
         && data.updatedAt is timestamp;
     }
 
     function isValidPinAccess(data) {
       return data.keys().hasAll(['id', 'role', 'username', 'nombre', 'activa', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'activa', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'clientCode', 'whatsappNumber', 'ruc', 'activa', 'updatedAt'])
         && isValidHex64(data.id)
-        && data.role in ['gerente', 'personal']
+        && data.role in ['gerente', 'cliente', 'personal']
         && data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
         && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
         && (!('managerId' in data) || isValidId(data.managerId))
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
+        && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() <= 24))
+        && (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 24))
+        && (!('ruc' in data) || (data.ruc is string && data.ruc.size() <= 32))
         && data.activa is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClientPortalSnapshot(data) {
+      return data.keys().hasAll(['id', 'clientName', 'orders', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'managerUid', 'managerOwnerEmail', 'clientName', 'clientCode', 'orders', 'updatedAt'])
+        && isValidHex64(data.id)
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerUid' in data) || isValidId(data.managerUid))
+        && (!('managerOwnerEmail' in data) || (data.managerOwnerEmail is string && data.managerOwnerEmail.size() <= 254))
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() <= 24))
+        && data.orders is list && data.orders.size() <= 50
+        && (data.orders.size() == 0 || data.orders[0] is map)
         && data.updatedAt is timestamp;
     }
 
@@ -440,63 +482,114 @@ service cloud.firestore {
       allow delete: if isValidId(emailHash) && isAdmin();
     }
 
-    // 6d. Usuarios del sistema (Gerentes y Personal)
+    // 6d. Usuarios del sistema (Gerentes y Clientes)
     match /usuarios/{userId} {
       allow get: if isValidId(userId) && (
         isAdmin() || (
           isVerifiedEmail()
           && resource != null
-          && 'email' in existing()
-          && existing().email is string
-          && existing().email.lower() == request.auth.token.email.lower()
+          && (
+            ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            || ('managerId' in existing() && existing().managerId is string && isManagerOf(existing().managerId))
+            || ('managerOwnerEmail' in existing() && existing().managerOwnerEmail is string && existing().managerOwnerEmail.lower() == request.auth.token.email.lower())
+          )
         )
       );
       allow list: if isBootstrappedAdmin() || (
-        isVerifiedEmail()
-        && 'email' in resource.data
-        && resource.data.email is string
-        && resource.data.email.lower() == request.auth.token.email.lower()
+        isVerifiedEmail() && (
+          ('email' in resource.data && resource.data.email is string && resource.data.email.lower() == request.auth.token.email.lower())
+          || ('managerUid' in resource.data && resource.data.managerUid == request.auth.uid)
+          || ('managerOwnerEmail' in resource.data && resource.data.managerOwnerEmail is string && resource.data.managerOwnerEmail.lower() == request.auth.token.email.lower())
+        )
       );
       allow create: if isValidId(userId)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidUsuarioSistema(incoming())
         && incoming().id == userId
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().role == 'cliente'
+            && 'managerId' in incoming()
+            && isManagerOf(incoming().managerId)
+            && (!('managerUid' in incoming()) || incoming().managerUid == request.auth.uid)
+            && (!('managerOwnerEmail' in incoming()) || incoming().managerOwnerEmail.lower() == request.auth.token.email.lower())
+          )
+        );
       allow update: if isValidId(userId)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidUsuarioSistema(incoming())
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'email', 'nombre', 'empresa', 'whatsappNumber', 'managerId', 'activa', 'licenciaActiva', 'uid', 'updatedAt']);
-      allow delete: if isValidId(userId) && isAdmin();
+        && (
+          isAdmin() || (
+            existing().role in ['cliente', 'personal']
+            && incoming().role == 'cliente'
+            && 'managerId' in existing()
+            && existing().managerId is string
+            && incoming().managerId == existing().managerId
+            && isManagerOf(existing().managerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'accessPin', 'email', 'nombre', 'empresa', 'whatsappNumber', 'ruc', 'clientCode', 'managerUid', 'managerOwnerEmail', 'activa', 'licenciaActiva', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && (
+        isAdmin() || (
+          existing().role in ['cliente', 'personal']
+          && 'managerId' in existing()
+          && isManagerOf(existing().managerId)
+        )
+      );
     }
 
-    // 6e. Licencias por correo (Gerente / Personal / Admin)
+    // 6e. Licencias por correo (Gerente / Cliente / Admin)
     match /licencias/{emailHash} {
       allow get: if isValidId(emailHash) && (
         isAdmin() || (
           isVerifiedEmail()
           && resource != null
-          && 'email' in existing()
-          && existing().email is string
-          && existing().email.lower() == request.auth.token.email.lower()
+          && (
+            ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            || ('managerId' in existing() && existing().managerId is string && isManagerOf(existing().managerId))
+          )
         )
       );
       allow list: if isBootstrappedAdmin();
       allow create: if isValidId(emailHash)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidLicencia(incoming())
         && incoming().id == emailHash
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().role == 'cliente'
+            && 'managerId' in incoming()
+            && isManagerOf(incoming().managerId)
+          )
+        );
       allow update: if isValidId(emailHash)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidLicencia(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'updatedAt']);
-      allow delete: if isValidId(emailHash) && isAdmin();
+        && (
+          isAdmin() || (
+            existing().role in ['cliente', 'personal']
+            && incoming().role == 'cliente'
+            && 'managerId' in existing()
+            && incoming().managerId == existing().managerId
+            && isManagerOf(existing().managerId)
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'managerUid', 'managerOwnerEmail', 'updatedAt']);
+      allow delete: if isValidId(emailHash) && (
+        isAdmin() || (
+          existing().role in ['cliente', 'personal']
+          && 'managerId' in existing()
+          && isManagerOf(existing().managerId)
+        )
+      );
     }
 
     // 6f. Verificación PIN por hash SHA-256 (sin listas ni PIN en texto plano)
@@ -504,17 +597,74 @@ service cloud.firestore {
       allow get: if isValidHex64(credHash);
       allow list: if isBootstrappedAdmin();
       allow create: if isValidHex64(credHash)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidPinAccess(incoming())
         && incoming().id == credHash
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            incoming().role == 'cliente'
+            && 'managerId' in incoming()
+            && isManagerOf(incoming().managerId)
+          )
+        );
       allow update: if isValidHex64(credHash)
-        && isAdmin()
+        && isVerifiedEmail()
         && isValidPinAccess(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'activa', 'updatedAt']);
-      allow delete: if isValidHex64(credHash) && isAdmin();
+        && (
+          isAdmin() || (
+            existing().role in ['cliente', 'personal']
+            && incoming().role == 'cliente'
+            && 'managerId' in existing()
+            && incoming().managerId == existing().managerId
+            && isManagerOf(existing().managerId)
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'clientCode', 'whatsappNumber', 'ruc', 'activa', 'updatedAt']);
+      allow delete: if isValidHex64(credHash) && (
+        isAdmin() || (
+          existing().role in ['cliente', 'personal']
+          && 'managerId' in existing()
+          && isManagerOf(existing().managerId)
+        )
+      );
+    }
+
+    // 6f2. Snapshots de pedidos por credHash del Cliente (verificación de pedidos realizados)
+    match /clientPortalSnapshots/{credHash} {
+      allow get: if isValidHex64(credHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(credHash)
+        && isVerifiedEmail()
+        && isValidClientPortalSnapshot(incoming())
+        && incoming().id == credHash
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            'managerId' in incoming()
+            && isManagerOf(incoming().managerId)
+          )
+        );
+      allow update: if isValidHex64(credHash)
+        && isVerifiedEmail()
+        && isValidClientPortalSnapshot(incoming())
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() || (
+            'managerId' in incoming()
+            && isManagerOf(incoming().managerId)
+          )
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'managerUid', 'managerOwnerEmail', 'clientName', 'clientCode', 'orders', 'updatedAt']);
+      allow delete: if isValidHex64(credHash) && (
+        isAdmin() || (
+          'managerId' in existing()
+          && isManagerOf(existing().managerId)
+        )
+      );
     }
 
     // 6g. Seguridad por IP (bloqueo tras 3 intentos fallidos; solo Admin lista o desbloquea)
@@ -580,6 +730,7 @@ service cloud.firestore {
       allow get: if isValidId(orderId) && (
         isAdmin()
         || (isVerifiedEmail() && existing().ownerUid == request.auth.uid)
+        || (isVerifiedEmail() && 'customerEmail' in existing() && existing().customerEmail is string && existing().customerEmail.lower() == request.auth.token.email.lower())
         || (isVerifiedEmail() && 'managerUid' in existing() && existing().managerUid == request.auth.uid)
         || (
           isVerifiedEmail()
@@ -592,6 +743,7 @@ service cloud.firestore {
       allow list: if isBootstrappedAdmin() || (
         isVerifiedEmail() && (
           resource.data.ownerUid == request.auth.uid
+          || ('customerEmail' in resource.data && resource.data.customerEmail is string && resource.data.customerEmail.lower() == request.auth.token.email.lower())
           || ('managerUid' in resource.data && resource.data.managerUid == request.auth.uid)
         )
       );
@@ -624,7 +776,8 @@ service cloud.firestore {
         && (
           isAdmin()
           || (
-            (
+            existing().status != 'cancelled'
+            && (
               ('managerUid' in existing() && existing().managerUid == request.auth.uid)
               || (
                 'managerId' in existing()
@@ -633,7 +786,7 @@ service cloud.firestore {
                 && get(/databases/$(database)/documents/managers/$(existing().managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
               )
             )
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'paymentMethod', 'paymentStatus', 'status', 'ticketNumber', 'discountCents', 'cashReceivedCents', 'changeCents', 'updatedAt'])
           )
           || (
             existing().ownerUid == request.auth.uid

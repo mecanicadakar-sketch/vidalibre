@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   Bell,
   Check,
@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AdminRoleInfo,
   BillingProfile,
   CustomerOrderSummary,
   CustomerProfile,
@@ -49,7 +50,7 @@ import { CustomerPortalView } from './components/CustomerPortalView.tsx';
 type AppView = 'catalog' | 'customer' | 'tracking' | 'profile' | 'admin';
 
 const DEFAULT_CONFIG: StoreConfig = {
-  storeName: 'Vida Libre Catalogo',
+  storeName: 'Venta Libre Catalogo',
   whatsappNumber: '+595975635770',
   currency: 'USD',
   welcomeMessage:
@@ -141,18 +142,57 @@ interface ToastAlert {
   body: string;
 }
 
+function readStoredClientSessionMeta(): AdminRoleInfo | null {
+  try {
+    const raw =
+      window.sessionStorage.getItem('vidalibre_staff_session_meta') ||
+      window.localStorage.getItem('vidalibre_staff_session_meta');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AdminRoleInfo;
+    if (parsed && (parsed.role === 'cliente' || parsed.role === 'personal')) {
+      return { ...parsed, role: 'cliente' };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
 export default function App() {
-  const [catalogOnlyMode] = useState<boolean>(() => {
+  const [clientPortalOnlyMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
+    const vista = params.get('vista');
+    const modo = params.get('modo');
+    const solo = params.get('solo');
+    const u = params.get('u');
+    const cliente = params.get('cliente');
     return (
-      params.get('catalogo') === '1' ||
-      params.get('solo') === '1' ||
-      params.get('modo') === 'catalogo'
+      modo === 'cliente' ||
+      (vista === 'cliente' && (solo === '1' || Boolean(u) || Boolean(cliente)))
     );
   });
-  const [view, setView] = useState<AppView>('catalog');
+  const [catalogOnlyMode] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const vista = params.get('vista');
+    const modo = params.get('modo');
+    const solo = params.get('solo');
+    const u = params.get('u');
+    const cliente = params.get('cliente');
+    const isClientPortalOnly =
+      modo === 'cliente' ||
+      (vista === 'cliente' && (solo === '1' || Boolean(u) || Boolean(cliente)));
+    return (
+      !isClientPortalOnly &&
+      (params.get('catalogo') === '1' || solo === '1' || modo === 'catalogo')
+    );
+  });
+  const isExternalClientApp = catalogOnlyMode || clientPortalOnlyMode;
+  const [view, setView] = useState<AppView>(() =>
+    clientPortalOnlyMode ? 'customer' : 'catalog'
+  );
   const [quickShareOpen, setQuickShareOpen] = useState(false);
   const [quickShareCopied, setQuickShareCopied] = useState(false);
+  const [quickPortalCopied, setQuickPortalCopied] = useState(false);
   const [config, setConfig] = useState<StoreConfig>(DEFAULT_CONFIG);
   const [activeManagerId, setActiveManagerId] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -189,6 +229,11 @@ export default function App() {
     const code = params.get('cliente')?.trim().toUpperCase();
     return code || null;
   });
+  const [initialClientUsername] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('u')?.trim().replace(/^@+/, '').toLowerCase();
+    return raw || null;
+  });
   const [customerOrder, setCustomerOrder] = useState<Order | null>(null);
   const [customerOrderToken, setCustomerOrderToken] = useState<string | null>(null);
   const [customerWhatsappUrl, setCustomerWhatsappUrl] = useState<string | null>(null);
@@ -217,6 +262,9 @@ export default function App() {
       return null;
     }
   });
+  const [clientSessionMeta, setClientSessionMeta] = useState<AdminRoleInfo | null>(() =>
+    readStoredClientSessionMeta()
+  );
 
   const setManagerToken = useCallback(
     (nextToken: string | null, modeOverride?: SessionPersistenceMode) => {
@@ -228,6 +276,7 @@ export default function App() {
         if (!nextToken) {
           window.localStorage.removeItem('vidalibre_staff_session_meta');
           window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+          setClientSessionMeta(null);
           return;
         }
         if (mode === 'local') {
@@ -235,6 +284,7 @@ export default function App() {
         } else {
           window.sessionStorage.setItem('vidalibre_staff_token', nextToken);
         }
+        setClientSessionMeta(readStoredClientSessionMeta());
       } catch {
         // Ignore storage errors
       }
@@ -287,6 +337,7 @@ export default function App() {
   useEffect(() => {
     if (!user && !managerToken) {
       setStaffManager(null);
+      setClientSessionMeta(null);
     }
   }, [user, managerToken]);
 
@@ -297,6 +348,44 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 6500);
   }, []);
+
+  const handleClientAuthenticated = useCallback(
+    (token: string, meta: AdminRoleInfo, persistence: SessionPersistenceMode) => {
+      try {
+        window.localStorage.removeItem('vidalibre_staff_session_meta');
+        window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+        const raw = JSON.stringify(meta);
+        if (persistence === 'local') {
+          window.localStorage.setItem('vidalibre_staff_session_meta', raw);
+        } else {
+          window.sessionStorage.setItem('vidalibre_staff_session_meta', raw);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      setClientSessionMeta(meta);
+      if (meta.manager) {
+        setStaffManager(meta.manager);
+      }
+      setManagerToken(token, persistence);
+      pushToast(
+        `Bienvenido, ${meta.staffName || 'Cliente'}`,
+        meta.staffEmpresa ? `Portal de ${meta.staffEmpresa}` : 'Acceso de cliente iniciado.'
+      );
+    },
+    [setManagerToken, pushToast]
+  );
+
+  const handleClientLogout = useCallback(async () => {
+    setClientSessionMeta(null);
+    setStaffManager(null);
+    setManagerToken(null);
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore signOut error
+    }
+  }, [setManagerToken]);
 
   const loadPublicCatalog = useCallback(async () => {
     try {
@@ -380,6 +469,7 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const vista = params.get('vista');
     const clienteParam = params.get('cliente')?.trim().toUpperCase();
+    const uParam = params.get('u')?.trim().replace(/^@+/, '').toLowerCase();
     const pedidoId = params.get('pedido');
     const token = params.get('token');
     const sessionId = params.get('session_id');
@@ -394,50 +484,65 @@ export default function App() {
       );
     }
 
-    if (!catalogOnlyMode && vista === 'admin') {
+    const fetchTrackingOrder = async (
+      orderId: string,
+      trackingToken: string,
+      stripeSessionId: string | null
+    ) => {
+      try {
+        if (stripeSessionId) {
+          const verifyRes = await apiFetch(
+            `/api/payments/verify-session?orderId=${encodeURIComponent(orderId)}&token=${encodeURIComponent(trackingToken)}&session_id=${encodeURIComponent(stripeSessionId)}`
+          );
+          const verifyType = verifyRes.headers.get('content-type') || '';
+          if (verifyRes.ok && verifyType.includes('application/json')) {
+            const verified = (await verifyRes.json()) as { paid?: boolean; order?: Order };
+            if (verified.order) {
+              setCustomerOrder(verified.order);
+              if (verified.paid) {
+                pushToast(
+                  'Pago verificado',
+                  `Tu pedido ${verified.order.orderCode} fue confirmado.`
+                );
+              }
+              return;
+            }
+          }
+        }
+
+        const res = await apiFetch(
+          `/api/orders/${encodeURIComponent(orderId)}?token=${encodeURIComponent(trackingToken)}`
+        );
+        const orderType = res.headers.get('content-type') || '';
+        if (res.ok && orderType.includes('application/json')) {
+          const data = (await res.json()) as { order: Order };
+          setCustomerOrder(data.order);
+        }
+      } catch {
+        // Ignore tracking fetch error on offline/static host
+      }
+    };
+
+    if (!isExternalClientApp && vista === 'admin') {
       setView('admin');
-    } else if (!catalogOnlyMode && vista === 'perfil') {
+    } else if (!isExternalClientApp && vista === 'perfil') {
       setView('profile');
-    } else if (!catalogOnlyMode && (vista === 'cliente' || clienteParam)) {
+    } else if (clientPortalOnlyMode) {
+      if (clienteParam) setActiveClientCode(clienteParam);
+      if (pedidoId && token) {
+        setCustomerOrderToken(token);
+        setView('tracking');
+        void fetchTrackingOrder(pedidoId, token, sessionId);
+      } else {
+        setView('customer');
+      }
+    } else if (!catalogOnlyMode && (vista === 'cliente' || clienteParam || uParam)) {
       if (clienteParam) setActiveClientCode(clienteParam);
       setView('customer');
     } else if (pedidoId && token) {
       setCustomerOrderToken(token);
       setView('tracking');
-
-      const fetchOrder = async () => {
-        try {
-          if (sessionId) {
-            const verifyRes = await apiFetch(
-              `/api/payments/verify-session?orderId=${encodeURIComponent(pedidoId)}&token=${encodeURIComponent(token)}&session_id=${encodeURIComponent(sessionId)}`
-            );
-            const verifyType = verifyRes.headers.get('content-type') || '';
-            if (verifyRes.ok && verifyType.includes('application/json')) {
-              const verified = (await verifyRes.json()) as { paid?: boolean; order?: Order };
-              if (verified.order) {
-                setCustomerOrder(verified.order);
-                if (verified.paid) {
-                  pushToast('Pago verificado', `Tu pedido ${verified.order.orderCode} fue confirmado.`);
-                }
-                return;
-              }
-            }
-          }
-
-          const res = await apiFetch(
-            `/api/orders/${encodeURIComponent(pedidoId)}?token=${encodeURIComponent(token)}`
-          );
-          const orderType = res.headers.get('content-type') || '';
-          if (res.ok && orderType.includes('application/json')) {
-            const data = (await res.json()) as { order: Order };
-            setCustomerOrder(data.order);
-          }
-        } catch {
-          // Ignore tracking fetch error on offline/static host
-        }
-      };
-
-      void fetchOrder();
+      void fetchTrackingOrder(pedidoId, token, sessionId);
     }
 
     let authSettled = false;
@@ -469,7 +574,7 @@ export default function App() {
       window.clearTimeout(authFallbackTimer);
       unsub();
     };
-  }, [loadPublicCatalog, pushToast]);
+  }, [loadPublicCatalog, pushToast, catalogOnlyMode, clientPortalOnlyMode, isExternalClientApp]);
 
   // Real-time WebSocket Connection (only when Express backend API is available)
   useEffect(() => {
@@ -508,28 +613,32 @@ export default function App() {
           };
 
           if (msg.event === 'order:created') {
-            const newOrder = msg.payload as Order;
+            const newOrder = msg.payload as Order | null;
+            if (!newOrder?.id) return;
             setAdminOrders((prev) =>
-              prev.some((o) => o.id === newOrder.id) ? prev : [newOrder, ...prev]
+              prev.some((o) => o?.id === newOrder.id) ? prev : [newOrder, ...prev]
             );
           } else if (msg.event === 'order:updated') {
-            const updatedOrder = msg.payload as Order;
+            const updatedOrder = msg.payload as Order | null;
+            if (!updatedOrder?.id) return;
             setAdminOrders((prev) =>
-              prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o))
+              prev.map((o) => (o?.id === updatedOrder.id ? updatedOrder : o))
             );
             setCustomerOrder((prev) =>
               prev && prev.id === updatedOrder.id ? updatedOrder : prev
             );
           } else if (msg.event === 'whatsapp:message') {
-            const log = msg.payload as WhatsAppMessageLog;
+            const log = msg.payload as WhatsAppMessageLog | null;
+            if (!log?.id) return;
             setAdminLogs((prev) =>
-              prev.some((l) => l.id === log.id) ? prev : [log, ...prev]
+              prev.some((l) => l?.id === log.id) ? prev : [log, ...prev]
             );
           } else if (msg.event === 'notification:push') {
-            const notif = msg.payload as RealtimeNotification;
+            const notif = msg.payload as RealtimeNotification | null;
+            if (!notif?.id) return;
             if (notif.role === 'admin') {
               setAdminNotifications((prev) =>
-                prev.some((n) => n.id === notif.id) ? prev : [notif, ...prev]
+                prev.some((n) => n?.id === notif.id) ? prev : [notif, ...prev]
               );
               playOrderNotificationSound();
             }
@@ -570,17 +679,20 @@ export default function App() {
   const cartQuantities = useMemo(() => {
     const map: Record<string, number> = {};
     for (const entry of cart) {
-      map[entry.product.id] = entry.quantity;
+      if (entry?.product?.id) {
+        map[entry.product.id] = entry.quantity;
+      }
     }
     return map;
   }, [cart]);
 
   function addItemToCart(product: Product, quantity = 1) {
+    if (!product?.id) return;
     setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
+      const existing = prev.find((item) => item?.product?.id === product.id);
       if (existing) {
         return prev.map((item) =>
-          item.product.id === product.id
+          item?.product?.id === product.id
             ? { ...item, quantity: Math.min(product.stock, item.quantity + quantity) }
             : item
         );
@@ -625,13 +737,14 @@ export default function App() {
   }
 
   function handleUpdateCartQty(productId: string, quantity: number) {
+    if (!productId) return;
     if (quantity <= 0) {
-      setCart((prev) => prev.filter((item) => item.product.id !== productId));
+      setCart((prev) => prev.filter((item) => item?.product?.id !== productId));
       return;
     }
     setCart((prev) =>
       prev.map((item) =>
-        item.product.id === productId
+        item?.product?.id === productId
           ? { ...item, quantity: Math.min(item.product.stock, quantity) }
           : item
       )
@@ -659,7 +772,11 @@ export default function App() {
       pedido: payload.order.id,
       token: payload.accessToken,
     });
-    if (catalogOnlyMode) {
+    if (clientPortalOnlyMode) {
+      urlParams.set('vista', 'cliente');
+      urlParams.set('solo', '1');
+      if (activeManagerId) urlParams.set('gerente', activeManagerId);
+    } else if (catalogOnlyMode) {
       urlParams.set('catalogo', '1');
       urlParams.set('solo', '1');
       if (activeManagerId) urlParams.set('gerente', activeManagerId);
@@ -695,7 +812,7 @@ export default function App() {
       // Fallback code already initialized
     }
     return {
-      clientCode: customer.clientCode,
+      clientCode: customer.clientCode || undefined,
       orderCode,
       billingDate,
       customerName: customer.customerName,
@@ -726,8 +843,10 @@ export default function App() {
     setActiveClientCode(customer.clientCode);
 
     const nextCart: CartEntry[] = [];
-    for (const item of pastOrder.items) {
-      const liveProduct = products.find((p) => p.id === item.productId && p.active && p.stock > 0);
+    for (const item of pastOrder.items || []) {
+      const liveProduct = products.find(
+        (p) => p?.id === item?.productId && p.active && p.stock > 0
+      );
       if (liveProduct) {
         nextCart.push({
           product: liveProduct,
@@ -777,22 +896,27 @@ export default function App() {
       notifications: RealtimeNotification[];
     }) => {
       setAdminOrders((prev) => {
-        if (data.orders.length === 0) return prev;
-        const incomingMap = new Map(data.orders.map((o) => [o.id, o]));
-        const preserved = prev.filter((o) => !incomingMap.has(o.id));
-        return [...data.orders, ...preserved].sort((a, b) =>
+        const incomingOrders = (data.orders || []).filter((o): o is Order => Boolean(o?.id));
+        if (incomingOrders.length === 0) return prev;
+        const incomingMap = new Map(incomingOrders.map((o) => [o.id, o]));
+        const preserved = prev.filter((o) => o?.id && !incomingMap.has(o.id));
+        return [...incomingOrders, ...preserved].sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt)
         );
       });
-      setProducts(data.products);
+      setProducts((data.products || []).filter((p): p is Product => Boolean(p?.id)));
       setConfig(data.config);
-      if (data.managers) setAdminManagers(data.managers);
-      if (data.whatsappLogs.length > 0) setAdminLogs(data.whatsappLogs);
-      if (data.notifications.length > 0) {
+      if (data.managers) {
+        setAdminManagers(data.managers.filter((m): m is Manager => Boolean(m?.id)));
+      }
+      if ((data.whatsappLogs || []).length > 0) {
+        setAdminLogs(data.whatsappLogs.filter((l): l is WhatsAppMessageLog => Boolean(l?.id)));
+      }
+      if ((data.notifications || []).length > 0) {
         setAdminNotifications((prev) => {
           const map = new Map<string, RealtimeNotification>();
-          for (const n of data.notifications) map.set(n.id, n);
-          for (const n of prev) if (!map.has(n.id)) map.set(n.id, n);
+          for (const n of data.notifications) if (n?.id) map.set(n.id, n);
+          for (const n of prev) if (n?.id && !map.has(n.id)) map.set(n.id, n);
           return Array.from(map.values()).slice(0, 50);
         });
       }
@@ -802,16 +926,18 @@ export default function App() {
 
   const handleRealtimeFirestoreOrders = useCallback(
     (fsOrders: Order[], addedOrders: Order[]) => {
+      const validFsOrders = (fsOrders || []).filter((o): o is Order => Boolean(o?.id));
+      const validAddedOrders = (addedOrders || []).filter((o): o is Order => Boolean(o?.id));
       setAdminOrders((prev) => {
-        const fsMap = new Map(fsOrders.map((o) => [o.id, o]));
-        const localOnly = prev.filter((o) => !fsMap.has(o.id));
-        return [...fsOrders, ...localOnly].sort((a, b) =>
+        const fsMap = new Map(validFsOrders.map((o) => [o.id, o]));
+        const localOnly = prev.filter((o) => o?.id && !fsMap.has(o.id));
+        return [...validFsOrders, ...localOnly].sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt)
         );
       });
 
-      if (addedOrders.length > 0) {
-        const newNotifs: RealtimeNotification[] = addedOrders.map((order) => ({
+      if (validAddedOrders.length > 0) {
+        const newNotifs: RealtimeNotification[] = validAddedOrders.map((order) => ({
           id: `fs_order_${order.id}`,
           title: `Nuevo pedido · ${order.orderCode}`,
           body: `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`,
@@ -824,12 +950,12 @@ export default function App() {
         }));
 
         setAdminNotifications((prev) => {
-          const existingIds = new Set(prev.map((n) => n.id));
+          const existingIds = new Set(prev.filter((n) => Boolean(n?.id)).map((n) => n.id));
           const uniqueNew = newNotifs.filter((n) => !existingIds.has(n.id));
           return uniqueNew.length > 0 ? [...uniqueNew, ...prev].slice(0, 50) : prev;
         });
 
-        for (const order of addedOrders) {
+        for (const order of validAddedOrders) {
           const title = `Nuevo pedido · ${order.orderCode}`;
           const body = `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`;
           pushToast(title, body);
@@ -847,14 +973,19 @@ export default function App() {
   const displayedWhatsapp = brandingManager?.whatsappNumber || config.whatsappNumber;
   const displayedLogoUrl =
     resolveAssetUrl(brandingManager?.logoUrl || config.logoUrl) || '/brand-logo.png';
-  const isVidaLibreBrand = /^vida\s+libre/i.test(displayedStoreName.trim());
-  const vidaLibreSubtitle = isVidaLibreBrand
-    ? displayedStoreName.trim().replace(/^vida\s+libre\s*/i, '').trim() || 'Catalogo'
+  const isVentaLibreBrand = /^(vida|venta)\s+libre/i.test(displayedStoreName.trim());
+  const ventaLibreSubtitle = isVentaLibreBrand
+    ? displayedStoreName.trim().replace(/^(vida|venta)\s+libre\s*/i, '').trim() || 'Catalogo'
     : '';
   const clientOnlyCatalogUrl = (() => {
     const shareParams = new URLSearchParams({ catalogo: '1', solo: '1' });
     if (effectiveManagerId) shareParams.set('gerente', effectiveManagerId);
     return `${window.location.origin}/?${shareParams.toString()}`;
+  })();
+  const externalClientPortalUrl = (() => {
+    const portalParams = new URLSearchParams({ vista: 'cliente', solo: '1' });
+    if (effectiveManagerId) portalParams.set('gerente', effectiveManagerId);
+    return `${window.location.origin}/?${portalParams.toString()}`;
   })();
   const clientOnlyShareWhatsappUrl = `https://wa.me/?text=${encodeURIComponent(
     `Hola, te compartimos el catálogo de *${displayedStoreName}*. Ingresa para ver los productos y seleccionar tu pedido:\n${clientOnlyCatalogUrl}`
@@ -886,7 +1017,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setHighlightedProductIds(undefined);
-              setView('catalog');
+              setView(clientPortalOnlyMode ? 'customer' : 'catalog');
             }}
             className="inline-flex items-center gap-2 sm:gap-3 md:gap-4 font-display tracking-tight min-w-0 flex-1 md:flex-initial text-left"
           >
@@ -899,14 +1030,14 @@ export default function App() {
               }}
               className="w-11 h-11 sm:w-16 sm:h-16 md:w-24 md:h-24 lg:w-28 lg:h-28 object-contain shrink-0 rounded-xl"
             />
-            {isVidaLibreBrand ? (
+            {isVentaLibreBrand ? (
               <span className="flex flex-col leading-none min-w-0">
                 <span className="text-lg sm:text-2xl md:text-3xl font-bold tracking-tight whitespace-nowrap">
-                  <span className="text-emerald-700">Vida</span>{' '}
+                  <span className="text-emerald-700">Venta</span>{' '}
                   <span className="text-orange-500">Libre</span>
                 </span>
                 <span className="text-[9px] sm:text-[11px] md:text-xs font-semibold tracking-[0.16em] sm:tracking-[0.22em] uppercase text-blue-600 mt-0.5 sm:mt-1 truncate">
-                  {vidaLibreSubtitle}
+                  {ventaLibreSubtitle}
                 </span>
               </span>
             ) : (
@@ -938,7 +1069,7 @@ export default function App() {
                 Panel Cliente
               </button>
             )}
-            {(!catalogOnlyMode || Boolean(customerOrder)) && (
+            {(!isExternalClientApp || Boolean(customerOrder)) && (
               <button
                 type="button"
                 onClick={() => setView('tracking')}
@@ -949,7 +1080,7 @@ export default function App() {
                 Mi Pedido
               </button>
             )}
-            {!catalogOnlyMode && (
+            {!isExternalClientApp && (
               <button
                 type="button"
                 onClick={() => setView('profile')}
@@ -960,7 +1091,7 @@ export default function App() {
                 Mi Perfil
               </button>
             )}
-            {!catalogOnlyMode && (
+            {!isExternalClientApp && (
               <button
                 type="button"
                 onClick={() => setView('admin')}
@@ -975,11 +1106,12 @@ export default function App() {
 
           {/* Zone 3: Primary Actions */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {!catalogOnlyMode && (
+            {!isExternalClientApp && (
               <button
                 type="button"
                 onClick={() => {
                   setQuickShareCopied(false);
+                  setQuickPortalCopied(false);
                   setQuickShareOpen(true);
                 }}
                 className="min-h-[40px] inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl md:rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
@@ -1022,9 +1154,10 @@ export default function App() {
             onOpenCart={() => setCartOpen(true)}
             onOpenCustomerPortal={catalogOnlyMode ? undefined : () => setView('customer')}
             catalogOnlyMode={catalogOnlyMode}
-            canShareCatalog={!catalogOnlyMode}
+            canShareCatalog={!isExternalClientApp}
             onSendCatalog={() => {
               setQuickShareCopied(false);
+              setQuickPortalCopied(false);
               setQuickShareOpen(true);
             }}
           />
@@ -1033,7 +1166,16 @@ export default function App() {
         {!catalogOnlyMode && view === 'customer' && (
           <CustomerPortalView
             initialClientCode={activeClientCode}
+            initialClientUsername={initialClientUsername}
+            externalPortalOnly={clientPortalOnlyMode}
+            clientSessionMeta={clientSessionMeta}
+            clientToken={managerToken}
+            sessionPersistence={sessionPersistence}
+            products={products}
+            fallbackCurrency={config.currency}
             activeSessionOrder={customerOrder}
+            onClientAuthenticated={handleClientAuthenticated}
+            onClientLogout={handleClientLogout}
             onStartNewOrderWithCustomer={(customer) => void handleStartNewOrderWithCustomer(customer)}
             onOpenOrderTracking={handleOpenOrderFromPortal}
             onReorderItems={(customer, pastOrder) => void handleReorderItems(customer, pastOrder)}
@@ -1060,7 +1202,7 @@ export default function App() {
           />
         )}
 
-        {!catalogOnlyMode && view === 'profile' && (
+        {!isExternalClientApp && view === 'profile' && (
           <ProfilePreferencesView
             user={user}
             authReady={authReady}
@@ -1068,7 +1210,7 @@ export default function App() {
           />
         )}
 
-        {!catalogOnlyMode && view === 'admin' && (
+        {!isExternalClientApp && view === 'admin' && (
           <AdminDashboardView
             user={user}
             authReady={authReady}
@@ -1112,7 +1254,15 @@ export default function App() {
       <nav
         aria-label="Navegación móvil"
         className={`md:hidden fixed bottom-0 left-0 right-0 z-40 min-h-16 pb-[env(safe-area-inset-bottom)] bg-white/95 backdrop-blur-md border-t border-stone-200 grid items-center ${
-          catalogOnlyMode ? (customerOrder ? 'grid-cols-3' : 'grid-cols-2') : 'grid-cols-5'
+          clientPortalOnlyMode
+            ? customerOrder
+              ? 'grid-cols-4'
+              : 'grid-cols-3'
+            : catalogOnlyMode
+              ? customerOrder
+                ? 'grid-cols-3'
+                : 'grid-cols-2'
+              : 'grid-cols-5'
         }`}
       >
         <button
@@ -1126,20 +1276,31 @@ export default function App() {
           <span className="text-[10px] leading-none truncate max-w-full">Catálogo</span>
         </button>
 
-        {(!catalogOnlyMode || Boolean(customerOrder)) && (
+        {!catalogOnlyMode && (
           <button
             type="button"
-            onClick={() => setView(catalogOnlyMode ? 'tracking' : 'customer')}
+            onClick={() => setView('customer')}
             className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
-              view === 'customer' || view === 'tracking'
-                ? 'text-emerald-900 font-semibold'
-                : 'text-stone-500'
+              view === 'customer' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
             }`}
           >
             <History className="w-5 h-5" />
             <span className="text-[10px] leading-none truncate max-w-full">
-              {catalogOnlyMode ? 'Mi Pedido' : 'Pedidos'}
+              {clientPortalOnlyMode ? 'Panel Cliente' : 'Pedidos'}
             </span>
+          </button>
+        )}
+
+        {(catalogOnlyMode || clientPortalOnlyMode) && Boolean(customerOrder) && (
+          <button
+            type="button"
+            onClick={() => setView('tracking')}
+            className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
+              view === 'tracking' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
+            }`}
+          >
+            <History className="w-5 h-5" />
+            <span className="text-[10px] leading-none truncate max-w-full">Mi Pedido</span>
           </button>
         )}
 
@@ -1154,7 +1315,7 @@ export default function App() {
           </span>
         </button>
 
-        {!catalogOnlyMode && (
+        {!isExternalClientApp && (
           <button
             type="button"
             onClick={() => setView('profile')}
@@ -1167,7 +1328,7 @@ export default function App() {
           </button>
         )}
 
-        {!catalogOnlyMode && (
+        {!isExternalClientApp && (
           <button
             type="button"
             onClick={() => setView('admin')}
@@ -1229,12 +1390,12 @@ export default function App() {
         />
       )}
 
-      {quickShareOpen && !catalogOnlyMode && (
+      {quickShareOpen && !isExternalClientApp && (
         <div
           className="fixed inset-0 z-50 bg-stone-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Enviar catálogo solo para clientes"
+          aria-label="Enviar enlaces externos para clientes"
         >
           <div className="bg-white border border-stone-200 w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl max-h-[92dvh] overflow-y-auto p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] sm:p-6 space-y-4">
             <div className="sm:hidden flex justify-center -mt-1 pb-1">
@@ -1243,10 +1404,10 @@ export default function App() {
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h2 className="text-lg font-semibold text-stone-900">
-                  Enviar catálogo (Solo cliente)
+                  Enviar enlaces externos (Solo cliente)
                 </h2>
                 <p className="text-xs text-stone-600 mt-1">
-                  El cliente solo podrá ver el catálogo y seleccionar productos, sin acceso al Panel Administrador ni de Gerencia.
+                  El cliente accede en una app aislada sin acceso al Panel Admin ni a Mi Perfil.
                 </p>
               </div>
               <button
@@ -1261,7 +1422,7 @@ export default function App() {
 
             <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5">
               <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider">
-                Enlace exclusivo para clientes
+                Solo Catálogo (para explorar y pedir)
               </p>
               <p className="text-xs font-mono-num text-stone-800 break-all select-all">
                 {clientOnlyCatalogUrl}
@@ -1292,7 +1453,7 @@ export default function App() {
                 ) : (
                   <Copy className="w-4 h-4" />
                 )}
-                {quickShareCopied ? 'Copiado' : 'Copiar enlace'}
+                {quickShareCopied ? 'Copiado' : 'Copiar catálogo'}
               </button>
             </div>
 
@@ -1305,6 +1466,44 @@ export default function App() {
               <ExternalLink className="w-3.5 h-3.5" />
               Probar vista solo catálogo
             </a>
+
+            <div className="pt-2 border-t border-stone-200 space-y-2.5">
+              <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1.5">
+                <p className="text-[11px] font-medium text-stone-500 uppercase tracking-wider">
+                  Panel Cliente externo (aislado para pedidos y tickets)
+                </p>
+                <p className="text-xs font-mono-num text-stone-800 break-all select-all">
+                  {externalClientPortalUrl}
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(externalClientPortalUrl);
+                    setQuickPortalCopied(true);
+                    setTimeout(() => setQuickPortalCopied(false), 2000);
+                  }}
+                  className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 rounded-xl hover:bg-stone-50 transition-colors"
+                >
+                  {quickPortalCopied ? (
+                    <Check className="w-4 h-4 text-emerald-800" />
+                  ) : (
+                    <Copy className="w-4 h-4" />
+                  )}
+                  {quickPortalCopied ? 'Copiado' : 'Copiar Panel Cliente'}
+                </button>
+                <a
+                  href={externalClientPortalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Abrir Panel Cliente
+                </a>
+              </div>
+            </div>
           </div>
         </div>
       )}

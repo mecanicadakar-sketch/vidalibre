@@ -58,34 +58,34 @@ const ROLE_META: Record<
   }
 > = {
   gerente: {
-    tabLabel: 'GERENTE',
-    badge: 'Dueño / Sucursal',
+    tabLabel: 'GERENTES',
+    badge: 'Titular / Comercio',
     googleText:
       'Inicia sesión con el correo Google autorizado en tu ficha de Gerente o en la colección licencias.',
-    userLabel: 'Usuario de Gerencia',
-    userPlaceholder: 'ej. carlos.sur',
+    userLabel: 'Usuario de Gerente',
+    userPlaceholder: 'ej. mabel',
     pinLabel: 'PIN / Clave de Gerente',
     submitLabel: 'Ingresar como Gerente',
   },
-  personal: {
-    tabLabel: 'PERSONAL',
-    badge: 'Staff Operativo',
+  cliente: {
+    tabLabel: 'CLIENTES',
+    badge: 'Ver mis pedidos',
     googleText:
-      'Inicia sesión con tu correo Google habilitado como Personal en las colecciones usuarios / licencias.',
-    userLabel: 'Usuario de Personal / Staff',
-    userPlaceholder: 'ej. laura.ventas',
-    pinLabel: 'PIN / Clave de Personal',
-    submitLabel: 'Ingresar como Personal',
+      'Inicia sesión con tu correo Google habilitado como Cliente para verificar tus pedidos realizados.',
+    userLabel: 'Usuario de Cliente',
+    userPlaceholder: 'ej. carlos.cliente',
+    pinLabel: 'Contraseña / PIN de Cliente',
+    submitLabel: 'Ingresar como Cliente',
   },
   admin: {
-    tabLabel: 'ADMIN',
+    tabLabel: 'ADMINISTRADOR',
     badge: 'Administrador General',
     googleText:
       'Inicia sesión con la cuenta Google del Administrador General o una cuenta con rol admin en licencias.',
     userLabel: 'Usuario Administrador (ADMIN_USER)',
     userPlaceholder: 'admin',
     pinLabel: 'PIN Administrador (ADMIN_PIN)',
-    submitLabel: 'Ingresar como Admin',
+    submitLabel: 'Ingresar como Administrador',
   },
 };
 
@@ -100,7 +100,7 @@ export function LoginForm({
   roleDeniedReason = null,
   roleDeniedDetail = null,
   externalError = null,
-  defaultStoreName = 'Vida Libre Catalogo',
+  defaultStoreName = 'Venta Libre Catalogo',
   defaultWhatsappNumber = '+595975635770',
 }: LoginFormProps) {
   const [loginTabRole, setLoginTabRole] = useState<StaffTabRole>('gerente');
@@ -201,11 +201,16 @@ export function LoginForm({
       const tabMatches =
         resolvedRole === 'super_admin' ||
         (loginTabRole === 'gerente' && resolvedRole === 'manager') ||
-        (loginTabRole === 'personal' && resolvedRole === 'personal');
+        (loginTabRole === 'cliente' &&
+          (resolvedRole === 'cliente' || resolvedRole === 'personal'));
 
       if (!tabMatches) {
         const expectedTabLabel =
-          resolvedRole === 'manager' ? 'GERENTE' : resolvedRole === 'personal' ? 'PERSONAL' : 'ADMIN';
+          resolvedRole === 'manager'
+            ? 'GERENTES'
+            : resolvedRole === 'cliente' || resolvedRole === 'personal'
+              ? 'CLIENTES'
+              : 'ADMINISTRADOR';
         await signOut(auth).catch(() => {});
         setAuthError(
           `Esta cuenta tiene rol ${expectedTabLabel} en Firestore, pero seleccionaste la solapa ${ROLE_META[loginTabRole].tabLabel}. Cambia a la solapa ${expectedTabLabel} para ingresar.`
@@ -260,11 +265,16 @@ export function LoginForm({
       const data = (await res.json()) as {
         ok?: boolean;
         token?: string;
-        role?: 'super_admin' | 'manager' | 'personal';
+        role?: 'super_admin' | 'manager' | 'cliente' | 'personal';
         staffRole?: StaffTabRole;
         email?: string;
         nombre?: string;
         empresa?: string;
+        managerId?: string | null;
+        clientCode?: string | null;
+        customerPhone?: string | null;
+        ruc?: string | null;
+        credHash?: string | null;
         manager?: Manager | null;
         firebaseCustomToken?: string | null;
         ipStatus?: IpCheckStatus;
@@ -303,12 +313,14 @@ export function LoginForm({
       }
 
       const resolvedRole: AdminRoleInfo['role'] =
-        data.role ||
-        (loginTabRole === 'admin'
-          ? 'super_admin'
-          : loginTabRole === 'personal'
-            ? 'personal'
-            : 'manager');
+        data.role === 'personal'
+          ? 'cliente'
+          : data.role ||
+            (loginTabRole === 'admin'
+              ? 'super_admin'
+              : loginTabRole === 'cliente'
+                ? 'cliente'
+                : 'manager');
 
       const meta: AdminRoleInfo = {
         role: resolvedRole,
@@ -316,6 +328,10 @@ export function LoginForm({
         manager: data.manager || null,
         staffName: data.nombre,
         staffEmpresa: data.empresa,
+        clientCode: data.clientCode || undefined,
+        customerPhone: data.customerPhone || undefined,
+        ruc: data.ruc || undefined,
+        credHash: data.credHash || undefined,
       };
 
       setPin('');
@@ -415,7 +431,7 @@ export function LoginForm({
             aria-label="Seleccionar rol de acceso"
             className="grid grid-cols-3 gap-1.5 p-1 bg-stone-100 rounded-xl"
           >
-            {(['gerente', 'personal', 'admin'] as StaffTabRole[]).map((tabKey) => {
+            {(['gerente', 'cliente', 'admin'] as StaffTabRole[]).map((tabKey) => {
               const selected = loginTabRole === tabKey;
               return (
                 <button

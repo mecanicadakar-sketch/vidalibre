@@ -106,6 +106,7 @@ export function CatalogView({
   const filteredProducts = useMemo(() => {
     const q = normalizeSearchText(searchQuery.trim());
     return products.filter((product) => {
+      if (!product?.id) return false;
       if (highlightedIds && highlightedIds.length > 0 && !highlightedIds.includes(product.id)) {
         return false;
       }
