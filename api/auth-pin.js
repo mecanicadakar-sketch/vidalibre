@@ -163,6 +163,17 @@ export default async function handler(req, res) {
       if (!managerProfile) {
         managerProfile = await firestoreRestGetDoc(`publicManagers/${String(matched.managerId)}`);
       }
+      if (!managerProfile && requestedRole === 'gerente') {
+        managerProfile = {
+          id: String(matched.managerId),
+          username,
+          ownerEmail: matched.ownerEmail || undefined,
+          managerName: String(matched.nombre || username),
+          companyName: String(matched.empresa || 'Sucursal'),
+          whatsappNumber: String(matched.whatsappNumber || '+595975635770'),
+          active: matched.activa !== false,
+        };
+      }
     }
 
     let firebaseCustomToken = null;
@@ -215,8 +226,12 @@ export default async function handler(req, res) {
       manager: managerProfile
         ? {
             id: String(managerProfile.id || matched.managerId),
-            username: requestedRole === 'gerente' ? username : undefined,
-            ownerEmail: requestedRole === 'gerente' ? matched.ownerEmail || undefined : undefined,
+            username: requestedRole === 'gerente' ? username : managerProfile.username || undefined,
+            hasPassword: requestedRole === 'gerente' ? true : undefined,
+            ownerEmail:
+              requestedRole === 'gerente'
+                ? managerProfile.ownerEmail || matched.ownerEmail || undefined
+                : undefined,
             managerName: String(managerProfile.managerName || matched.nombre || username),
             companyName: String(managerProfile.companyName || matched.empresa || 'Sucursal'),
             companyRuc: managerProfile.companyRuc || undefined,

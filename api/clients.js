@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import {
   computePinAccessId,
+  firestoreRestCommit,
   firestoreRestGetDoc,
   getFirebaseAdminFull,
   hashEmailSha256,
   readJsonBody,
   sendJson,
+  signSessionToken,
   verifyAnySessionCaller,
 } from './_firebase.js';
 
@@ -18,6 +20,13 @@ function toIsoString(val) {
   if (typeof val === 'string') return val;
   if (typeof val.toDate === 'function') return val.toDate().toISOString();
   return new Date().toISOString();
+}
+
+function isSafeImageUrlValue(url) {
+  const clean = String(url || '').trim();
+  if (clean === '') return true;
+  if (clean.length > 80000) return false;
+  return /^(https:\/\/[^\s]+|\/[^\s]+|data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+)$/.test(clean);
 }
 
 function matchesClientOrder(orderData, criteria) {
@@ -48,6 +57,21 @@ function matchesClientOrder(orderData, criteria) {
     return true;
   }
   return false;
+}
+
+function buildPinPermitWrite(permitId, managerCredHash, managerId, targetId, action, expiresAt) {
+  return {
+    path: `pinWritePermits/${permitId}`,
+    data: {
+      id: permitId,
+      managerCredHash,
+      managerId,
+      targetId,
+      action,
+      expiresAt,
+    },
+    serverTimeFields: ['updatedAt'],
+  };
 }
 
 export default async function handler(req, res) {
@@ -164,30 +188,1003 @@ export default async function handler(req, res) {
       return sendJson(res, 200, { ok: true, orders: [], source: 'client_sdk_fallback' });
     }
 
-    // Only Super Admin or Gerente can list/create/update/delete client records
+    // 1b. Gerente self-profile update ONLY (logo, payment details, and optional PIN rotation)
+    if ((req.method === 'PUT' || req.method === 'PATCH') && action === 'manager-profile') {
+      if (caller.role !== 'manager' || !caller.managerId) {
+        return sendJson(res, 403, { error: 'Solo un Gerente activo puede actualizar su perfil de cobros y clave.' });
+      }
+
+      const managerId = String(caller.managerId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const body = await readJsonBody(req);
+      const rawLogo = body.logoUrl !== undefined ? String(body.logoUrl).trim() : undefined;
+      if (rawLogo !== undefined && !isSafeImageUrlValue(rawLogo)) {
+        return sendJson(res, 400, {
+          error: 'Imagen o URL de logo inválida (usa HTTPS o carga una imagen desde tu dispositivo).',
+        });
+      }
+      const newPin = String(body.newPin ?? body.pin ?? body.password ?? '').trim();
+      if (newPin && (newPin.length < 4 || newPin.length > 64)) {
+        return sendJson(res, 400, {
+          error: 'La nueva clave / PIN debe tener entre 4 y 64 caracteres.',
+        });
+      }
+
+      const nextPaymentFields = {
+        ...(rawLogo !== undefined ? { logoUrl: rawLogo } : {}),
+        ...(body.paymentAlias !== undefined
+          ? { paymentAlias: String(body.paymentAlias).trim().slice(0, 120) }
+          : {}),
+        ...(body.bankName !== undefined ? { bankName: String(body.bankName).trim().slice(0, 80) } : {}),
+        ...(body.bankAccountNumber !== undefined
+          ? { bankAccountNumber: String(body.bankAccountNumber).trim().slice(0, 60) }
+          : {}),
+        ...(body.bankAccountHolder !== undefined
+          ? { bankAccountHolder: String(body.bankAccountHolder).trim().slice(0, 120) }
+          : {}),
+      };
+
+      // Full Admin SDK mode
+      if (adminFull) {
+        const mgrRef = adminFull.db.collection('managers').doc(managerId);
+        const mgrSnap = await mgrRef.get();
+        if (!mgrSnap.exists) {
+          return sendJson(res, 404, { error: 'Gerencia no encontrada en Firestore.' });
+        }
+        const current = mgrSnap.data() || {};
+        if (current.active === false) {
+          return sendJson(res, 403, {
+            error: 'Esta cuenta de gerencia está pausada. Comunícate con administración.',
+          });
+        }
+
+        const now = new Date();
+        const mgrUpdate = {
+          ...nextPaymentFields,
+          ...(newPin ? { accessPin: newPin } : {}),
+          updatedAt: now,
+        };
+        await mgrRef.set(mgrUpdate, { merge: true });
+
+        await adminFull.db
+          .collection('publicManagers')
+          .doc(managerId)
+          .set(
+            {
+              id: managerId,
+              managerName: String(current.managerName || 'Gerente'),
+              companyName: String(current.companyName || 'Sucursal'),
+              ...(current.companyRuc ? { companyRuc: String(current.companyRuc) } : {}),
+              whatsappNumber: String(current.whatsappNumber || '+595975635770'),
+              active: current.active !== false,
+              ...nextPaymentFields,
+              updatedAt: now,
+            },
+            { merge: true }
+          );
+
+        if (current.ownerEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(current.ownerEmail))) {
+          const emailHash = hashEmailSha256(String(current.ownerEmail));
+          await adminFull.db
+            .collection('managerAccess')
+            .doc(emailHash)
+            .set(
+              {
+                ...nextPaymentFields,
+                updatedAt: now,
+              },
+              { merge: true }
+            )
+            .catch(() => {});
+        }
+
+        let newToken = null;
+        let newCredHash = caller.credHash || null;
+        if (newPin && current.username) {
+          const cleanUser = String(current.username).trim().toLowerCase();
+          const oldCredHash =
+            caller.credHash ||
+            (current.accessPin ? computePinAccessId('gerente', cleanUser, String(current.accessPin)) : null);
+          newCredHash = computePinAccessId('gerente', cleanUser, newPin);
+
+          await adminFull.db
+            .collection('pinAccess')
+            .doc(newCredHash)
+            .set({
+              id: newCredHash,
+              role: 'gerente',
+              username: cleanUser,
+              nombre: String(current.managerName || 'Gerente'),
+              empresa: String(current.companyName || 'Sucursal'),
+              managerId,
+              ...(current.ownerEmail ? { ownerEmail: String(current.ownerEmail).toLowerCase() } : {}),
+              ...(current.whatsappNumber ? { whatsappNumber: String(current.whatsappNumber) } : {}),
+              activa: current.active !== false,
+              updatedAt: now,
+            });
+
+          if (oldCredHash && oldCredHash !== newCredHash) {
+            const oldDirSnap = await adminFull.db
+              .collection('managerClientDirectories')
+              .doc(oldCredHash)
+              .get()
+              .catch(() => null);
+            if (oldDirSnap && oldDirSnap.exists) {
+              const oldDir = oldDirSnap.data() || {};
+              await adminFull.db
+                .collection('managerClientDirectories')
+                .doc(newCredHash)
+                .set({
+                  id: newCredHash,
+                  managerId,
+                  clients: Array.isArray(oldDir.clients) ? oldDir.clients : [],
+                  updatedAt: now,
+                });
+              await adminFull.db
+                .collection('managerClientDirectories')
+                .doc(oldCredHash)
+                .delete()
+                .catch(() => {});
+            }
+            await adminFull.db.collection('pinAccess').doc(oldCredHash).delete().catch(() => {});
+          }
+
+          if (caller.kind === 'session_token') {
+            newToken = signSessionToken({
+              role: 'manager',
+              staffRole: 'gerente',
+              username: cleanUser,
+              uid: caller.uid || `pin_gerente_${cleanUser}`,
+              nombre: String(current.managerName || caller.nombre || cleanUser),
+              empresa: String(current.companyName || 'Sucursal'),
+              managerId,
+              email: current.ownerEmail || caller.email || `@${cleanUser}`,
+              credHash: newCredHash,
+            });
+          }
+        }
+
+        const merged = { ...current, ...nextPaymentFields };
+        return sendJson(res, 200, {
+          ok: true,
+          ...(newToken ? { token: newToken, credHash: newCredHash } : {}),
+          manager: {
+            id: managerId,
+            username: merged.username || undefined,
+            hasPassword: Boolean(newPin || merged.accessPin),
+            ownerEmail: merged.ownerEmail || undefined,
+            managerName: String(merged.managerName || 'Gerente'),
+            companyName: String(merged.companyName || 'Sucursal'),
+            companyRuc: merged.companyRuc || undefined,
+            logoUrl: merged.logoUrl || undefined,
+            whatsappNumber: String(merged.whatsappNumber || '+595975635770'),
+            paymentAlias: merged.paymentAlias || undefined,
+            bankName: merged.bankName || undefined,
+            bankAccountNumber: merged.bankAccountNumber || undefined,
+            bankAccountHolder: merged.bankAccountHolder || undefined,
+            active: merged.active !== false,
+            createdAt: toIsoString(merged.createdAt),
+            updatedAt: now.toISOString(),
+          },
+          source: 'firestore_admin',
+        });
+      }
+
+      // Starter Tier PIN-authenticated Gerente via cryptographic permits
+      if (caller.kind === 'session_token') {
+        const oldCredHash = String(caller.credHash || '');
+        if (!/^[a-f0-9]{64}$/.test(oldCredHash)) {
+          return sendJson(res, 403, { error: 'Sesión inválida para actualizar el perfil.' });
+        }
+
+        const pinDoc = await firestoreRestGetDoc(`pinAccess/${oldCredHash}`);
+        if (
+          !pinDoc ||
+          pinDoc.role !== 'gerente' ||
+          pinDoc.activa === false ||
+          String(pinDoc.managerId || '') !== managerId
+        ) {
+          return sendJson(res, 403, {
+            error: 'Tu cuenta de Gerente está pausada o su clave cambió. Vuelve a iniciar sesión.',
+          });
+        }
+
+        const cleanUser = String(pinDoc.username || caller.username || '').trim().toLowerCase();
+        const newCredHash =
+          newPin && cleanUser ? computePinAccessId('gerente', cleanUser, newPin) : oldCredHash;
+        const isRotatingPin = Boolean(newPin && cleanUser && newCredHash !== oldCredHash);
+
+        const pubMgr = await firestoreRestGetDoc(`publicManagers/${managerId}`);
+        const oldDirDoc = isRotatingPin
+          ? await firestoreRestGetDoc(`managerClientDirectories/${oldCredHash}`)
+          : null;
+
+        const permitExpiresAt = new Date(Date.now() + 60_000);
+        const permitWrites = [
+          buildPinPermitWrite(`w_m_${managerId}`, oldCredHash, managerId, managerId, 'write', permitExpiresAt),
+        ];
+        const emailHash =
+          pinDoc.ownerEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(pinDoc.ownerEmail))
+            ? hashEmailSha256(String(pinDoc.ownerEmail))
+            : null;
+        if (emailHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`w_ma_${emailHash}`, oldCredHash, managerId, emailHash, 'write', permitExpiresAt)
+          );
+        }
+        if (isRotatingPin) {
+          permitWrites.push(
+            buildPinPermitWrite(`w_mp_${newCredHash}`, oldCredHash, managerId, newCredHash, 'write', permitExpiresAt),
+            buildPinPermitWrite(`del_mp_${oldCredHash}`, oldCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+          );
+          if (oldDirDoc) {
+            permitWrites.push(
+              buildPinPermitWrite(`w_md_${newCredHash}`, oldCredHash, managerId, newCredHash, 'write', permitExpiresAt),
+              buildPinPermitWrite(`del_md_${oldCredHash}`, oldCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+            );
+          }
+        }
+
+        const commit1 = await firestoreRestCommit(permitWrites);
+        if (!commit1.ok) {
+          return sendJson(res, 403, {
+            error: `No se pudo autorizar el guardado del perfil (${commit1.error || 'permiso denegado'}).`,
+          });
+        }
+
+        const resolvedManagerName = String(pubMgr?.managerName || pinDoc.nombre || caller.nombre || 'Gerente');
+        const resolvedCompanyName = String(pubMgr?.companyName || pinDoc.empresa || 'Sucursal');
+        const resolvedWhatsapp = String(pubMgr?.whatsappNumber || pinDoc.whatsappNumber || '+595975635770');
+        const resolvedRuc = pubMgr?.companyRuc ? String(pubMgr.companyRuc) : undefined;
+        const resolvedActive = pubMgr ? pubMgr.active !== false : true;
+        const paymentFieldKeys = Object.keys(nextPaymentFields);
+
+        const targetWrites = [
+          pubMgr
+            ? {
+                path: `publicManagers/${managerId}`,
+                data: {
+                  id: managerId,
+                  managerName: resolvedManagerName,
+                  companyName: resolvedCompanyName,
+                  ...(resolvedRuc ? { companyRuc: resolvedRuc } : {}),
+                  whatsappNumber: resolvedWhatsapp,
+                  active: resolvedActive,
+                  ...nextPaymentFields,
+                },
+                updateMaskFields: paymentFieldKeys,
+                serverTimeFields: ['updatedAt'],
+              }
+            : {
+                path: `publicManagers/${managerId}`,
+                data: {
+                  id: managerId,
+                  managerName: resolvedManagerName,
+                  companyName: resolvedCompanyName,
+                  ...(resolvedRuc ? { companyRuc: resolvedRuc } : {}),
+                  whatsappNumber: resolvedWhatsapp,
+                  active: resolvedActive,
+                  ...nextPaymentFields,
+                },
+                serverTimeFields: ['updatedAt'],
+              },
+        ];
+
+        if (isRotatingPin) {
+          targetWrites.push(
+            {
+              path: `pinAccess/${newCredHash}`,
+              data: {
+                id: newCredHash,
+                role: 'gerente',
+                username: cleanUser,
+                nombre: String(pinDoc.nombre || resolvedManagerName),
+                ...(pinDoc.empresa || resolvedCompanyName
+                  ? { empresa: String(pinDoc.empresa || resolvedCompanyName) }
+                  : {}),
+                managerId,
+                ...(pinDoc.ownerEmail ? { ownerEmail: String(pinDoc.ownerEmail).toLowerCase() } : {}),
+                ...(pinDoc.whatsappNumber || resolvedWhatsapp
+                  ? { whatsappNumber: String(pinDoc.whatsappNumber || resolvedWhatsapp) }
+                  : {}),
+                activa: true,
+              },
+              serverTimeFields: ['updatedAt'],
+            },
+            { deletePath: `pinAccess/${oldCredHash}` }
+          );
+          if (oldDirDoc) {
+            targetWrites.push(
+              {
+                path: `managerClientDirectories/${newCredHash}`,
+                data: {
+                  id: newCredHash,
+                  managerId,
+                  clients: Array.isArray(oldDirDoc.clients) ? oldDirDoc.clients : [],
+                },
+                serverTimeFields: ['updatedAt'],
+              },
+              { deletePath: `managerClientDirectories/${oldCredHash}` }
+            );
+          }
+        }
+
+        const commit2 = await firestoreRestCommit(targetWrites);
+        if (!commit2.ok) {
+          return sendJson(res, 500, {
+            error: `No se pudo guardar los cambios en Firestore (${commit2.error || 'error al escribir'}).`,
+          });
+        }
+
+        // Best-effort sync to managers/{managerId} and managerAccess/{emailHash}
+        const mgrMask = [...paymentFieldKeys, ...(newPin ? ['accessPin'] : [])];
+        if (mgrMask.length > 0) {
+          await firestoreRestCommit([
+            {
+              path: `managers/${managerId}`,
+              data: {
+                ...nextPaymentFields,
+                ...(newPin ? { accessPin: newPin } : {}),
+              },
+              updateMaskFields: mgrMask,
+              serverTimeFields: ['updatedAt'],
+            },
+          ]).catch(() => {});
+        }
+        if (emailHash && paymentFieldKeys.length > 0) {
+          await firestoreRestCommit([
+            {
+              path: `managerAccess/${emailHash}`,
+              data: { ...nextPaymentFields },
+              updateMaskFields: paymentFieldKeys,
+              serverTimeFields: ['updatedAt'],
+            },
+          ]).catch(() => {});
+        }
+
+        const newToken = isRotatingPin
+          ? signSessionToken({
+              role: 'manager',
+              staffRole: 'gerente',
+              username: cleanUser,
+              uid: caller.uid || `pin_gerente_${cleanUser}`,
+              nombre: resolvedManagerName,
+              empresa: resolvedCompanyName,
+              managerId,
+              email: pinDoc.ownerEmail || caller.email || `@${cleanUser}`,
+              credHash: newCredHash,
+            })
+          : null;
+
+        const nowIso = new Date().toISOString();
+        return sendJson(res, 200, {
+          ok: true,
+          ...(newToken ? { token: newToken, credHash: newCredHash } : {}),
+          manager: {
+            id: managerId,
+            username: cleanUser || undefined,
+            hasPassword: true,
+            ownerEmail: pinDoc.ownerEmail || undefined,
+            managerName: resolvedManagerName,
+            companyName: resolvedCompanyName,
+            companyRuc: resolvedRuc,
+            logoUrl:
+              nextPaymentFields.logoUrl !== undefined
+                ? nextPaymentFields.logoUrl || undefined
+                : pubMgr?.logoUrl || undefined,
+            whatsappNumber: resolvedWhatsapp,
+            paymentAlias:
+              nextPaymentFields.paymentAlias !== undefined
+                ? nextPaymentFields.paymentAlias || undefined
+                : pubMgr?.paymentAlias || undefined,
+            bankName:
+              nextPaymentFields.bankName !== undefined
+                ? nextPaymentFields.bankName || undefined
+                : pubMgr?.bankName || undefined,
+            bankAccountNumber:
+              nextPaymentFields.bankAccountNumber !== undefined
+                ? nextPaymentFields.bankAccountNumber || undefined
+                : pubMgr?.bankAccountNumber || undefined,
+            bankAccountHolder:
+              nextPaymentFields.bankAccountHolder !== undefined
+                ? nextPaymentFields.bankAccountHolder || undefined
+                : pubMgr?.bankAccountHolder || undefined,
+            active: resolvedActive,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          source: 'firestore_pin_manager',
+        });
+      }
+
+      // Starter Tier Google-authenticated Gerente via Firebase ID token
+      if (caller.kind === 'firebase' && caller.rawToken) {
+        const mgrDoc = await firestoreRestGetDoc(`managers/${managerId}`, caller.rawToken);
+        const pubMgr = await firestoreRestGetDoc(`publicManagers/${managerId}`, caller.rawToken);
+        const baseMgr = mgrDoc || pubMgr;
+        if (!baseMgr) {
+          return sendJson(res, 404, { error: 'No se encontró tu perfil de gerencia en Firestore.' });
+        }
+
+        const resolvedName = String(baseMgr.managerName || caller.nombre || 'Gerente');
+        const resolvedCompany = String(baseMgr.companyName || 'Sucursal');
+        const resolvedWhatsapp = String(baseMgr.whatsappNumber || '+595975635770');
+        const resolvedRuc = baseMgr.companyRuc ? String(baseMgr.companyRuc) : undefined;
+        const resolvedActive = baseMgr.active !== false;
+        const paymentFieldKeys = Object.keys(nextPaymentFields);
+        const writes = [];
+
+        if (mgrDoc && (paymentFieldKeys.length > 0 || newPin)) {
+          writes.push({
+            path: `managers/${managerId}`,
+            data: {
+              ...mgrDoc,
+              ...nextPaymentFields,
+              ...(newPin ? { accessPin: newPin } : {}),
+            },
+            updateMaskFields: [...paymentFieldKeys, ...(newPin ? ['accessPin'] : [])],
+            serverTimeFields: ['updatedAt'],
+          });
+        }
+
+        if (pubMgr) {
+          if (paymentFieldKeys.length > 0) {
+            writes.push({
+              path: `publicManagers/${managerId}`,
+              data: {
+                ...pubMgr,
+                ...nextPaymentFields,
+              },
+              updateMaskFields: paymentFieldKeys,
+              serverTimeFields: ['updatedAt'],
+            });
+          }
+        } else {
+          writes.push({
+            path: `publicManagers/${managerId}`,
+            data: {
+              id: managerId,
+              managerName: resolvedName,
+              companyName: resolvedCompany,
+              ...(resolvedRuc ? { companyRuc: resolvedRuc } : {}),
+              whatsappNumber: resolvedWhatsapp,
+              active: resolvedActive,
+              ...nextPaymentFields,
+            },
+            serverTimeFields: ['updatedAt'],
+          });
+        }
+
+        if (caller.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(caller.email) && paymentFieldKeys.length > 0) {
+          const emailHash = hashEmailSha256(caller.email);
+          const maDoc = await firestoreRestGetDoc(`managerAccess/${emailHash}`, caller.rawToken);
+          if (maDoc) {
+            writes.push({
+              path: `managerAccess/${emailHash}`,
+              data: {
+                ...maDoc,
+                ...nextPaymentFields,
+              },
+              updateMaskFields: paymentFieldKeys,
+              serverTimeFields: ['updatedAt'],
+            });
+          }
+        }
+
+        const cleanUser = String(mgrDoc?.username || caller.username || '').trim().toLowerCase();
+        if (newPin && cleanUser) {
+          const newCredHash = computePinAccessId('gerente', cleanUser, newPin);
+          const oldCredHash = mgrDoc?.accessPin
+            ? computePinAccessId('gerente', cleanUser, String(mgrDoc.accessPin))
+            : null;
+          writes.push({
+            path: `pinAccess/${newCredHash}`,
+            data: {
+              id: newCredHash,
+              role: 'gerente',
+              username: cleanUser,
+              nombre: resolvedName,
+              empresa: resolvedCompany,
+              managerId,
+              ...(mgrDoc?.ownerEmail || caller.email
+                ? { ownerEmail: String(mgrDoc?.ownerEmail || caller.email).toLowerCase() }
+                : {}),
+              whatsappNumber: resolvedWhatsapp,
+              activa: resolvedActive,
+            },
+            serverTimeFields: ['updatedAt'],
+          });
+          if (oldCredHash && oldCredHash !== newCredHash) {
+            writes.push({ deletePath: `pinAccess/${oldCredHash}` });
+          }
+        }
+
+        if (writes.length > 0) {
+          const commitRes = await firestoreRestCommit(writes, caller.rawToken);
+          if (!commitRes.ok) {
+            return sendJson(res, 403, {
+              error: `Firestore rechazó la actualización del perfil (${commitRes.error || 'permiso denegado'}).`,
+            });
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        return sendJson(res, 200, {
+          ok: true,
+          manager: {
+            id: managerId,
+            username: cleanUser || undefined,
+            hasPassword: Boolean(newPin || mgrDoc?.accessPin),
+            ownerEmail: mgrDoc?.ownerEmail || caller.email || undefined,
+            managerName: resolvedName,
+            companyName: resolvedCompany,
+            companyRuc: resolvedRuc,
+            logoUrl:
+              nextPaymentFields.logoUrl !== undefined
+                ? nextPaymentFields.logoUrl || undefined
+                : baseMgr.logoUrl || undefined,
+            whatsappNumber: resolvedWhatsapp,
+            paymentAlias:
+              nextPaymentFields.paymentAlias !== undefined
+                ? nextPaymentFields.paymentAlias || undefined
+                : baseMgr.paymentAlias || undefined,
+            bankName:
+              nextPaymentFields.bankName !== undefined
+                ? nextPaymentFields.bankName || undefined
+                : baseMgr.bankName || undefined,
+            bankAccountNumber:
+              nextPaymentFields.bankAccountNumber !== undefined
+                ? nextPaymentFields.bankAccountNumber || undefined
+                : baseMgr.bankAccountNumber || undefined,
+            bankAccountHolder:
+              nextPaymentFields.bankAccountHolder !== undefined
+                ? nextPaymentFields.bankAccountHolder || undefined
+                : baseMgr.bankAccountHolder || undefined,
+            active: resolvedActive,
+            createdAt: toIsoString(baseMgr.createdAt),
+            updatedAt: nowIso,
+          },
+          source: 'firestore_google_manager',
+        });
+      }
+
+      return sendJson(res, 403, { error: 'Sesión no autorizada para editar esta gerencia.' });
+    }
+
+    // Only Super Admin or Gerente can list/create/update/delete client & personal records
     if (
       caller.role === 'personal' ||
       (caller.kind === 'session_token' && caller.role !== 'super_admin' && caller.role !== 'manager')
     ) {
-      return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
+      return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes y personal.' });
     }
 
+    // 2. Serverless Starter Tier (no Admin SDK): handle PIN-authenticated Gerente via cryptographic permits
     if (!adminFull) {
-      if (req.method === 'GET') {
-        return sendJson(res, 200, { ok: true, clients: [], requiresClientSdk: true });
+      const isPinManager =
+        caller.kind === 'session_token' &&
+        caller.role === 'manager' &&
+        Boolean(caller.managerId) &&
+        Boolean(caller.credHash) &&
+        /^[a-f0-9]{64}$/.test(String(caller.credHash));
+
+      if (!isPinManager) {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, clients: [], requiresClientSdk: true });
+        }
+        return sendJson(res, 403, {
+          error:
+            'Inicia sesión con Google como Gerente o Administrador para guardar registros directamente en Firestore.',
+          requiresGoogleSession: true,
+        });
       }
-      return sendJson(res, 403, {
-        error:
-          'Inicia sesión con Google como Gerente o Administrador para guardar clientes directamente en Firestore.',
-        requiresGoogleSession: true,
-      });
+
+      const managerCredHash = String(caller.credHash);
+      const managerId = String(caller.managerId).replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      if (req.method === 'GET') {
+        const dirDoc = await firestoreRestGetDoc(`managerClientDirectories/${managerCredHash}`);
+        const rawList = Array.isArray(dirDoc?.clients) ? dirDoc.clients : [];
+        const clients = rawList
+          .filter((c) => c && c.id && (c.role === 'cliente' || c.role === 'personal'))
+          .map((c) => {
+            const mappedRole = c.role === 'personal' ? 'personal' : 'cliente';
+            return {
+              id: String(c.id),
+              role: mappedRole,
+              username: c.username || undefined,
+              accessPin: c.accessPin || undefined,
+              email: c.email || undefined,
+              nombre: String(c.nombre || (mappedRole === 'personal' ? 'Personal' : 'Cliente')),
+              empresa: c.empresa || undefined,
+              whatsappNumber: c.whatsappNumber || undefined,
+              ruc: c.ruc || undefined,
+              clientCode: mappedRole === 'cliente' ? c.clientCode || undefined : undefined,
+              managerId: c.managerId || managerId,
+              activa: c.activa !== false,
+              licenciaActiva: c.licenciaActiva !== false,
+              createdAt: toIsoString(c.createdAt),
+              updatedAt: toIsoString(c.updatedAt),
+            };
+          })
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return sendJson(res, 200, { ok: true, clients, source: 'manager_directory' });
+      }
+
+      // Verify Gerente PIN record is still active in Firestore before issuing permits
+      const pinDoc = await firestoreRestGetDoc(`pinAccess/${managerCredHash}`);
+      if (
+        !pinDoc ||
+        pinDoc.role !== 'gerente' ||
+        pinDoc.activa === false ||
+        String(pinDoc.managerId || '') !== managerId
+      ) {
+        return sendJson(res, 403, {
+          error: 'Tu cuenta de Gerente está pausada o su clave cambió. Vuelve a iniciar sesión.',
+        });
+      }
+
+      const dirDoc = await firestoreRestGetDoc(`managerClientDirectories/${managerCredHash}`);
+      const existingDirClients = Array.isArray(dirDoc?.clients) ? dirDoc.clients : [];
+
+      if (req.method === 'POST' || req.method === 'PUT') {
+        const body = await readJsonBody(req);
+        const targetRole = body.role === 'personal' ? 'personal' : 'cliente';
+        const roleLabel = targetRole === 'personal' ? 'personal' : 'cliente';
+        const clientId = String(
+          body.id || `${targetRole === 'personal' ? 'per' : 'cli'}_${crypto.randomUUID().slice(0, 8)}`
+        ).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const nombre = String(body.nombre || '').trim().slice(0, 120);
+        const username = String(body.username || '')
+          .trim()
+          .replace(/^@+/, '')
+          .toLowerCase()
+          .slice(0, 40);
+        const pin = String(body.pin || body.accessPin || '').trim().slice(0, 64);
+        const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+        const whatsappNumber = String(body.whatsappNumber || '').trim().slice(0, 24);
+        const ruc = String(body.ruc || '').trim().slice(0, 32);
+        const clientCode =
+          targetRole === 'cliente'
+            ? String(body.clientCode || '').trim().toUpperCase().slice(0, 24)
+            : '';
+        const activa = body.activa !== false;
+
+        if (nombre.length < 2) {
+          return sendJson(res, 400, { error: `Ingresa el nombre del ${roleLabel} (mín. 2 caracteres).` });
+        }
+        if (!username && !email) {
+          return sendJson(res, 400, {
+            error: `Ingresa un Usuario + Contraseña/PIN o un correo Google para el ${roleLabel}.`,
+          });
+        }
+        if (username && !/^[a-z0-9._-]{3,40}$/.test(username)) {
+          return sendJson(res, 400, {
+            error: 'El usuario debe tener entre 3 y 40 caracteres (letras, números, punto o guion).',
+          });
+        }
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return sendJson(res, 400, { error: `El correo del ${roleLabel} no tiene un formato válido.` });
+        }
+
+        const existingClient = existingDirClients.find((c) => c && String(c.id) === clientId) || null;
+        const effectivePin = pin || String(existingClient?.accessPin || '');
+        if (username && effectivePin.length < 4) {
+          return sendJson(res, 400, {
+            error: `La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`,
+          });
+        }
+
+        let managerCompany = String(body.empresa || pinDoc.empresa || '').trim().slice(0, 120);
+        if (!managerCompany) {
+          const pubMgr = await firestoreRestGetDoc(`publicManagers/${managerId}`);
+          if (pubMgr?.companyName) {
+            managerCompany = String(pubMgr.companyName).trim().slice(0, 120);
+          }
+        }
+
+        const hasValidEmail = Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+        const emailHash = hasValidEmail ? hashEmailSha256(email) : null;
+        const oldEmailHash =
+          existingClient?.email && existingClient.email !== email
+            ? hashEmailSha256(String(existingClient.email).trim().toLowerCase())
+            : null;
+
+        const hasPinCreds = Boolean(username && effectivePin.length >= 4);
+        const newCredHash = hasPinCreds ? computePinAccessId(targetRole, username, effectivePin) : null;
+        const oldRole = existingClient?.role === 'personal' ? 'personal' : 'cliente';
+        const oldCredHash =
+          existingClient?.username && existingClient?.accessPin
+            ? computePinAccessId(
+                oldRole,
+                String(existingClient.username),
+                String(existingClient.accessPin)
+              )
+            : null;
+
+        const permitExpiresAt = new Date(Date.now() + 60_000);
+        const permitWrites = [
+          buildPinPermitWrite(`w_u_${clientId}`, managerCredHash, managerId, clientId, 'write', permitExpiresAt),
+        ];
+        if (newCredHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`w_p_${newCredHash}`, managerCredHash, managerId, newCredHash, 'write', permitExpiresAt)
+          );
+          if (targetRole === 'cliente') {
+            permitWrites.push(
+              buildPinPermitWrite(`w_s_${newCredHash}`, managerCredHash, managerId, newCredHash, 'write', permitExpiresAt)
+            );
+          }
+        }
+        if (emailHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`w_l_${emailHash}`, managerCredHash, managerId, emailHash, 'write', permitExpiresAt)
+          );
+        }
+        if (oldCredHash && oldCredHash !== newCredHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_p_${oldCredHash}`, managerCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+          );
+          if (oldRole === 'cliente') {
+            permitWrites.push(
+              buildPinPermitWrite(`del_s_${oldCredHash}`, managerCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+            );
+          }
+        }
+        if (oldEmailHash && oldEmailHash !== emailHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_l_${oldEmailHash}`, managerCredHash, managerId, oldEmailHash, 'delete', permitExpiresAt)
+          );
+        }
+
+        const commit1 = await firestoreRestCommit(permitWrites);
+        if (!commit1.ok) {
+          return sendJson(res, 403, {
+            error: `No se pudo autorizar el guardado de ${roleLabel} en Firestore (${commit1.error || 'permiso denegado'}).`,
+          });
+        }
+
+        const pinManagerEmail =
+          caller.email && caller.email.includes('@')
+            ? caller.email.toLowerCase()
+            : pinDoc.ownerEmail && String(pinDoc.ownerEmail).includes('@')
+              ? String(pinDoc.ownerEmail).trim().toLowerCase()
+              : '';
+
+        const nowIso = new Date().toISOString();
+        const createdAtIso = existingClient?.createdAt ? toIsoString(existingClient.createdAt) : nowIso;
+        const usuarioData = {
+          id: clientId,
+          role: targetRole,
+          ...(username ? { username } : {}),
+          ...(effectivePin ? { accessPin: effectivePin } : {}),
+          ...(hasValidEmail ? { email } : {}),
+          nombre,
+          ...(managerCompany ? { empresa: managerCompany } : {}),
+          ...(whatsappNumber ? { whatsappNumber } : {}),
+          ...(ruc ? { ruc } : {}),
+          ...(clientCode ? { clientCode } : {}),
+          managerId,
+          ...(pinManagerEmail ? { managerOwnerEmail: pinManagerEmail } : {}),
+          activa,
+          licenciaActiva: activa,
+        };
+
+        const directoryClientEntry = {
+          ...usuarioData,
+          createdAt: createdAtIso,
+          updatedAt: nowIso,
+        };
+
+        const nextDirClients = [
+          directoryClientEntry,
+          ...existingDirClients.filter((c) => c && String(c.id) !== clientId),
+        ].slice(0, 500);
+
+        const isEdit = Boolean(existingClient);
+        const existingSnapDoc =
+          newCredHash && targetRole === 'cliente'
+            ? await firestoreRestGetDoc(`clientPortalSnapshots/${newCredHash}`)
+            : null;
+
+        const buildTargetWrites = (treatUsuarioAsNew) => {
+          const writes = [
+            {
+              path: `usuarios/${clientId}`,
+              data: usuarioData,
+              ...(treatUsuarioAsNew
+                ? { serverTimeFields: ['createdAt', 'updatedAt'] }
+                : {
+                    updateMaskFields: [
+                      'role',
+                      'username',
+                      'accessPin',
+                      'email',
+                      'nombre',
+                      'empresa',
+                      'whatsappNumber',
+                      'ruc',
+                      'clientCode',
+                      'activa',
+                      'licenciaActiva',
+                    ],
+                    serverTimeFields: ['updatedAt'],
+                  }),
+            },
+            {
+              path: `managerClientDirectories/${managerCredHash}`,
+              data: {
+                id: managerCredHash,
+                managerId,
+                clients: nextDirClients,
+              },
+              ...(dirDoc ? { updateMaskFields: ['clients'] } : {}),
+              serverTimeFields: ['updatedAt'],
+            },
+          ];
+
+          if (newCredHash) {
+            writes.push({
+              path: `pinAccess/${newCredHash}`,
+              data: {
+                id: newCredHash,
+                role: targetRole,
+                username,
+                nombre,
+                ...(managerCompany ? { empresa: managerCompany } : {}),
+                managerId,
+                ...(hasValidEmail ? { ownerEmail: email } : {}),
+                ...(clientCode ? { clientCode } : {}),
+                ...(whatsappNumber ? { whatsappNumber } : {}),
+                ...(ruc ? { ruc } : {}),
+                activa,
+              },
+              serverTimeFields: ['updatedAt'],
+            });
+
+            if (targetRole === 'cliente') {
+              writes.push({
+                path: `clientPortalSnapshots/${newCredHash}`,
+                data: {
+                  id: newCredHash,
+                  managerId,
+                  clientName: nombre,
+                  ...(clientCode ? { clientCode } : {}),
+                  ...(existingSnapDoc ? {} : { orders: [] }),
+                },
+                ...(existingSnapDoc
+                  ? { updateMaskFields: ['managerId', 'clientName', 'clientCode'] }
+                  : {}),
+                serverTimeFields: ['updatedAt'],
+              });
+            }
+          }
+
+          if (emailHash) {
+            writes.push({
+              path: `licencias/${emailHash}`,
+              data: {
+                id: emailHash,
+                email,
+                role: targetRole,
+                activa,
+                nombre,
+                ...(managerCompany ? { empresa: managerCompany } : {}),
+                managerId,
+              },
+              serverTimeFields: ['updatedAt'],
+            });
+          }
+
+          if (oldCredHash && oldCredHash !== newCredHash) {
+            writes.push({ deletePath: `pinAccess/${oldCredHash}` });
+            if (oldRole === 'cliente') {
+              writes.push({ deletePath: `clientPortalSnapshots/${oldCredHash}` });
+            }
+          }
+          if (oldEmailHash && oldEmailHash !== emailHash) {
+            writes.push({ deletePath: `licencias/${oldEmailHash}` });
+          }
+
+          return writes;
+        };
+
+        let commit2 = await firestoreRestCommit(buildTargetWrites(!isEdit));
+        if (!commit2.ok && isEdit) {
+          commit2 = await firestoreRestCommit(buildTargetWrites(true));
+        }
+        if (!commit2.ok) {
+          return sendJson(res, 500, {
+            error: `No se pudo guardar el ${roleLabel} en Firestore (${commit2.error || 'error al escribir'}).`,
+          });
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          client: directoryClientEntry,
+          source: 'firestore_pin_manager',
+        });
+      }
+
+      if (req.method === 'DELETE') {
+        const clientId = String(urlObj.searchParams.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+        if (!clientId) {
+          return sendJson(res, 400, { error: 'Falta el id del registro.' });
+        }
+        const existingClient = existingDirClients.find((c) => c && String(c.id) === clientId) || null;
+        const oldRole = existingClient?.role === 'personal' ? 'personal' : 'cliente';
+        const permitExpiresAt = new Date(Date.now() + 60_000);
+        const permitWrites = [
+          buildPinPermitWrite(`del_u_${clientId}`, managerCredHash, managerId, clientId, 'delete', permitExpiresAt),
+        ];
+
+        const credHash =
+          existingClient?.username && existingClient?.accessPin
+            ? computePinAccessId(oldRole, String(existingClient.username), String(existingClient.accessPin))
+            : null;
+        const emailHash = existingClient?.email
+          ? hashEmailSha256(String(existingClient.email).trim().toLowerCase())
+          : null;
+
+        if (credHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_p_${credHash}`, managerCredHash, managerId, credHash, 'delete', permitExpiresAt)
+          );
+          if (oldRole === 'cliente') {
+            permitWrites.push(
+              buildPinPermitWrite(`del_s_${credHash}`, managerCredHash, managerId, credHash, 'delete', permitExpiresAt)
+            );
+          }
+        }
+        if (emailHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_l_${emailHash}`, managerCredHash, managerId, emailHash, 'delete', permitExpiresAt)
+          );
+        }
+
+        const commit1 = await firestoreRestCommit(permitWrites);
+        if (!commit1.ok) {
+          return sendJson(res, 403, {
+            error: 'No se pudo autorizar la eliminación del registro en Firestore.',
+          });
+        }
+
+        const nextDirClients = existingDirClients.filter((c) => c && String(c.id) !== clientId);
+        const deleteWrites = [
+          { deletePath: `usuarios/${clientId}` },
+          {
+            path: `managerClientDirectories/${managerCredHash}`,
+            data: {
+              id: managerCredHash,
+              managerId,
+              clients: nextDirClients,
+            },
+            ...(dirDoc ? { updateMaskFields: ['clients'] } : {}),
+            serverTimeFields: ['updatedAt'],
+          },
+        ];
+        if (credHash) {
+          deleteWrites.push({ deletePath: `pinAccess/${credHash}` });
+          if (oldRole === 'cliente') {
+            deleteWrites.push({ deletePath: `clientPortalSnapshots/${credHash}` });
+          }
+        }
+        if (emailHash) {
+          deleteWrites.push({ deletePath: `licencias/${emailHash}` });
+        }
+
+        await firestoreRestCommit(deleteWrites);
+        return sendJson(res, 200, { ok: true, id: clientId });
+      }
+
+      return sendJson(res, 405, { error: 'Método no permitido' });
     }
 
+    // 3. Full Admin SDK path (Local Node or Vercel with Service Account configured)
     if (caller.role !== 'super_admin' && caller.role !== 'manager') {
-      return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
+      return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes y personal.' });
     }
 
-    // 2. List clients
+    // List clients and personal
     if (req.method === 'GET') {
       try {
         const snap = await adminFull.db.collection('usuarios').get();
@@ -218,7 +1215,6 @@ export default async function handler(req, res) {
           .filter((u) => {
             if (u.role !== 'cliente' && u.role !== 'personal') return false;
             if (caller.role === 'manager') {
-              if (u.role !== 'cliente') return false;
               if (caller.managerId) return u.managerId === caller.managerId;
             }
             return true;
@@ -228,17 +1224,19 @@ export default async function handler(req, res) {
         return sendJson(res, 200, { ok: true, clients });
       } catch (err) {
         return sendJson(res, 500, {
-          error: err instanceof Error ? err.message : 'No se pudieron cargar los clientes.',
+          error: err instanceof Error ? err.message : 'No se pudieron cargar los registros.',
         });
       }
     }
 
-    // 3. Create or update client
+    // Create or update client or personal
     if (req.method === 'POST' || req.method === 'PUT') {
-
       const body = await readJsonBody(req);
       const targetRole =
-        caller.role === 'super_admin' && body.role === 'personal' ? 'personal' : 'cliente';
+        (caller.role === 'super_admin' || caller.role === 'manager') && body.role === 'personal'
+          ? 'personal'
+          : 'cliente';
+      const roleLabel = targetRole === 'personal' ? 'personal' : 'cliente';
       const clientId = String(
         body.id || `${targetRole === 'personal' ? 'per' : 'cli'}_${crypto.randomUUID().slice(0, 8)}`
       ).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -248,17 +1246,20 @@ export default async function handler(req, res) {
       const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
       const whatsappNumber = String(body.whatsappNumber || '').trim().slice(0, 24);
       const ruc = String(body.ruc || '').trim().slice(0, 32);
-      const clientCode = String(body.clientCode || '').trim().toUpperCase().slice(0, 24);
+      const clientCode =
+        targetRole === 'cliente'
+          ? String(body.clientCode || '').trim().toUpperCase().slice(0, 24)
+          : '';
       const targetManagerId =
         caller.role === 'manager' ? caller.managerId : String(body.managerId || '').trim() || undefined;
       const activa = body.activa !== false;
 
       if (nombre.length < 2) {
-        return sendJson(res, 400, { error: 'Ingresa el nombre del cliente (mín. 2 caracteres).' });
+        return sendJson(res, 400, { error: `Ingresa el nombre del ${roleLabel} (mín. 2 caracteres).` });
       }
       if (!username && !email) {
         return sendJson(res, 400, {
-          error: 'Ingresa un Usuario + Contraseña/PIN o un correo Google para el cliente.',
+          error: `Ingresa un Usuario + Contraseña/PIN o un correo Google para el ${roleLabel}.`,
         });
       }
       if (username && !/^[a-z0-9._-]{3,40}$/.test(username)) {
@@ -273,17 +1274,16 @@ export default async function handler(req, res) {
       if (
         existingData &&
         caller.role === 'manager' &&
-        caller.managerId &&
-        existingData.managerId &&
-        existingData.managerId !== caller.managerId
+        ((existingData.role !== 'cliente' && existingData.role !== 'personal') ||
+          (caller.managerId && existingData.managerId && existingData.managerId !== caller.managerId))
       ) {
-        return sendJson(res, 403, { error: 'No tienes permiso para modificar clientes de otra sucursal.' });
+        return sendJson(res, 403, { error: 'No tienes permiso para modificar registros de otra sucursal.' });
       }
 
       const effectivePin = pin || existingData?.accessPin || '';
       if (username && effectivePin.length < 4) {
         return sendJson(res, 400, {
-          error: 'La contraseña o PIN del cliente debe tener al menos 4 caracteres.',
+          error: `La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`,
         });
       }
 
@@ -335,6 +1335,12 @@ export default async function handler(req, res) {
         });
       }
 
+      const oldRole = existingData?.role === 'personal' ? 'personal' : 'cliente';
+      const oldCredHash =
+        existingData?.username && existingData?.accessPin
+          ? computePinAccessId(oldRole, String(existingData.username), String(existingData.accessPin))
+          : null;
+
       if (username && effectivePin.length >= 4) {
         const credHash = computePinAccessId(targetRole, username, effectivePin);
         await adminFull.db.collection('pinAccess').doc(credHash).set({
@@ -372,6 +1378,13 @@ export default async function handler(req, res) {
               { merge: true }
             );
         }
+
+        if (oldCredHash && oldCredHash !== credHash) {
+          await adminFull.db.collection('pinAccess').doc(oldCredHash).delete().catch(() => {});
+          if (oldRole === 'cliente') {
+            await adminFull.db.collection('clientPortalSnapshots').doc(oldCredHash).delete().catch(() => {});
+          }
+        }
       }
 
       return sendJson(res, 200, {
@@ -384,23 +1397,21 @@ export default async function handler(req, res) {
       });
     }
 
-    // 4. Delete client
+    // Delete client or personal
     if (req.method === 'DELETE') {
-      if (!adminFull) {
-        return sendJson(res, 403, {
-          error: 'Inicia sesión con Google para eliminar clientes en Firestore.',
-          requiresGoogleSession: true,
-        });
-      }
       const clientId = String(urlObj.searchParams.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '_');
       if (!clientId) {
-        return sendJson(res, 400, { error: 'Falta el id del cliente.' });
+        return sendJson(res, 400, { error: 'Falta el id del registro.' });
       }
       const snap = await adminFull.db.collection('usuarios').doc(clientId).get();
       if (snap.exists) {
         const d = snap.data();
-        if (caller.role === 'manager' && caller.managerId && d?.managerId !== caller.managerId) {
-          return sendJson(res, 403, { error: 'No puedes eliminar clientes de otro comercio.' });
+        if (
+          caller.role === 'manager' &&
+          ((d?.role !== 'cliente' && d?.role !== 'personal') ||
+            (caller.managerId && d?.managerId !== caller.managerId))
+        ) {
+          return sendJson(res, 403, { error: 'No puedes eliminar registros de otro comercio.' });
         }
         if (d?.email) {
           await adminFull.db
@@ -433,3 +1444,4 @@ export default async function handler(req, res) {
     });
   }
 }
+

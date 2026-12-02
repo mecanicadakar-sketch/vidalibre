@@ -3,9 +3,6 @@ import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   deleteDoc,
   doc,
-  getDoc,
-  serverTimestamp,
-  updateDoc,
 } from 'firebase/firestore';
 import {
   Bell,
@@ -65,8 +62,6 @@ import {
   auth,
   db,
   googleProvider,
-  handleFirestoreError,
-  OperationType,
 } from '../lib/firebase.ts';
 import {
   formatDateTime,
@@ -97,6 +92,7 @@ import {
   subscribeToFirestoreOrders,
   syncAllCatalogCollectionsToFirestore,
   syncClientPortalSnapshotsForClients,
+  syncManagerSelfProfileToFirestore,
   syncManagerToFirestoreDoc,
   syncOrderToFirestore,
   syncPinAccessRecord,
@@ -313,6 +309,12 @@ export function AdminDashboardView({
   const [mgrBankHolder, setMgrBankHolder] = useState('');
   const [mgrActive, setMgrActive] = useState(true);
   const [savingManager, setSavingManager] = useState(false);
+  const [showManagerChangePin, setShowManagerChangePin] = useState(false);
+  const [managerProfileFeedback, setManagerProfileFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [managerStaffTabRole, setManagerStaffTabRole] = useState<'cliente' | 'personal'>('cliente');
   const [revealedManagerPins, setRevealedManagerPins] = useState<Record<string, boolean>>({});
 
   // New Product Form state
@@ -371,6 +373,8 @@ export function AdminDashboardView({
   }, [config]);
 
   const populateManagerForm = useCallback((mgr: Manager | null) => {
+    setShowManagerChangePin(false);
+    setManagerProfileFeedback(null);
     if (!mgr) {
       setEditingManagerId(null);
       setMgrName('');
@@ -426,7 +430,7 @@ export function AdminDashboardView({
   }, [managerToken, user]);
 
   const loadClientsDirectory = useCallback(
-    async (currentRole: AdminRoleInfo, overrideUser?: User | null) => {
+    async (currentRole: AdminRoleInfo, overrideUser?: User | null, overrideToken?: string) => {
       if (currentRole.role === 'cliente' || currentRole.role === 'personal') {
         setStaffUsuarios([]);
         return;
@@ -435,7 +439,9 @@ export function AdminDashboardView({
       const byId = new Map<string, UsuarioSistemaRecord>();
 
       try {
-        const token = overrideUser ? await overrideUser.getIdToken() : await getAuthBearerToken();
+        const token =
+          overrideToken ||
+          (overrideUser ? await overrideUser.getIdToken() : await getAuthBearerToken());
         if (token) {
           const res = await apiFetch('/api/clients', {
             headers: { Authorization: `Bearer ${token}` },
@@ -546,7 +552,7 @@ export function AdminDashboardView({
   );
 
   const loadFirestoreDashboard = useCallback(
-    async (currentRole: AdminRoleInfo) => {
+    async (currentRole: AdminRoleInfo, overrideToken?: string) => {
       if (currentRole.role === 'cliente') {
         await loadClientPortalOrders(currentRole);
         return;
@@ -576,7 +582,7 @@ export function AdminDashboardView({
       });
 
       if (isAdminRole || currentRole.role === 'manager') {
-        await loadClientsDirectory(currentRole).catch(() => {});
+        await loadClientsDirectory(currentRole, undefined, overrideToken).catch(() => {});
       } else {
         setStaffUsuarios([]);
       }
@@ -1170,6 +1176,7 @@ export function AdminDashboardView({
       setShowClientFormPin(false);
       return;
     }
+    setManagerStaffTabRole(client.role === 'personal' ? 'personal' : 'cliente');
     setEditingClientId(client.id);
     setStaffNameInput(client.nombre || '');
     setClientPhoneInput(client.whatsappNumber || '');
@@ -1212,7 +1219,9 @@ export function AdminDashboardView({
     const roleIsSuperAdmin = activeRole?.role === 'super_admin';
     const roleIsManager = activeRole?.role === 'manager';
     if (!roleIsSuperAdmin && !roleIsManager) return;
-    const targetRole: 'personal' | 'cliente' = roleIsSuperAdmin ? 'personal' : 'cliente';
+    const targetRole: 'personal' | 'cliente' = roleIsSuperAdmin
+      ? 'personal'
+      : managerStaffTabRole;
     const roleLabel = targetRole === 'personal' ? 'personal' : 'cliente';
     const roleTitle = targetRole === 'personal' ? 'Personal' : 'Cliente';
 
@@ -1304,7 +1313,7 @@ export function AdminDashboardView({
       let serverRequiresGoogle = false;
 
       const token = verifiedUser ? await verifiedUser.getIdToken() : await getAuthBearerToken();
-      if (!apiUnavailable && token) {
+      if (token) {
         try {
           const res = await apiFetch('/api/clients', {
             method: editingClientId ? 'PUT' : 'POST',
@@ -1358,7 +1367,7 @@ export function AdminDashboardView({
       if (!savedViaApi && !canWriteFirestore) {
         const msg =
           serverRequiresGoogle || roleIsManager
-            ? 'Iniciaste sesión solo con Usuario y PIN. Para guardar clientes en Firestore desde la web, conecta tu cuenta Google de Gerente aquí abajo (no perderás los datos cargados).'
+            ? `Iniciaste sesión solo con Usuario y PIN. Para guardar ${roleLabel} en Firestore desde la web, conecta tu cuenta Google de Gerente aquí abajo (no perderás los datos cargados).`
             : `Inicia sesión con Google Admin para crear o editar ${roleLabel} en Firestore.`;
         setActionBanner(msg);
         setClientFormFeedback({
@@ -1527,7 +1536,9 @@ export function AdminDashboardView({
       const msg = err instanceof Error ? err.message : '';
       const errText = msg.includes('popup-closed-by-user')
         ? 'Se cerró la ventana de Google antes de completar la conexión.'
-        : 'No se pudo conectar la cuenta Google. Verifica que los popups estén permitidos.';
+        : msg.includes('unauthorized-domain')
+          ? 'Este dominio aún no está autorizado en Firebase Auth para Google Sign-In.'
+          : 'No se pudo conectar la cuenta Google. Verifica que los popups estén permitidos.';
       setClientFormFeedback({
         type: 'error',
         text: errText,
@@ -1546,7 +1557,7 @@ export function AdminDashboardView({
     try {
       let toggledViaApi = false;
       const token = await getAuthBearerToken();
-      if (!apiUnavailable && token) {
+      if (token) {
         try {
           const res = await apiFetch('/api/clients', {
             method: 'PUT',
@@ -1634,7 +1645,7 @@ export function AdminDashboardView({
     try {
       let deletedViaApi = false;
       const token = await getAuthBearerToken();
-      if (!apiUnavailable && token) {
+      if (token) {
         try {
           const res = await apiFetch(`/api/clients?id=${encodeURIComponent(u.id)}`, {
             method: 'DELETE',
@@ -2344,31 +2355,19 @@ export function AdminDashboardView({
       await syncManagerToFirestoreDoc(mgr);
       return;
     }
-    try {
-      const docRef = doc(db, 'managers', mgr.id);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const cleanStrictPhone = mgr.whatsappNumber.replace(/[^0-9+\-\s]/g, '').trim().slice(0, 24);
-        await updateDoc(docRef, {
-          managerName: mgr.managerName.trim().slice(0, 120),
-          companyName: mgr.companyName.trim().slice(0, 120),
-          whatsappNumber: cleanStrictPhone.length >= 7 ? cleanStrictPhone : '+595975635770',
-          ...(mgr.companyRuc !== undefined ? { companyRuc: mgr.companyRuc.trim().slice(0, 32) } : {}),
-          logoUrl: sanitizeSafeImageUrl(mgr.logoUrl, ''),
-          ...(mgr.paymentAlias !== undefined ? { paymentAlias: mgr.paymentAlias.trim().slice(0, 120) } : {}),
-          ...(mgr.bankName !== undefined ? { bankName: mgr.bankName.trim().slice(0, 80) } : {}),
-          ...(mgr.bankAccountNumber !== undefined
-            ? { bankAccountNumber: mgr.bankAccountNumber.trim().slice(0, 60) }
-            : {}),
-          ...(mgr.bankAccountHolder !== undefined
-            ? { bankAccountHolder: mgr.bankAccountHolder.trim().slice(0, 120) }
-            : {}),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `managers/${mgr.id}`);
-    }
+    await syncManagerSelfProfileToFirestore({
+      managerId: mgr.id,
+      ownerEmail: mgr.ownerEmail,
+      logoUrl: mgr.logoUrl,
+      paymentAlias: mgr.paymentAlias,
+      bankName: mgr.bankName,
+      bankAccountNumber: mgr.bankAccountNumber,
+      bankAccountHolder: mgr.bankAccountHolder,
+      username: mgr.username,
+      managerName: mgr.managerName,
+      companyName: mgr.companyName,
+      whatsappNumber: mgr.whatsappNumber,
+    });
   }
 
   function handleGenerateSuggestedPassword() {
@@ -2389,11 +2388,191 @@ export function AdminDashboardView({
     if (!idToken) return;
     setSavingManager(true);
     setActionBanner(null);
+    setManagerProfileFeedback(null);
 
     try {
-      const targetId = isManager ? roleInfo?.manager?.id || null : editingManagerId;
-      const isEditing = Boolean(targetId);
       const normalizedLogo = mgrLogoUrl.trim();
+      if (normalizedLogo && !isValidSafeImageUrl(normalizedLogo, true)) {
+        const msg = 'El logo debe ser una imagen cargada desde tu dispositivo o una URL HTTPS válida.';
+        setActionBanner(msg);
+        setManagerProfileFeedback({ type: 'error', text: msg });
+        return;
+      }
+
+      if (isManager) {
+        const selfMgr = roleInfo?.manager || (managers.length === 1 ? managers[0] : null);
+        if (!selfMgr?.id) {
+          const msg =
+            'No se encontró el perfil de tu empresa asignado por Administración. Vuelve a iniciar sesión.';
+          setActionBanner(msg);
+          setManagerProfileFeedback({ type: 'error', text: msg });
+          return;
+        }
+
+        const cleanNewPin = showManagerChangePin ? mgrPassword.trim() : '';
+        if (cleanNewPin && (cleanNewPin.length < 4 || cleanNewPin.length > 64)) {
+          const msg = 'La nueva clave / PIN debe tener entre 4 y 64 caracteres.';
+          setActionBanner(msg);
+          setManagerProfileFeedback({ type: 'error', text: msg });
+          return;
+        }
+
+        let savedViaApi = false;
+        try {
+          const res = await apiFetch('/api/clients?action=manager-profile', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              logoUrl: normalizedLogo,
+              paymentAlias: mgrAlias.trim(),
+              bankName: mgrBankName.trim(),
+              bankAccountNumber: mgrBankAccount.trim(),
+              bankAccountHolder: mgrBankHolder.trim(),
+              ...(cleanNewPin ? { newPin: cleanNewPin } : {}),
+            }),
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              ok?: boolean;
+              manager?: Manager;
+              token?: string;
+              credHash?: string;
+              source?: string;
+              error?: string;
+            };
+            if (!res.ok || !data.manager) {
+              const msg = data.error || 'No se pudieron guardar tus datos de cobro, imagen o clave.';
+              setActionBanner(msg);
+              setManagerProfileFeedback({ type: 'error', text: msg });
+              return;
+            }
+            savedViaApi = true;
+
+            if (data.source === 'express_store' && user && auth.currentUser?.emailVerified) {
+              await syncManagerSelfProfileToFirestore({
+                managerId: selfMgr.id,
+                ownerEmail: selfMgr.ownerEmail,
+                logoUrl: normalizedLogo,
+                paymentAlias: mgrAlias.trim(),
+                bankName: mgrBankName.trim(),
+                bankAccountNumber: mgrBankAccount.trim(),
+                bankAccountHolder: mgrBankHolder.trim(),
+                newPin: cleanNewPin || undefined,
+                username: selfMgr.username,
+                managerName: selfMgr.managerName,
+                companyName: selfMgr.companyName,
+                whatsappNumber: selfMgr.whatsappNumber,
+              }).catch(() => {});
+            }
+
+            const updatedManager: Manager = {
+              ...selfMgr,
+              ...data.manager,
+              hasPassword: Boolean(cleanNewPin || data.manager.hasPassword || selfMgr.hasPassword),
+            };
+            const nextRoleInfo: AdminRoleInfo | null = roleInfo
+              ? {
+                  ...roleInfo,
+                  manager: updatedManager,
+                  ...(data.credHash ? { credHash: data.credHash } : {}),
+                }
+              : null;
+            if (nextRoleInfo) {
+              setRoleInfo(nextRoleInfo);
+              if (data.token || managerToken?.startsWith('vl_')) {
+                writeStoredStaffMeta(nextRoleInfo, sessionPersistence);
+              }
+            }
+            if (data.token) {
+              onManagerTokenChange?.(data.token, sessionPersistence);
+            }
+            populateManagerForm(updatedManager);
+            onActiveStaffManagerChange?.(updatedManager);
+            onSyncDashboardData({
+              orders: liveOrders,
+              products,
+              config,
+              managers: [updatedManager],
+              whatsappLogs: liveLogs,
+              notifications: liveNotifications,
+            });
+            onRefreshPublicCatalog();
+
+            const okMsg = cleanNewPin
+              ? 'Imagen, datos de cobro y nueva clave actualizados correctamente.'
+              : 'Imagen y datos de cobro actualizados correctamente.';
+            setActionBanner(okMsg);
+            setManagerProfileFeedback({ type: 'success', text: okMsg });
+            return;
+          }
+        } catch {
+          // Fall through to Google Client SDK fallback if authenticated with Firebase Auth
+        }
+
+        if (!savedViaApi) {
+          if (!user || !auth.currentUser?.emailVerified) {
+            const msg =
+              'No se pudo conectar con el servidor para guardar tu perfil de gerencia. Intenta nuevamente.';
+            setActionBanner(msg);
+            setManagerProfileFeedback({ type: 'error', text: msg });
+            return;
+          }
+
+          await syncManagerSelfProfileToFirestore({
+            managerId: selfMgr.id,
+            ownerEmail: selfMgr.ownerEmail,
+            logoUrl: normalizedLogo,
+            paymentAlias: mgrAlias.trim(),
+            bankName: mgrBankName.trim(),
+            bankAccountNumber: mgrBankAccount.trim(),
+            bankAccountHolder: mgrBankHolder.trim(),
+            newPin: cleanNewPin || undefined,
+            username: selfMgr.username,
+            managerName: selfMgr.managerName,
+            companyName: selfMgr.companyName,
+            whatsappNumber: selfMgr.whatsappNumber,
+          });
+
+          const updatedManager: Manager = {
+            ...selfMgr,
+            logoUrl: normalizedLogo || undefined,
+            paymentAlias: mgrAlias.trim() || undefined,
+            bankName: mgrBankName.trim() || undefined,
+            bankAccountNumber: mgrBankAccount.trim() || undefined,
+            bankAccountHolder: mgrBankHolder.trim() || undefined,
+            hasPassword: Boolean(cleanNewPin || selfMgr.hasPassword),
+            updatedAt: new Date().toISOString(),
+          };
+          populateManagerForm(updatedManager);
+          setRoleInfo((prev) =>
+            prev && prev.role === 'manager' ? { ...prev, manager: updatedManager } : prev
+          );
+          onActiveStaffManagerChange?.(updatedManager);
+          onSyncDashboardData({
+            orders: liveOrders,
+            products,
+            config,
+            managers: [updatedManager],
+            whatsappLogs: liveLogs,
+            notifications: liveNotifications,
+          });
+          onRefreshPublicCatalog();
+
+          const okMsg = cleanNewPin
+            ? 'Imagen, datos de cobro y nueva clave actualizados en Firestore.'
+            : 'Imagen y datos de cobro actualizados en Firestore.';
+          setActionBanner(okMsg);
+          setManagerProfileFeedback({ type: 'success', text: okMsg });
+        }
+        return;
+      }
+
+      const targetId = editingManagerId;
+      const isEditing = Boolean(targetId);
 
       if (!apiUnavailable) {
         const url = isEditing ? `/api/admin/managers/${targetId}` : '/api/admin/managers';
@@ -2465,16 +2644,7 @@ export function AdminDashboardView({
             }
           }
 
-          const saved = managerWithPin;
-          if (isSuperAdmin) {
-            populateManagerForm(null);
-          } else {
-            populateManagerForm(saved);
-            setRoleInfo((prev) =>
-              prev && prev.role === 'manager' ? { ...prev, manager: saved } : prev
-            );
-            onActiveStaffManagerChange?.(saved);
-          }
+          populateManagerForm(null);
           setActionBanner(
             isEditing
               ? `Datos y marca de "${data.manager.companyName}" actualizados.`
@@ -2504,10 +2674,6 @@ export function AdminDashboardView({
       }
       if (isSuperAdmin && cleanUsername && !isEditing && cleanPin.length < 4) {
         setActionBanner('Ingresa un PIN / clave de al menos 4 caracteres para el usuario asignado.');
-        return;
-      }
-      if (normalizedLogo && !isValidSafeImageUrl(normalizedLogo, true)) {
-        setActionBanner('El logo debe ser una imagen cargada desde tu dispositivo o una URL HTTPS válida.');
         return;
       }
       const now = new Date().toISOString();
@@ -2564,12 +2730,6 @@ export function AdminDashboardView({
         }
         setStaffUsuarios(await loadUsuariosFromFirestore().catch(() => []));
         populateManagerForm(null);
-      } else {
-        populateManagerForm(savedManager);
-        setRoleInfo((prev) =>
-          prev && prev.role === 'manager' ? { ...prev, manager: savedManager } : prev
-        );
-        onActiveStaffManagerChange?.(savedManager);
       }
 
       setActionBanner(
@@ -2582,11 +2742,13 @@ export function AdminDashboardView({
       }
     } catch (err) {
       const detail = err instanceof Error && err.message ? err.message : '';
-      setActionBanner(
-        detail.includes('Missing or insufficient permissions')
-          ? 'Firestore rechazó el guardado del gerente (verifica haber iniciado sesión con la cuenta Google de Administrador General).'
-          : 'Error al guardar los datos del gerente.'
-      );
+      const errText = detail.includes('Missing or insufficient permissions')
+        ? 'Firestore rechazó el guardado del gerente. Verifica los permisos de tu cuenta.'
+        : 'Error al guardar los cambios.';
+      setActionBanner(errText);
+      if (isManager) {
+        setManagerProfileFeedback({ type: 'error', text: errText });
+      }
     } finally {
       setSavingManager(false);
     }
@@ -3313,7 +3475,14 @@ export function AdminDashboardView({
           setRoleInfo(meta);
           onRefreshPublicCatalog();
           onManagerTokenChange?.(token, persistence);
-          if (meta.role === 'cliente') {
+          if (meta.role === 'manager') {
+            if (meta.manager) {
+              populateManagerFormRef.current(meta.manager);
+            }
+            void loadFirestoreDashboardRef.current(meta, token);
+          } else if (meta.role === 'personal') {
+            void loadFirestoreDashboardRef.current(meta, token);
+          } else if (meta.role === 'cliente') {
             void loadClientPortalOrders(meta);
           }
         }}
@@ -3341,7 +3510,11 @@ export function AdminDashboardView({
   });
   const personalStaffList = staffUsuarios.filter((u) => {
     if (!u?.id) return false;
-    return u.role === 'personal';
+    if (u.role !== 'personal') return false;
+    if (isManager && effectiveManager?.id && u.managerId) {
+      return u.managerId === effectiveManager.id;
+    }
+    return true;
   });
 
   const filteredClientPortalOrders = clientPortalOrders.filter((ord) => {
@@ -3377,7 +3550,10 @@ export function AdminDashboardView({
             { key: 'orders', label: 'Mis Pedidos' },
             { key: 'cashier', label: 'Caja y Tickets' },
             { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
-            { key: 'managers', label: `Mi Empresa y Clientes (${managerClients.length})` },
+            {
+              key: 'managers',
+              label: `Mi Empresa, Clientes y Personal (${managerClients.length + personalStaffList.length})`,
+            },
           ];
 
   return (
@@ -4227,18 +4403,18 @@ export function AdminDashboardView({
       {/* TAB 3: MANAGERS PANEL (SUPER ADMIN CRUD + MANAGER SELF-SERVICE) */}
       {activeTab === 'managers' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Manager Profile / Registration Form */}
+          {/* Manager Profile (Gerente read-only + imagen/cobros/clave) OR Registration Form (Super Admin) */}
           <div className="lg:col-span-5 bg-white border border-stone-200 rounded-2xl p-6">
             <div className="flex items-center justify-between gap-2 mb-4">
               <div className="flex items-center gap-2">
-                {editingManagerId ? (
+                {isManager || editingManagerId ? (
                   <Building2 className="w-4 h-4 text-emerald-900" />
                 ) : (
                   <UserPlus className="w-4 h-4 text-emerald-900" />
                 )}
                 <h2 className="text-lg font-semibold text-stone-900">
                   {isManager
-                    ? 'Mi Empresa, WhatsApp y Cobros'
+                    ? 'Mi Perfil de Empresa y Cobros'
                     : editingManagerId
                       ? 'Editar Gerente'
                       : 'Registrar Nuevo Gerente'}
@@ -4256,291 +4432,490 @@ export function AdminDashboardView({
             </div>
 
             <form onSubmit={handleSaveManager} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre del gerente *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={120}
-                    value={mgrName}
-                    onChange={(e) => setMgrName(e.target.value)}
-                    placeholder="Ej. Carlos Mendoza"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Teléfono WhatsApp de envíos *
-                  </label>
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    required
-                    minLength={7}
-                    maxLength={24}
-                    value={mgrPhone}
-                    onChange={(e) => setMgrPhone(e.target.value)}
-                    placeholder="+595981234567"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre de la empresa / marca *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={120}
-                    value={mgrCompany}
-                    onChange={(e) => setMgrCompany(e.target.value)}
-                    placeholder="Ej. Dakar Repuestos Sur"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                  />
-                  <p className="text-[11px] text-stone-500 mt-1">
-                    Reemplaza a «{config.storeName}» en el encabezado y catálogo del gerente.
-                  </p>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    RUC de la empresa
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={32}
-                    value={mgrRuc}
-                    onChange={(e) => setMgrRuc(e.target.value)}
-                    placeholder="Ej. 80098765-4"
-                    className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                  />
-                </div>
-              </div>
-
-              <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="block text-xs font-medium text-stone-700">
-                    Logo de la empresa (opcional)
-                  </label>
-                  {mgrLogoUrl && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMgrLogoUrl('');
-                        setMgrLogoError(null);
-                        if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
-                      }}
-                      className="text-[11px] font-medium text-stone-600 hover:text-stone-900 underline"
-                    >
-                      Usar logo predeterminado
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-3">
-                  <img
-                    src={resolveAssetUrl(mgrLogoUrl || config.logoUrl) || '/brand-logo.png'}
-                    alt={mgrCompany || 'Logo de la empresa'}
-                    referrerPolicy="no-referrer"
-                    onError={(e) => {
-                      e.currentTarget.src = '/brand-logo.png';
-                    }}
-                    className="w-14 h-14 object-contain rounded-xl bg-white border border-stone-200 p-1 shrink-0"
-                  />
-                  <div className="flex-1 min-w-0 space-y-2">
-                    <input
-                      ref={mgrLogoFileInputRef}
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={(e) =>
-                        void handleLogoFileUpload({
-                          file: e.target.files?.[0],
-                          onSuccess: (url) => setMgrLogoUrl(url),
-                          onError: (msg) => setMgrLogoError(msg),
-                          setLoading: setUploadingMgrLogo,
-                        })
-                      }
-                      className="sr-only"
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingMgrLogo}
-                      onClick={() => mgrLogoFileInputRef.current?.click()}
-                      className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-100 disabled:opacity-50"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
-                      <span>
-                        {uploadingMgrLogo
-                          ? 'Subiendo logo...'
-                          : 'Subir logo desde dispositivo (JPG, PNG, WebP)'}
+              {isManager ? (
+                <>
+                  <div className="bg-stone-50 border border-stone-200 rounded-xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-stone-900">
+                        Datos asignados por Administración General
                       </span>
-                    </button>
-                    <input
-                      type="text"
-                      value={mgrLogoUrl.startsWith('data:image/') ? '' : mgrLogoUrl}
-                      onChange={(e) => {
-                        setMgrLogoError(null);
-                        setMgrLogoUrl(e.target.value);
-                      }}
-                      placeholder={
-                        mgrLogoUrl.startsWith('data:image/')
-                          ? 'Logo cargado desde dispositivo (listo para guardar)'
-                          : 'O pega URL HTTPS del logo (vacío = predeterminado)'
-                      }
-                      className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
-                    />
-                  </div>
-                </div>
-                {mgrLogoUrl.startsWith('data:image/') && (
-                  <p className="text-[11px] font-medium text-emerald-800">
-                    Imagen optimizada y lista para guardarse con este gerente.
-                  </p>
-                )}
-                {mgrLogoError && <p className="text-xs text-rose-700">{mgrLogoError}</p>}
-              </div>
-
-              {isSuperAdmin ? (
-                <div className="pt-3 border-t border-stone-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
-                      <KeyRound className="w-4 h-4 text-emerald-900" />
-                      <span>Acceso del Gerente (Google y Usuario / PIN)</span>
+                      <span className="text-[11px] font-mono-num font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
+                        N° {effectiveManager?.id || editingManagerId || '—'}
+                      </span>
                     </div>
-                    {mgrHasPassword && (
-                      <span className="text-[11px] font-medium text-emerald-800">
-                        PIN / Clave configurada
-                      </span>
+
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div className="bg-white border border-stone-200 rounded-lg px-3 py-2">
+                        <dt className="text-[11px] text-stone-500">Empresa / Marca</dt>
+                        <dd className="font-semibold text-stone-900 mt-0.5 break-words">
+                          {effectiveManager?.companyName || mgrCompany || config.storeName}
+                        </dd>
+                      </div>
+                      <div className="bg-white border border-stone-200 rounded-lg px-3 py-2">
+                        <dt className="text-[11px] text-stone-500">Gerente titular</dt>
+                        <dd className="font-semibold text-stone-900 mt-0.5 break-words">
+                          {effectiveManager?.managerName || mgrName || '—'}
+                        </dd>
+                      </div>
+                      <div className="bg-white border border-stone-200 rounded-lg px-3 py-2">
+                        <dt className="text-[11px] text-stone-500">WhatsApp de envíos</dt>
+                        <dd className="font-mono-num font-semibold text-stone-900 mt-0.5">
+                          {effectiveManager?.whatsappNumber || mgrPhone || '—'}
+                        </dd>
+                      </div>
+                      <div className="bg-white border border-stone-200 rounded-lg px-3 py-2">
+                        <dt className="text-[11px] text-stone-500">Usuario de acceso</dt>
+                        <dd className="font-mono-num font-semibold text-stone-900 mt-0.5">
+                          {effectiveManager?.username || mgrUsername
+                            ? `@${effectiveManager?.username || mgrUsername}`
+                            : 'Acceso Google'}
+                        </dd>
+                      </div>
+                      {(effectiveManager?.companyRuc || mgrRuc) && (
+                        <div className="bg-white border border-stone-200 rounded-lg px-3 py-2">
+                          <dt className="text-[11px] text-stone-500">RUC de la empresa</dt>
+                          <dd className="font-mono-num font-semibold text-stone-900 mt-0.5">
+                            {effectiveManager?.companyRuc || mgrRuc}
+                          </dd>
+                        </div>
+                      )}
+                      {(effectiveManager?.ownerEmail || mgrEmail) && (
+                        <div className="bg-white border border-stone-200 rounded-lg px-3 py-2 sm:col-span-2">
+                          <dt className="text-[11px] text-stone-500">Correo Google autorizado</dt>
+                          <dd className="font-mono-num font-medium text-stone-900 mt-0.5 break-all">
+                            {effectiveManager?.ownerEmail || mgrEmail}
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+
+                    <p className="text-[11px] text-stone-600 leading-relaxed">
+                      Para modificar empresa, número de empresa, nombre, RUC, WhatsApp o usuario,
+                      comunícate con Administración General.
+                    </p>
+                  </div>
+
+                  {/* Cambiar imagen */}
+                  <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-semibold text-stone-800">
+                        Imagen / Logo de mi empresa
+                      </label>
+                      {mgrLogoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMgrLogoUrl('');
+                            setMgrLogoError(null);
+                            if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
+                          }}
+                          className="text-[11px] font-medium text-stone-600 hover:text-stone-900 underline"
+                        >
+                          Usar logo predeterminado
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={
+                          resolveAssetUrl(mgrLogoUrl || effectiveManager?.logoUrl || config.logoUrl) ||
+                          '/brand-logo.png'
+                        }
+                        alt={effectiveManager?.companyName || 'Logo de la empresa'}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = '/brand-logo.png';
+                        }}
+                        className="w-14 h-14 object-contain rounded-xl bg-white border border-stone-200 p-1 shrink-0"
+                      />
+                      <div className="flex-1 min-w-0 space-y-2">
+                        <input
+                          ref={mgrLogoFileInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) =>
+                            void handleLogoFileUpload({
+                              file: e.target.files?.[0],
+                              onSuccess: (url) => setMgrLogoUrl(url),
+                              onError: (msg) => setMgrLogoError(msg),
+                              setLoading: setUploadingMgrLogo,
+                            })
+                          }
+                          className="sr-only"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingMgrLogo}
+                          onClick={() => mgrLogoFileInputRef.current?.click()}
+                          className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-semibold text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-100 disabled:opacity-50"
+                        >
+                          <Upload className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
+                          <span>
+                            {uploadingMgrLogo ? 'Subiendo imagen...' : 'Cambiar imagen'}
+                          </span>
+                        </button>
+                        <input
+                          type="text"
+                          value={mgrLogoUrl.startsWith('data:image/') ? '' : mgrLogoUrl}
+                          onChange={(e) => {
+                            setMgrLogoError(null);
+                            setMgrLogoUrl(e.target.value);
+                          }}
+                          placeholder={
+                            mgrLogoUrl.startsWith('data:image/')
+                              ? 'Imagen cargada desde dispositivo (lista para guardar)'
+                              : 'O pega URL HTTPS de tu imagen'
+                          }
+                          className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
+                        />
+                      </div>
+                    </div>
+                    {mgrLogoUrl.startsWith('data:image/') && (
+                      <p className="text-[11px] font-medium text-emerald-800">
+                        Imagen optimizada y lista para guardar.
+                      </p>
+                    )}
+                    {mgrLogoError && <p className="text-xs text-rose-700">{mgrLogoError}</p>}
+                  </div>
+
+                  {/* Cambiar clave */}
+                  <div className="pt-3 border-t border-stone-200 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+                        <KeyRound className="w-4 h-4 text-emerald-900" />
+                        <span>Clave / PIN de acceso</span>
+                      </div>
+                      {effectiveManager?.username && !showManagerChangePin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowManagerChangePin(true);
+                            setMgrPassword('');
+                          }}
+                          className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                          Cambiar clave
+                        </button>
+                      )}
+                    </div>
+
+                    {!effectiveManager?.username ? (
+                      <p className="text-[11px] text-stone-500">
+                        Tu acceso actual es por Google. Para habilitar ingreso por usuario y clave,
+                        solicita un usuario a Administración General.
+                      </p>
+                    ) : showManagerChangePin ? (
+                      <div className="space-y-2 bg-stone-50 border border-stone-200 rounded-xl p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-xs font-medium text-stone-700">
+                            Nueva clave / PIN (mín. 4 caracteres)
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowManagerChangePin(false);
+                              setMgrPassword('');
+                            }}
+                            className="text-[11px] font-medium text-stone-500 hover:text-stone-900 underline"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={showMgrFormPass ? 'text' : 'password'}
+                            minLength={4}
+                            maxLength={64}
+                            value={mgrPassword}
+                            onChange={(e) => setMgrPassword(e.target.value)}
+                            placeholder="Ingresa tu nueva clave / PIN"
+                            className="w-full min-h-[42px] pl-3.5 pr-11 py-2 text-sm bg-white border border-stone-200 rounded-xl font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowMgrFormPass((prev) => !prev)}
+                            aria-label={showMgrFormPass ? 'Ocultar clave' : 'Mostrar clave'}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                          >
+                            {showMgrFormPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-stone-500">
+                        Usuario asignado:{' '}
+                        <span className="font-mono-num font-semibold text-stone-700">
+                          @{effectiveManager.username}
+                        </span>
+                        . Presiona <strong>Cambiar clave</strong> si deseas actualizar tu PIN.
+                      </p>
                     )}
                   </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Email Google del gerente {!mgrUsername.trim() ? '*' : '(opcional)'}
-                    </label>
-                    <input
-                      type="email"
-                      name="mgr-google-email"
-                      autoComplete="off"
-                      required={!mgrUsername.trim()}
-                      maxLength={254}
-                      value={mgrEmail}
-                      onChange={(e) => setMgrEmail(e.target.value)}
-                      placeholder="gerente@gmail.com"
-                      className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
-                    />
-                    <p className="text-[11px] text-stone-500 mt-1">
-                      Se guarda en <span className="font-mono-num">licencias</span> y{' '}
-                      <span className="font-mono-num">managerAccess</span> para iniciar sesión con «Continuar con Google».
-                    </p>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Nombre del gerente *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        maxLength={120}
+                        value={mgrName}
+                        onChange={(e) => setMgrName(e.target.value)}
+                        placeholder="Ej. Carlos Mendoza"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Teléfono WhatsApp de envíos *
+                      </label>
+                      <input
+                        type="tel"
+                        inputMode="tel"
+                        required
+                        minLength={7}
+                        maxLength={24}
+                        value={mgrPhone}
+                        onChange={(e) => setMgrPhone(e.target.value)}
+                        placeholder="+595981234567"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-stone-700 mb-1">
-                        Usuario de acceso {!mgrEmail.trim() ? '*' : '(opcional)'}
+                        Nombre de la empresa / marca *
                       </label>
                       <input
                         type="text"
-                        name="mgr-access-username"
-                        autoComplete="off"
-                        required={!mgrEmail.trim()}
-                        minLength={3}
-                        maxLength={40}
-                        pattern="[a-zA-Z0-9._-]+"
-                        value={mgrUsername}
-                        onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
-                        placeholder="ej. carlos.sur"
+                        required
+                        minLength={2}
+                        maxLength={120}
+                        value={mgrCompany}
+                        onChange={(e) => setMgrCompany(e.target.value)}
+                        placeholder="Ej. Dakar Repuestos Sur"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                      />
+                      <p className="text-[11px] text-stone-500 mt-1">
+                        Reemplaza a «{config.storeName}» en el encabezado y catálogo del gerente.
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        RUC de la empresa
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={32}
+                        value={mgrRuc}
+                        onChange={(e) => setMgrRuc(e.target.value)}
+                        placeholder="Ej. 80098765-4"
                         className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
                       />
                     </div>
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <label className="block text-xs font-medium text-stone-700">
-                          {editingManagerId && mgrHasPassword
-                            ? 'Nuevo PIN / clave (opcional)'
-                            : Boolean(mgrUsername.trim())
-                              ? 'PIN / clave de acceso *'
-                              : 'PIN / clave (opcional)'}
-                        </label>
+                  </div>
+
+                  <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-stone-700">
+                        Logo de la empresa (opcional)
+                      </label>
+                      {mgrLogoUrl && (
                         <button
                           type="button"
-                          onClick={handleGenerateSuggestedPassword}
-                          className="text-[11px] font-medium text-emerald-900 hover:underline"
+                          onClick={() => {
+                            setMgrLogoUrl('');
+                            setMgrLogoError(null);
+                            if (mgrLogoFileInputRef.current) mgrLogoFileInputRef.current.value = '';
+                          }}
+                          className="text-[11px] font-medium text-stone-600 hover:text-stone-900 underline"
                         >
-                          Sugerir PIN/clave
+                          Usar logo predeterminado
                         </button>
-                      </div>
-                      <div className="relative">
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={resolveAssetUrl(mgrLogoUrl || config.logoUrl) || '/brand-logo.png'}
+                        alt={mgrCompany || 'Logo de la empresa'}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = '/brand-logo.png';
+                        }}
+                        className="w-14 h-14 object-contain rounded-xl bg-white border border-stone-200 p-1 shrink-0"
+                      />
+                      <div className="flex-1 min-w-0 space-y-2">
                         <input
-                          type={showMgrFormPass ? 'text' : 'password'}
-                          name="mgr-access-password"
-                          autoComplete="new-password"
-                          required={
-                            Boolean(mgrUsername.trim()) && (!editingManagerId || !mgrHasPassword)
+                          ref={mgrLogoFileInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) =>
+                            void handleLogoFileUpload({
+                              file: e.target.files?.[0],
+                              onSuccess: (url) => setMgrLogoUrl(url),
+                              onError: (msg) => setMgrLogoError(msg),
+                              setLoading: setUploadingMgrLogo,
+                            })
                           }
-                          minLength={4}
-                          maxLength={128}
-                          value={mgrPassword}
-                          onChange={(e) => setMgrPassword(e.target.value)}
-                          placeholder={
-                            editingManagerId && mgrHasPassword
-                              ? 'Dejar vacío para mantener'
-                              : 'Mín. 4 caracteres'
-                          }
-                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                          className="sr-only"
                         />
                         <button
                           type="button"
-                          onClick={() => setShowMgrFormPass((prev) => !prev)}
-                          aria-label={showMgrFormPass ? 'Ocultar PIN' : 'Mostrar PIN'}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                          disabled={uploadingMgrLogo}
+                          onClick={() => mgrLogoFileInputRef.current?.click()}
+                          className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-stone-800 bg-white border border-stone-200 rounded-xl hover:bg-stone-100 disabled:opacity-50"
                         >
-                          {showMgrFormPass ? (
-                            <EyeOff className="w-4 h-4" />
-                          ) : (
-                            <Eye className="w-4 h-4" />
-                          )}
+                          <Upload className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
+                          <span>
+                            {uploadingMgrLogo
+                              ? 'Subiendo logo...'
+                              : 'Subir logo desde dispositivo (JPG, PNG, WebP)'}
+                          </span>
                         </button>
+                        <input
+                          type="text"
+                          value={mgrLogoUrl.startsWith('data:image/') ? '' : mgrLogoUrl}
+                          onChange={(e) => {
+                            setMgrLogoError(null);
+                            setMgrLogoUrl(e.target.value);
+                          }}
+                          placeholder={
+                            mgrLogoUrl.startsWith('data:image/')
+                              ? 'Logo cargado desde dispositivo (listo para guardar)'
+                              : 'O pega URL HTTPS del logo (vacío = predeterminado)'
+                          }
+                          className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-200 rounded-lg font-mono-num"
+                        />
+                      </div>
+                    </div>
+                    {mgrLogoUrl.startsWith('data:image/') && (
+                      <p className="text-[11px] font-medium text-emerald-800">
+                        Imagen optimizada y lista para guardarse con este gerente.
+                      </p>
+                    )}
+                    {mgrLogoError && <p className="text-xs text-rose-700">{mgrLogoError}</p>}
+                  </div>
+
+                  <div className="pt-3 border-t border-stone-200 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-stone-900">
+                        <KeyRound className="w-4 h-4 text-emerald-900" />
+                        <span>Acceso del Gerente (Google y Usuario / PIN)</span>
+                      </div>
+                      {mgrHasPassword && (
+                        <span className="text-[11px] font-medium text-emerald-800">
+                          PIN / Clave configurada
+                        </span>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Email Google del gerente {!mgrUsername.trim() ? '*' : '(opcional)'}
+                      </label>
+                      <input
+                        type="email"
+                        name="mgr-google-email"
+                        autoComplete="off"
+                        required={!mgrUsername.trim()}
+                        maxLength={254}
+                        value={mgrEmail}
+                        onChange={(e) => setMgrEmail(e.target.value)}
+                        placeholder="gerente@gmail.com"
+                        className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl"
+                      />
+                      <p className="text-[11px] text-stone-500 mt-1">
+                        Se guarda en <span className="font-mono-num">licencias</span> y{' '}
+                        <span className="font-mono-num">managerAccess</span> para iniciar sesión con «Continuar con Google».
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Usuario de acceso {!mgrEmail.trim() ? '*' : '(opcional)'}
+                        </label>
+                        <input
+                          type="text"
+                          name="mgr-access-username"
+                          autoComplete="off"
+                          required={!mgrEmail.trim()}
+                          minLength={3}
+                          maxLength={40}
+                          pattern="[a-zA-Z0-9._-]+"
+                          value={mgrUsername}
+                          onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
+                          placeholder="ej. carlos.sur"
+                          className="w-full min-h-[44px] px-3.5 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-medium text-stone-700">
+                            {editingManagerId && mgrHasPassword
+                              ? 'Nuevo PIN / clave (opcional)'
+                              : Boolean(mgrUsername.trim())
+                                ? 'PIN / clave de acceso *'
+                                : 'PIN / clave (opcional)'}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleGenerateSuggestedPassword}
+                            className="text-[11px] font-medium text-emerald-900 hover:underline"
+                          >
+                            Sugerir PIN/clave
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={showMgrFormPass ? 'text' : 'password'}
+                            name="mgr-access-password"
+                            autoComplete="new-password"
+                            required={
+                              Boolean(mgrUsername.trim()) && (!editingManagerId || !mgrHasPassword)
+                            }
+                            minLength={4}
+                            maxLength={128}
+                            value={mgrPassword}
+                            onChange={(e) => setMgrPassword(e.target.value)}
+                            placeholder={
+                              editingManagerId && mgrHasPassword
+                                ? 'Dejar vacío para mantener'
+                                : 'Mín. 4 caracteres'
+                            }
+                            className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowMgrFormPass((prev) => !prev)}
+                            aria-label={showMgrFormPass ? 'Ocultar PIN' : 'Mostrar PIN'}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
+                          >
+                            {showMgrFormPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              ) : (
-                <div className="pt-3 border-t border-stone-200 space-y-2">
-                  <label className="block text-xs font-medium text-stone-700">
-                    Cambiar mi PIN / clave de acceso (opcional)
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showMgrFormPass ? 'text' : 'password'}
-                      minLength={4}
-                      maxLength={128}
-                      value={mgrPassword}
-                      onChange={(e) => setMgrPassword(e.target.value)}
-                      placeholder="Dejar vacío para mantener tu clave actual"
-                      className="w-full min-h-[44px] pl-3.5 pr-11 py-2 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowMgrFormPass((prev) => !prev)}
-                      aria-label={showMgrFormPass ? 'Ocultar PIN' : 'Mostrar PIN'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-stone-400 hover:text-stone-700 rounded-lg"
-                    >
-                      {showMgrFormPass ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </button>
-                  </div>
-                </div>
+                </>
               )}
 
               {/* Datos de cobro */}
@@ -4620,6 +4995,18 @@ export function AdminDashboardView({
                 </label>
               )}
 
+              {isManager && managerProfileFeedback && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                    managerProfileFeedback.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                      : 'border-rose-200 bg-rose-50 text-rose-900'
+                  }`}
+                >
+                  {managerProfileFeedback.text}
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={savingManager}
@@ -4627,9 +5014,11 @@ export function AdminDashboardView({
               >
                 {savingManager
                   ? 'Guardando...'
-                  : editingManagerId
-                    ? 'Guardar cambios de gerencia'
-                    : 'Registrar gerente'}
+                  : isManager
+                    ? 'Guardar cambios'
+                    : editingManagerId
+                      ? 'Guardar cambios de gerencia'
+                      : 'Registrar gerente'}
               </button>
             </form>
           </div>
@@ -4739,28 +5128,68 @@ export function AdminDashboardView({
                 </div>
               )}
 
-              {/* Gerente Client Creation & Client Credentials List */}
+              {/* Gerente Clientes & Personal Management */}
               <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="text-lg font-semibold text-stone-900">
-                      {editingClientId ? 'Editar Cliente' : 'Crear Cliente (Usuario y Contraseña)'}
+                      {managerStaffTabRole === 'personal'
+                        ? editingClientId
+                          ? 'Editar Personal'
+                          : 'Crear Personal (Usuario y Contraseña)'
+                        : editingClientId
+                          ? 'Editar Cliente'
+                          : 'Crear Cliente (Usuario y Contraseña)'}
                     </h2>
                     <p className="text-xs text-stone-500 mt-0.5">
-                      Crea usuarios y contraseñas para tus clientes. Podrán ingresar en el{' '}
-                      <strong>Panel Cliente externo</strong> y verificar el estado de sus pedidos realizados.
+                      {managerStaffTabRole === 'personal'
+                        ? 'Registra a tu personal de sucursal. Podrá ingresar en la solapa PERSONAL del Panel Admin para gestionar pedidos, Caja y WhatsApp.'
+                        : 'Crea usuarios y contraseñas para tus clientes. Podrán ingresar en el Panel Cliente externo y verificar el estado de sus pedidos realizados.'}
                     </p>
                   </div>
-                  {editingClientId && (
+                  <div className="inline-flex items-center gap-1 p-1 bg-stone-100 border border-stone-200 rounded-xl self-start">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManagerStaffTabRole('cliente');
+                        populateClientForm(null);
+                      }}
+                      className={`min-h-[34px] px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                        managerStaffTabRole === 'cliente'
+                          ? 'bg-emerald-900 text-white'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      Clientes ({managerClients.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManagerStaffTabRole('personal');
+                        populateClientForm(null);
+                      }}
+                      className={`min-h-[34px] px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
+                        managerStaffTabRole === 'personal'
+                          ? 'bg-emerald-900 text-white'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      Personal ({personalStaffList.length})
+                    </button>
+                  </div>
+                </div>
+
+                {editingClientId && (
+                  <div className="flex justify-end">
                     <button
                       type="button"
                       onClick={() => populateClientForm(null)}
-                      className="text-xs font-medium text-stone-500 hover:text-stone-900 underline self-start"
+                      className="text-xs font-medium text-stone-500 hover:text-stone-900 underline"
                     >
-                      Nuevo cliente
+                      {managerStaffTabRole === 'personal' ? 'Nuevo integrante' : 'Nuevo cliente'}
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 <form
                   onSubmit={handleSaveClientUser}
@@ -4768,7 +5197,9 @@ export function AdminDashboardView({
                 >
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Nombre del cliente *
+                      {managerStaffTabRole === 'personal'
+                        ? 'Nombre del personal *'
+                        : 'Nombre del cliente *'}
                     </label>
                     <input
                       type="text"
@@ -4776,13 +5207,19 @@ export function AdminDashboardView({
                       minLength={2}
                       value={staffNameInput}
                       onChange={(e) => setStaffNameInput(e.target.value)}
-                      placeholder="Ej. María González"
+                      placeholder={
+                        managerStaffTabRole === 'personal'
+                          ? 'Ej. Lucas Benítez'
+                          : 'Ej. María González'
+                      }
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      WhatsApp del cliente
+                      {managerStaffTabRole === 'personal'
+                        ? 'WhatsApp del personal'
+                        : 'WhatsApp del cliente'}
                     </label>
                     <input
                       type="tel"
@@ -4793,39 +5230,47 @@ export function AdminDashboardView({
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                     />
                   </div>
-                  <div>
+                  <div className={managerStaffTabRole === 'personal' ? 'sm:col-span-2' : ''}>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      RUC / CI (para cruzar pedidos)
+                      {managerStaffTabRole === 'personal'
+                        ? 'CI / Cargo (opcional)'
+                        : 'RUC / CI (para cruzar pedidos)'}
                     </label>
                     <input
                       type="text"
                       value={clientRucInput}
                       onChange={(e) => setClientRucInput(e.target.value)}
-                      placeholder="Ej. 4512345-0"
+                      placeholder={
+                        managerStaffTabRole === 'personal'
+                          ? 'Ej. Cajero / Ventas'
+                          : 'Ej. 4512345-0'
+                      }
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                     />
                   </div>
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-xs font-medium text-stone-700">
-                        N° Cliente (opcional)
-                      </label>
-                      <button
-                        type="button"
-                        onClick={handleGenerateClientCode}
-                        className="text-[11px] font-medium text-emerald-900 hover:underline"
-                      >
-                        Generar N° CLI
-                      </button>
+                  {managerStaffTabRole === 'cliente' && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-xs font-medium text-stone-700">
+                          N° Cliente (opcional)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleGenerateClientCode}
+                          className="text-[11px] font-medium text-emerald-900 hover:underline"
+                        >
+                          Generar N° CLI
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={clientCodeInput}
+                        onChange={(e) => setClientCodeInput(e.target.value.toUpperCase())}
+                        placeholder="CLI-ABC123"
+                        className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
+                      />
                     </div>
-                    <input
-                      type="text"
-                      value={clientCodeInput}
-                      onChange={(e) => setClientCodeInput(e.target.value.toUpperCase())}
-                      placeholder="CLI-ABC123"
-                      className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
-                    />
-                  </div>
+                  )}
                   <div>
                     <label className="block text-xs font-medium text-stone-700 mb-1">
                       Usuario de acceso {!staffEmailInput.trim() ? '*' : '(opcional)'}
@@ -4838,7 +5283,9 @@ export function AdminDashboardView({
                       pattern="[a-zA-Z0-9._-]+"
                       value={staffUserInput}
                       onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
-                      placeholder="ej. maria.cli"
+                      placeholder={
+                        managerStaffTabRole === 'personal' ? 'ej. lucas.caja' : 'ej. maria.cli'
+                      }
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                     />
                   </div>
@@ -4882,13 +5329,19 @@ export function AdminDashboardView({
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Correo Google del cliente (opcional)
+                      {managerStaffTabRole === 'personal'
+                        ? 'Correo Google del personal (opcional)'
+                        : 'Correo Google del cliente (opcional)'}
                     </label>
                     <input
                       type="email"
                       value={staffEmailInput}
                       onChange={(e) => setStaffEmailInput(e.target.value)}
-                      placeholder="cliente@gmail.com"
+                      placeholder={
+                        managerStaffTabRole === 'personal'
+                          ? 'personal@gmail.com'
+                          : 'cliente@gmail.com'
+                      }
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                     />
                   </div>
@@ -4912,7 +5365,7 @@ export function AdminDashboardView({
                           <span>
                             {connectingGoogleForClient
                               ? 'Conectando Google...'
-                              : 'Conectar Google de Gerente y guardar cliente'}
+                              : `Conectar Google de Gerente y guardar ${managerStaffTabRole}`}
                           </span>
                         </button>
                       )}
@@ -4926,16 +5379,26 @@ export function AdminDashboardView({
                       className="flex-1 min-h-[44px] px-4 py-2.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 disabled:opacity-50"
                     >
                       {savingStaffUser
-                        ? 'Guardando cliente...'
-                        : editingClientId
-                          ? 'Guardar cambios del cliente'
-                          : 'Crear Cliente con acceso'}
+                        ? 'Guardando...'
+                        : managerStaffTabRole === 'personal'
+                          ? editingClientId
+                            ? 'Guardar cambios del personal'
+                            : 'Registrar Personal'
+                          : editingClientId
+                            ? 'Guardar cambios del cliente'
+                            : 'Crear Cliente con acceso'}
                     </button>
                     {(() => {
                       const hasFormDraft = Boolean(
                         staffNameInput.trim() &&
-                          (staffUserInput.trim() || staffEmailInput.trim() || clientCodeInput.trim())
+                          (staffUserInput.trim() ||
+                            staffEmailInput.trim() ||
+                            (managerStaffTabRole === 'cliente' && clientCodeInput.trim()))
                       );
+                      const matchingSaved =
+                        lastSavedClientShare && lastSavedClientShare.role === managerStaffTabRole
+                          ? lastSavedClientShare
+                          : null;
                       const shareSource = hasFormDraft
                         ? {
                             nombre: staffNameInput.trim(),
@@ -4950,7 +5413,7 @@ export function AdminDashboardView({
                               config.storeName,
                             managerId: effectiveManager?.id,
                           }
-                        : lastSavedClientShare;
+                        : matchingSaved;
 
                       if (!shareSource) {
                         return (
@@ -4958,7 +5421,9 @@ export function AdminDashboardView({
                             type="button"
                             onClick={() => {
                               const msg =
-                                'Completa el nombre, usuario y contraseña del cliente (o crea el cliente) para enviar sus datos por WhatsApp.';
+                                managerStaffTabRole === 'personal'
+                                  ? 'Completa el nombre, usuario y contraseña del personal para enviar sus datos por WhatsApp.'
+                                  : 'Completa el nombre, usuario y contraseña del cliente (o crea el cliente) para enviar sus datos por WhatsApp.';
                               setActionBanner(msg);
                               setClientFormFeedback({ type: 'error', text: msg });
                             }}
@@ -4970,7 +5435,10 @@ export function AdminDashboardView({
                         );
                       }
 
-                      const shareData = buildClientWhatsappShareData(shareSource);
+                      const shareData =
+                        managerStaffTabRole === 'personal'
+                          ? buildPersonalWhatsappShareData(shareSource)
+                          : buildClientWhatsappShareData(shareSource);
                       return (
                         <a
                           href={shareData.whatsappUrl}
@@ -4986,20 +5454,25 @@ export function AdminDashboardView({
                   </div>
                 </form>
 
-                {lastSavedClientShare && (
+                {lastSavedClientShare && lastSavedClientShare.role === managerStaffTabRole && (
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
                     {(() => {
-                      const share = buildClientWhatsappShareData(lastSavedClientShare);
+                      const isPersonalShare = lastSavedClientShare.role === 'personal';
+                      const share = isPersonalShare
+                        ? buildPersonalWhatsappShareData(lastSavedClientShare)
+                        : buildClientWhatsappShareData(lastSavedClientShare);
                       return (
                         <>
                           <div className="flex items-start justify-between gap-3">
                             <div>
                               <p className="text-xs font-semibold text-emerald-950">
-                                Cliente listo: {lastSavedClientShare.nombre}
+                                {isPersonalShare ? 'Personal listo' : 'Cliente listo'}:{' '}
+                                {lastSavedClientShare.nombre}
                               </p>
                               <p className="text-[11px] text-emerald-900/80 mt-0.5">
-                                Envía por WhatsApp sus credenciales y el enlace directo al Panel
-                                Cliente.
+                                {isPersonalShare
+                                  ? 'Envía por WhatsApp sus credenciales para ingresar en la solapa PERSONAL del Panel Admin.'
+                                  : 'Envía por WhatsApp sus credenciales y el enlace directo al Panel Cliente.'}
                               </p>
                             </div>
                             <button
@@ -5014,7 +5487,10 @@ export function AdminDashboardView({
 
                           <div className="bg-white border border-emerald-200/80 rounded-lg px-3 py-2 text-[11px] font-mono-num text-stone-700 break-all space-y-1">
                             <div>
-                              <span className="text-stone-500">Panel Cliente:</span> {share.panelUrl}
+                              <span className="text-stone-500">
+                                {isPersonalShare ? 'Panel Admin:' : 'Panel Cliente:'}
+                              </span>{' '}
+                              {share.panelUrl}
                             </div>
                             {lastSavedClientShare.username && (
                               <div>
@@ -5060,172 +5536,338 @@ export function AdminDashboardView({
                   </div>
                 )}
 
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <h3 className="font-semibold text-stone-900">
-                      Clientes registrados ({managerClients.length})
-                    </h3>
-                    <span className="text-stone-500">Acceso externo Panel Cliente</span>
-                  </div>
-
-                  {managerClients.length === 0 ? (
-                    <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
-                      <p className="text-xs font-medium text-stone-800">
-                        Aún no creaste clientes con acceso
-                      </p>
-                      <p className="text-[11px] text-stone-500 mt-1">
-                        Crea el primer cliente con su usuario y contraseña arriba para que pueda
-                        verificar sus pedidos realizados.
-                      </p>
+                {managerStaffTabRole === 'cliente' ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <h3 className="font-semibold text-stone-900">
+                        Clientes registrados ({managerClients.length})
+                      </h3>
+                      <span className="text-stone-500">Acceso externo Panel Cliente</span>
                     </div>
-                  ) : (
-                    <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
-                      {managerClients.map((u) => {
-                        const clientShare = buildClientWhatsappShareData({
-                          ...u,
-                          empresa:
-                            u.empresa ||
-                            effectiveManager?.companyName ||
-                            roleInfo?.staffEmpresa ||
-                            config.storeName,
-                          managerId: u.managerId || effectiveManager?.id,
-                        });
-                        return (
-                          <div key={u.id} className="p-3.5 space-y-2 text-xs">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-semibold text-stone-900">{u.nombre}</span>
-                                  {u.clientCode && (
-                                    <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
-                                      {u.clientCode}
+
+                    {managerClients.length === 0 ? (
+                      <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
+                        <p className="text-xs font-medium text-stone-800">
+                          Aún no creaste clientes con acceso
+                        </p>
+                        <p className="text-[11px] text-stone-500 mt-1">
+                          Crea el primer cliente con su usuario y contraseña arriba para que pueda
+                          verificar sus pedidos realizados.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
+                        {managerClients.map((u) => {
+                          const clientShare = buildClientWhatsappShareData({
+                            ...u,
+                            empresa:
+                              u.empresa ||
+                              effectiveManager?.companyName ||
+                              roleInfo?.staffEmpresa ||
+                              config.storeName,
+                            managerId: u.managerId || effectiveManager?.id,
+                          });
+                          return (
+                            <div key={u.id} className="p-3.5 space-y-2 text-xs">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-semibold text-stone-900">{u.nombre}</span>
+                                    {u.clientCode && (
+                                      <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
+                                        {u.clientCode}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`font-medium ${
+                                        u.activa ? 'text-emerald-800' : 'text-rose-700'
+                                      }`}
+                                    >
+                                      {u.activa ? 'Activo' : 'Pausado'}
                                     </span>
-                                  )}
-                                  <span
-                                    className={`font-medium ${
-                                      u.activa ? 'text-emerald-800' : 'text-rose-700'
-                                    }`}
-                                  >
-                                    {u.activa ? 'Activo' : 'Pausado'}
-                                  </span>
+                                  </div>
+                                  <p className="text-stone-500 font-mono-num mt-0.5">
+                                    {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
+                                    {u.whatsappNumber && u.ruc ? ' · ' : ''}
+                                    {u.ruc ? `RUC ${u.ruc}` : ''}
+                                    {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
+                                    {u.email || ''}
+                                  </p>
                                 </div>
-                                <p className="text-stone-500 font-mono-num mt-0.5">
-                                  {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
-                                  {u.whatsappNumber && u.ruc ? ' · ' : ''}
-                                  {u.ruc ? `RUC ${u.ruc}` : ''}
-                                  {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
-                                  {u.email || ''}
-                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <a
+                                    href={clientShare.whatsappUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    Enviar por WhatsApp
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => populateClientForm(u)}
+                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    Editar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleClientUser(u)}
+                                    className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
+                                  >
+                                    {u.activa ? 'Pausar' : 'Activar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteClientUser(u)}
+                                    aria-label={`Eliminar ${u.nombre}`}
+                                    className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
                               </div>
-                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                <a
-                                  href={clientShare.whatsappUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
-                                >
-                                  <MessageCircle className="w-3.5 h-3.5" />
-                                  Enviar por WhatsApp
-                                </a>
-                                <button
-                                  type="button"
-                                  onClick={() => populateClientForm(u)}
-                                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
-                                >
-                                  <Edit3 className="w-3.5 h-3.5" />
-                                  Editar
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleToggleClientUser(u)}
-                                  className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
-                                >
-                                  {u.activa ? 'Pausar' : 'Activar'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleDeleteClientUser(u)}
-                                  aria-label={`Eliminar ${u.nombre}`}
-                                  className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </div>
-                            </div>
 
-                            {(u.username || u.accessPin) && (
-                              <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
-                                <span className="inline-flex items-center gap-1 text-stone-700">
-                                  <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
-                                  Usuario:{' '}
-                                  <strong className="font-mono-num text-stone-900">
-                                    @{u.username}
-                                  </strong>
-                                </span>
-                                <span className="text-stone-300">·</span>
-                                <span className="inline-flex items-center gap-1 text-stone-700">
-                                  Clave:{' '}
-                                  {u.accessPin ? (
-                                    <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
-                                      {revealedClientPins[u.id] ? u.accessPin : '••••••'}
-                                    </span>
-                                  ) : (
-                                    <span className="text-stone-400 italic">Oculta</span>
+                              {(u.username || u.accessPin) && (
+                                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                                  <span className="inline-flex items-center gap-1 text-stone-700">
+                                    <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                                    Usuario:{' '}
+                                    <strong className="font-mono-num text-stone-900">
+                                      @{u.username}
+                                    </strong>
+                                  </span>
+                                  <span className="text-stone-300">·</span>
+                                  <span className="inline-flex items-center gap-1 text-stone-700">
+                                    Clave:{' '}
+                                    {u.accessPin ? (
+                                      <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                        {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                      </span>
+                                    ) : (
+                                      <span className="text-stone-400 italic">Oculta</span>
+                                    )}
+                                  </span>
+                                  {u.accessPin && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setRevealedClientPins((prev) => ({
+                                            ...prev,
+                                            [u.id]: !prev[u.id],
+                                          }))
+                                        }
+                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
+                                      >
+                                        {revealedClientPins[u.id] ? (
+                                          <>
+                                            <EyeOff className="w-3.5 h-3.5" />
+                                            Ocultar
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Eye className="w-3.5 h-3.5" />
+                                            Ver
+                                          </>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleCopyText(`cli-creds-${u.id}`, clientShare.message)
+                                        }
+                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
+                                      >
+                                        {copiedKey === `cli-creds-${u.id}` ? (
+                                          <>
+                                            <Check className="w-3 h-3" />
+                                            Copiado
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy className="w-3 h-3" />
+                                            Copiar acceso y link
+                                          </>
+                                        )}
+                                      </button>
+                                    </>
                                   )}
-                                </span>
-                                {u.accessPin && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setRevealedClientPins((prev) => ({
-                                          ...prev,
-                                          [u.id]: !prev[u.id],
-                                        }))
-                                      }
-                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
-                                    >
-                                      {revealedClientPins[u.id] ? (
-                                        <>
-                                          <EyeOff className="w-3.5 h-3.5" />
-                                          Ocultar
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Eye className="w-3.5 h-3.5" />
-                                          Ver
-                                        </>
-                                      )}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleCopyText(`cli-creds-${u.id}`, clientShare.message)
-                                      }
-                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
-                                    >
-                                      {copiedKey === `cli-creds-${u.id}` ? (
-                                        <>
-                                          <Check className="w-3 h-3" />
-                                          Copiado
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Copy className="w-3 h-3" />
-                                          Copiar acceso y link
-                                        </>
-                                      )}
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <h3 className="font-semibold text-stone-900">
+                        Personal registrado ({personalStaffList.length})
+                      </h3>
+                      <span className="text-stone-500">Acceso solapa PERSONAL</span>
                     </div>
-                  )}
-                </div>
+
+                    {personalStaffList.length === 0 ? (
+                      <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
+                        <p className="text-xs font-medium text-stone-800">
+                          Aún no registraste integrantes de Personal
+                        </p>
+                        <p className="text-[11px] text-stone-500 mt-1">
+                          Crea un usuario y contraseña arriba para que el personal de tu empresa
+                          pueda gestionar pedidos, Caja y WhatsApp.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
+                        {personalStaffList.map((u) => {
+                          const personalShare = buildPersonalWhatsappShareData({
+                            ...u,
+                            empresa:
+                              u.empresa ||
+                              effectiveManager?.companyName ||
+                              roleInfo?.staffEmpresa ||
+                              config.storeName,
+                          });
+                          return (
+                            <div key={u.id} className="p-3.5 space-y-2 text-xs">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-semibold text-stone-900">{u.nombre}</span>
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700 uppercase">
+                                      Personal
+                                    </span>
+                                    <span
+                                      className={`font-medium ${
+                                        u.activa ? 'text-emerald-800' : 'text-rose-700'
+                                      }`}
+                                    >
+                                      {u.activa ? 'Activo' : 'Pausado'}
+                                    </span>
+                                  </div>
+                                  <p className="text-stone-500 font-mono-num mt-0.5">
+                                    {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
+                                    {u.whatsappNumber && u.ruc ? ' · ' : ''}
+                                    {u.ruc ? u.ruc : ''}
+                                    {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
+                                    {u.email || ''}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <a
+                                    href={personalShare.whatsappUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    Enviar por WhatsApp
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => populateClientForm(u)}
+                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    Editar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleClientUser(u)}
+                                    className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
+                                  >
+                                    {u.activa ? 'Pausar' : 'Activar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteClientUser(u)}
+                                    aria-label={`Eliminar ${u.nombre}`}
+                                    className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {(u.username || u.accessPin) && (
+                                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                                  <span className="inline-flex items-center gap-1 text-stone-700">
+                                    <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                                    Usuario:{' '}
+                                    <strong className="font-mono-num text-stone-900">
+                                      @{u.username}
+                                    </strong>
+                                  </span>
+                                  <span className="text-stone-300">·</span>
+                                  <span className="inline-flex items-center gap-1 text-stone-700">
+                                    Clave:{' '}
+                                    {u.accessPin ? (
+                                      <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                        {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                      </span>
+                                    ) : (
+                                      <span className="text-stone-400 italic">Oculta</span>
+                                    )}
+                                  </span>
+                                  {u.accessPin && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setRevealedClientPins((prev) => ({
+                                            ...prev,
+                                            [u.id]: !prev[u.id],
+                                          }))
+                                        }
+                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
+                                      >
+                                        {revealedClientPins[u.id] ? (
+                                          <>
+                                            <EyeOff className="w-3.5 h-3.5" />
+                                            Ocultar
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Eye className="w-3.5 h-3.5" />
+                                            Ver
+                                          </>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleCopyText(`mgr-per-creds-${u.id}`, personalShare.message)
+                                        }
+                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
+                                      >
+                                        {copiedKey === `mgr-per-creds-${u.id}` ? (
+                                          <>
+                                            <Check className="w-3 h-3" />
+                                            Copiado
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Copy className="w-3 h-3" />
+                                            Copiar acceso y link
+                                          </>
+                                        )}
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           ) : (

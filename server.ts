@@ -3368,12 +3368,122 @@ async function startServer() {
       return;
     }
 
-    if (caller.role !== 'super_admin' && caller.role !== 'manager') {
-      res.status(403).json({ error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
+    if ((req.method === 'PUT' || req.method === 'PATCH') && action === 'manager-profile') {
+      if (caller.role !== 'manager' || !caller.managerId) {
+        res.status(403).json({
+          error: 'Solo un Gerente activo puede actualizar su perfil de cobros y clave.',
+        });
+        return;
+      }
+
+      const hasAdminSaForMgr = Boolean(
+        process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+          (process.env.FIREBASE_CLIENT_EMAIL?.trim() && process.env.FIREBASE_PRIVATE_KEY?.trim())
+      );
+      const mgrIdx = store.managers.findIndex((m) => m.id === caller.managerId);
+      if (hasAdminSaForMgr || mgrIdx < 0) {
+        void clientsHandler(req, res);
+        return;
+      }
+
+      const current = store.managers[mgrIdx];
+      if (!current.active) {
+        res.status(403).json({
+          error: 'Esta cuenta de gerencia está pausada. Comunícate con administración.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        logoUrl?: string;
+        paymentAlias?: string;
+        bankName?: string;
+        bankAccountNumber?: string;
+        bankAccountHolder?: string;
+        newPin?: string;
+        pin?: string;
+        password?: string;
+      };
+
+      let nextLogoUrl = current.logoUrl;
+      if (body.logoUrl !== undefined) {
+        const trimmedLogo = String(body.logoUrl).trim();
+        if (trimmedLogo && !isSafeProductImageUrl(trimmedLogo)) {
+          res.status(400).json({
+            error: 'URL o archivo de logo inválido (usa HTTPS o sube una imagen).',
+          });
+          return;
+        }
+        nextLogoUrl = trimmedLogo || undefined;
+      }
+
+      const incomingPin = String(body.newPin ?? body.pin ?? body.password ?? '').trim();
+      if (incomingPin && (incomingPin.length < 4 || incomingPin.length > 64)) {
+        res.status(400).json({ error: 'La clave o PIN debe tener entre 4 y 64 caracteres.' });
+        return;
+      }
+
+      const updated: StoredManager = {
+        ...current,
+        logoUrl: nextLogoUrl,
+        paymentAlias:
+          body.paymentAlias !== undefined
+            ? String(body.paymentAlias).trim().slice(0, 120) || undefined
+            : current.paymentAlias,
+        bankName:
+          body.bankName !== undefined
+            ? String(body.bankName).trim().slice(0, 80) || undefined
+            : current.bankName,
+        bankAccountNumber:
+          body.bankAccountNumber !== undefined
+            ? String(body.bankAccountNumber).trim().slice(0, 60) || undefined
+            : current.bankAccountNumber,
+        bankAccountHolder:
+          body.bankAccountHolder !== undefined
+            ? String(body.bankAccountHolder).trim().slice(0, 120) || undefined
+            : current.bankAccountHolder,
+        passwordHash: incomingPin ? hashManagerPassword(incomingPin) : current.passwordHash,
+        accessPin: incomingPin ? incomingPin.slice(0, 64) : current.accessPin,
+        updatedAt: new Date().toISOString(),
+      };
+
+      store.managers[mgrIdx] = updated;
+      saveStore();
+
+      let newToken: string | undefined;
+      let newCredHash: string | undefined;
+      if (incomingPin && updated.username && caller.kind === 'session_token') {
+        newCredHash = computePinAccessId('gerente', updated.username, incomingPin);
+        newToken = signSessionToken({
+          role: 'manager',
+          staffRole: 'gerente',
+          username: updated.username,
+          uid: caller.uid || `pin_gerente_${updated.username}`,
+          nombre: updated.managerName,
+          empresa: updated.companyName,
+          managerId: updated.id,
+          email: updated.ownerEmail || `@${updated.username}`,
+          credHash: newCredHash,
+        });
+      }
+
+      res.json({
+        ok: true,
+        ...(newToken ? { token: newToken, credHash: newCredHash } : {}),
+        manager: sanitizeManagerForAdmin(updated, false),
+        source: 'express_store',
+      });
       return;
     }
 
-    // In local Express mode, store clients in store.usuarios if Firebase Admin SDK is not configured
+    if (caller.role !== 'super_admin' && caller.role !== 'manager') {
+      res.status(403).json({
+        error: 'Solo un Gerente o Administrador puede gestionar clientes y personal.',
+      });
+      return;
+    }
+
+    // In local Express mode, store clients and personal in store.usuarios if Firebase Admin SDK is not configured
     const hasAdminSa = Boolean(
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
         (process.env.FIREBASE_CLIENT_EMAIL?.trim() && process.env.FIREBASE_PRIVATE_KEY?.trim())
@@ -3388,7 +3498,6 @@ async function startServer() {
         .filter((u) => {
           if (u.role !== 'cliente' && u.role !== 'personal') return false;
           if (caller.role === 'manager') {
-            if (u.role !== 'cliente') return false;
             if (caller.managerId) return u.managerId === caller.managerId;
           }
           return true;
@@ -3414,8 +3523,7 @@ async function startServer() {
         managerId?: string;
         activa?: boolean;
       };
-      const targetRole =
-        caller.role === 'super_admin' && body.role === 'personal' ? 'personal' : 'cliente';
+      const targetRole = body.role === 'personal' ? 'personal' : 'cliente';
       const clientId = String(
         body.id || `${targetRole === 'personal' ? 'per' : 'cli'}_${crypto.randomUUID().slice(0, 8)}`
       ).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -3521,7 +3629,11 @@ async function startServer() {
         store.usuarios = [record, ...store.usuarios];
       }
 
-      if (clientCode && /^CLI-[A-Z0-9]{4,12}$/.test(clientCode)) {
+      if (
+        targetRole === 'cliente' &&
+        clientCode &&
+        /^CLI-[A-Z0-9]{4,12}$/.test(clientCode)
+      ) {
         const custIdx = store.customers.findIndex((c) => c.clientCode === clientCode);
         const custProfile: CustomerProfile = {
           clientCode,
@@ -3554,7 +3666,7 @@ async function startServer() {
         existing.managerId &&
         existing.managerId !== caller.managerId
       ) {
-        res.status(403).json({ error: 'No puedes eliminar clientes de otro comercio.' });
+        res.status(403).json({ error: 'No puedes eliminar registros de otro comercio.' });
         return;
       }
       store.usuarios = store.usuarios.filter((u) => u.id !== clientId);
@@ -3962,17 +4074,18 @@ async function startServer() {
 
     const current = store.managers[idx];
     const body = req.body as Partial<Manager> & { password?: string };
+    const isAdminCaller = staff.role === 'super_admin';
 
     const managerName =
-      body.managerName !== undefined
+      isAdminCaller && body.managerName !== undefined
         ? String(body.managerName).trim().slice(0, 120)
         : current.managerName;
     const companyName =
-      body.companyName !== undefined
+      isAdminCaller && body.companyName !== undefined
         ? String(body.companyName).trim().slice(0, 120)
         : current.companyName;
     const whatsappNumber =
-      body.whatsappNumber !== undefined
+      isAdminCaller && body.whatsappNumber !== undefined
         ? String(body.whatsappNumber).trim().slice(0, 24)
         : current.whatsappNumber;
 
@@ -3984,7 +4097,7 @@ async function startServer() {
     }
 
     const nextUsername =
-      staff.role === 'super_admin' && body.username !== undefined
+      isAdminCaller && body.username !== undefined
         ? body.username
           ? normalizeManagerUsername(String(body.username))
           : undefined
@@ -3998,7 +4111,7 @@ async function startServer() {
       return;
     }
     if (
-      staff.role === 'super_admin' &&
+      isAdminCaller &&
       nextUsername &&
       store.managers.some((m) => m.id !== current.id && m.username === nextUsername)
     ) {
@@ -4019,7 +4132,7 @@ async function startServer() {
     }
 
     const nextOwnerEmail =
-      staff.role === 'super_admin' && body.ownerEmail !== undefined
+      isAdminCaller && body.ownerEmail !== undefined
         ? body.ownerEmail
           ? String(body.ownerEmail).trim().toLowerCase().slice(0, 254)
           : undefined
@@ -4030,7 +4143,7 @@ async function startServer() {
       return;
     }
     if (
-      staff.role === 'super_admin' &&
+      isAdminCaller &&
       nextOwnerEmail &&
       store.managers.some(
         (m) => m.id !== current.id && m.ownerEmail?.toLowerCase() === nextOwnerEmail
@@ -4060,15 +4173,12 @@ async function startServer() {
       ...current,
       username: nextUsername,
       passwordHash: incomingPassword ? hashManagerPassword(incomingPassword) : current.passwordHash,
-      accessPin:
-        staff.role === 'super_admin' && incomingPassword
-          ? incomingPassword.slice(0, 64)
-          : current.accessPin,
+      accessPin: incomingPassword ? incomingPassword.slice(0, 64) : current.accessPin,
       ownerEmail: nextOwnerEmail,
       managerName,
       companyName,
       companyRuc:
-        body.companyRuc !== undefined
+        isAdminCaller && body.companyRuc !== undefined
           ? String(body.companyRuc).trim().slice(0, 32) || undefined
           : current.companyRuc,
       logoUrl: nextLogoUrl,
@@ -4090,7 +4200,7 @@ async function startServer() {
           ? String(body.bankAccountHolder).trim().slice(0, 120) || undefined
           : current.bankAccountHolder,
       active:
-        staff.role === 'super_admin' && body.active !== undefined
+        isAdminCaller && body.active !== undefined
           ? Boolean(body.active)
           : current.active,
       updatedAt: new Date().toISOString(),
@@ -4098,7 +4208,7 @@ async function startServer() {
 
     store.managers[idx] = updated;
     saveStore();
-    res.json({ manager: sanitizeManagerForAdmin(updated, staff.role === 'super_admin') });
+    res.json({ manager: sanitizeManagerForAdmin(updated, isAdminCaller) });
   });
 
   app.delete('/api/admin/managers/:id', requireSuperAdmin, (req: AuthedRequest, res: Response) => {

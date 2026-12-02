@@ -325,6 +325,60 @@ export async function firestoreRestDeleteDoc(docPath, bearerToken) {
   }
 }
 
+export function buildFirestoreDocName(docPath) {
+  const cfg = loadFirebaseAppletConfig();
+  const cleanPath = docPath.replace(/^\/+/, '');
+  return `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents/${cleanPath}`;
+}
+
+export async function firestoreRestCommit(writes, bearerToken) {
+  const cfg = loadFirebaseAppletConfig();
+  if (!cfg.projectId) return { ok: false, error: 'Missing Firebase projectId' };
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:commit`;
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+    const payloadWrites = (writes || []).map((w) => {
+      if (w.deletePath) {
+        return { delete: buildFirestoreDocName(w.deletePath) };
+      }
+      const entry = {
+        update: {
+          name: buildFirestoreDocName(w.path),
+          fields: toFirestoreFields(w.data || {}),
+        },
+      };
+      if (Array.isArray(w.updateMaskFields)) {
+        entry.updateMask = { fieldPaths: w.updateMaskFields };
+      }
+      if (Array.isArray(w.serverTimeFields) && w.serverTimeFields.length > 0) {
+        entry.updateTransforms = w.serverTimeFields.map((fieldPath) => ({
+          fieldPath,
+          setToServerValue: 'REQUEST_TIME',
+        }));
+      }
+      return entry;
+    });
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ writes: payloadWrites }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: text || `HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Firestore REST commit failed',
+    };
+  }
+}
+
 function normalizeIpStatus(ip, ipDocId, raw) {
   const now = Date.now();
   let intentos = Number(raw?.intentos || 0);

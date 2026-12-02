@@ -61,6 +61,31 @@ service cloud.firestore {
         );
     }
 
+    function isActivePinManagerFor(credHash, managerId) {
+      return isValidHex64(credHash)
+        && isValidId(managerId)
+        && exists(/databases/$(database)/documents/pinAccess/$(credHash))
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.role == 'gerente'
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.activa == true
+        && 'managerId' in get(/databases/$(database)/documents/pinAccess/$(credHash)).data
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.managerId == managerId;
+    }
+
+    function hasValidPinPermit(permitId, managerId, targetId, action) {
+      return isValidId(permitId)
+        && isValidId(managerId)
+        && isValidId(targetId)
+        && exists(/databases/$(database)/documents/pinWritePermits/$(permitId))
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerId == managerId
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.targetId == targetId
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.action == action
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.expiresAt > request.time
+        && isActivePinManagerFor(
+          get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerCredHash,
+          managerId
+        );
+    }
+
     function isValidCurrency(currency) {
       return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
     }
@@ -337,6 +362,28 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPinWritePermit(data) {
+      return data.keys().hasAll(['id', 'managerCredHash', 'managerId', 'targetId', 'action', 'expiresAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerCredHash', 'managerId', 'targetId', 'action', 'expiresAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidHex64(data.managerCredHash)
+        && isValidId(data.managerId)
+        && isValidId(data.targetId)
+        && data.action in ['write', 'delete']
+        && data.expiresAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManagerClientDirectory(data) {
+      return data.keys().hasAll(['id', 'managerId', 'clients', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'clients', 'updatedAt'])
+        && isValidHex64(data.id)
+        && isValidId(data.managerId)
+        && data.clients is list && data.clients.size() <= 500
+        && (data.clients.size() == 0 || data.clients[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
     function isValidIpSecurity(data) {
       return data.keys().hasAll(['id', 'ip', 'intentos', 'updatedAt'])
         && data.keys().hasOnly(['id', 'ip', 'intentos', 'bloqueadoHasta', 'ultimoFallo', 'updatedAt'])
@@ -411,19 +458,29 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(managerId)
-        && isVerifiedEmail()
         && isValidManager(incoming())
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            'ownerEmail' in existing()
-            && existing().ownerEmail is string
-            && existing().ownerEmail.lower() == request.auth.token.email.lower()
-            && incoming().ownerEmail == existing().ownerEmail
+            (
+              (
+                isVerifiedEmail()
+                && 'ownerEmail' in existing()
+                && existing().ownerEmail is string
+                && existing().ownerEmail.lower() == request.auth.token.email.lower()
+              )
+              || hasValidPinPermit('w_m_' + managerId, managerId, managerId, 'write')
+            )
             && incoming().active == existing().active
-            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
+            && incoming().managerName == existing().managerName
+            && incoming().companyName == existing().companyName
+            && incoming().whatsappNumber == existing().whatsappNumber
+            && (!('ownerEmail' in existing()) || incoming().ownerEmail == existing().ownerEmail)
+            && (!('username' in existing()) || incoming().username == existing().username)
+            && (!('companyRuc' in existing()) || incoming().companyRuc == existing().companyRuc)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'accessPin', 'managerUid', 'updatedAt'])
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();
@@ -433,23 +490,30 @@ service cloud.firestore {
     match /publicManagers/{managerId} {
       allow get: if isValidId(managerId) && (existing().active == true || isAdmin());
       allow create: if isValidId(managerId)
-        && isVerifiedEmail()
         && isValidPublicManager(incoming())
         && incoming().id == managerId
         && incoming().updatedAt == request.time
         && (
-          isAdmin() || isManagerOf(managerId)
+          isAdmin()
+          || isManagerOf(managerId)
+          || hasValidPinPermit('w_m_' + managerId, managerId, managerId, 'write')
         );
       allow update: if isValidId(managerId)
-        && isVerifiedEmail()
         && isValidPublicManager(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            isManagerOf(managerId)
+            (
+              isManagerOf(managerId)
+              || hasValidPinPermit('w_m_' + managerId, managerId, managerId, 'write')
+            )
             && incoming().active == existing().active
-            && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
+            && incoming().managerName == existing().managerName
+            && incoming().companyName == existing().companyName
+            && incoming().whatsappNumber == existing().whatsappNumber
+            && (!('companyRuc' in existing()) || incoming().companyRuc == existing().companyRuc)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();
@@ -474,11 +538,25 @@ service cloud.firestore {
         && incoming().id == emailHash
         && incoming().updatedAt == request.time;
       allow update: if isValidId(emailHash)
-        && isAdmin()
         && isValidManagerAccess(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'updatedAt']);
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'username', 'ownerEmail', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'updatedAt'])
+          ) || (
+            'managerId' in existing()
+            && existing().managerId is string
+            && incoming().managerId == existing().managerId
+            && incoming().active == existing().active
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_ma_' + emailHash, existing().managerId, emailHash, 'write')
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(emailHash) && isAdmin();
     }
 
@@ -504,22 +582,25 @@ service cloud.firestore {
         )
       );
       allow create: if isValidId(userId)
-        && isVerifiedEmail()
         && isValidUsuarioSistema(incoming())
         && incoming().id == userId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            incoming().role == 'cliente'
+            isVerifiedEmail()
+            && incoming().role in ['cliente', 'personal']
             && 'managerId' in incoming()
             && isManagerOf(incoming().managerId)
             && (!('managerUid' in incoming()) || incoming().managerUid == request.auth.uid)
             && (!('managerOwnerEmail' in incoming()) || incoming().managerOwnerEmail.lower() == request.auth.token.email.lower())
+          ) || (
+            incoming().role in ['cliente', 'personal']
+            && 'managerId' in incoming()
+            && hasValidPinPermit('w_u_' + userId, incoming().managerId, userId, 'write')
           )
         );
       allow update: if isValidId(userId)
-        && isVerifiedEmail()
         && isValidUsuarioSistema(incoming())
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
@@ -527,11 +608,14 @@ service cloud.firestore {
         && (
           isAdmin() || (
             existing().role in ['cliente', 'personal']
-            && incoming().role == 'cliente'
+            && incoming().role in ['cliente', 'personal']
             && 'managerId' in existing()
             && existing().managerId is string
             && incoming().managerId == existing().managerId
-            && isManagerOf(existing().managerId)
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_u_' + userId, existing().managerId, userId, 'write')
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'accessPin', 'email', 'nombre', 'empresa', 'whatsappNumber', 'ruc', 'clientCode', 'managerUid', 'managerOwnerEmail', 'activa', 'licenciaActiva', 'updatedAt'])
           )
         );
@@ -539,7 +623,11 @@ service cloud.firestore {
         isAdmin() || (
           existing().role in ['cliente', 'personal']
           && 'managerId' in existing()
-          && isManagerOf(existing().managerId)
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_u_' + userId, existing().managerId, userId, 'delete')
+          )
         )
       );
     }
@@ -559,29 +647,34 @@ service cloud.firestore {
       );
       allow list: if isBootstrappedAdmin();
       allow create: if isValidId(emailHash)
-        && isVerifiedEmail()
         && isValidLicencia(incoming())
         && incoming().id == emailHash
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            incoming().role == 'cliente'
+            incoming().role in ['cliente', 'personal']
             && 'managerId' in incoming()
-            && isManagerOf(incoming().managerId)
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_l_' + emailHash, incoming().managerId, emailHash, 'write')
+            )
           )
         );
       allow update: if isValidId(emailHash)
-        && isVerifiedEmail()
         && isValidLicencia(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
             existing().role in ['cliente', 'personal']
-            && incoming().role == 'cliente'
+            && incoming().role in ['cliente', 'personal']
             && 'managerId' in existing()
+            && existing().managerId is string
             && incoming().managerId == existing().managerId
-            && isManagerOf(existing().managerId)
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_l_' + emailHash, existing().managerId, emailHash, 'write')
+            )
           )
         )
         && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role', 'activa', 'nombre', 'empresa', 'managerId', 'managerUid', 'managerOwnerEmail', 'updatedAt']);
@@ -589,7 +682,11 @@ service cloud.firestore {
         isAdmin() || (
           existing().role in ['cliente', 'personal']
           && 'managerId' in existing()
-          && isManagerOf(existing().managerId)
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_l_' + emailHash, existing().managerId, emailHash, 'delete')
+          )
         )
       );
     }
@@ -599,29 +696,51 @@ service cloud.firestore {
       allow get: if isValidHex64(credHash);
       allow list: if isBootstrappedAdmin();
       allow create: if isValidHex64(credHash)
-        && isVerifiedEmail()
         && isValidPinAccess(incoming())
         && incoming().id == credHash
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            incoming().role == 'cliente'
+            incoming().role in ['cliente', 'personal']
             && 'managerId' in incoming()
-            && isManagerOf(incoming().managerId)
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_p_' + credHash, incoming().managerId, credHash, 'write')
+            )
+          ) || (
+            incoming().role == 'gerente'
+            && 'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_mp_' + credHash, incoming().managerId, credHash, 'write')
+            )
           )
         );
       allow update: if isValidHex64(credHash)
-        && isVerifiedEmail()
         && isValidPinAccess(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
             existing().role in ['cliente', 'personal']
-            && incoming().role == 'cliente'
+            && incoming().role in ['cliente', 'personal']
             && 'managerId' in existing()
+            && existing().managerId is string
             && incoming().managerId == existing().managerId
-            && isManagerOf(existing().managerId)
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_p_' + credHash, existing().managerId, credHash, 'write')
+            )
+          ) || (
+            existing().role == 'gerente'
+            && incoming().role == 'gerente'
+            && 'managerId' in existing()
+            && existing().managerId is string
+            && incoming().managerId == existing().managerId
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_mp_' + credHash, existing().managerId, credHash, 'write')
+            )
           )
         )
         && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'clientCode', 'whatsappNumber', 'ruc', 'activa', 'updatedAt']);
@@ -629,7 +748,19 @@ service cloud.firestore {
         isAdmin() || (
           existing().role in ['cliente', 'personal']
           && 'managerId' in existing()
-          && isManagerOf(existing().managerId)
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_p_' + credHash, existing().managerId, credHash, 'delete')
+          )
+        ) || (
+          existing().role == 'gerente'
+          && 'managerId' in existing()
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_mp_' + credHash, existing().managerId, credHash, 'delete')
+          )
         )
       );
     }
@@ -639,33 +770,104 @@ service cloud.firestore {
       allow get: if isValidHex64(credHash);
       allow list: if isBootstrappedAdmin();
       allow create: if isValidHex64(credHash)
-        && isVerifiedEmail()
         && isValidClientPortalSnapshot(incoming())
         && incoming().id == credHash
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
             'managerId' in incoming()
-            && isManagerOf(incoming().managerId)
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
+            )
           )
         );
       allow update: if isValidHex64(credHash)
-        && isVerifiedEmail()
         && isValidClientPortalSnapshot(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
             'managerId' in incoming()
-            && isManagerOf(incoming().managerId)
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
+            )
           )
         )
         && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'managerUid', 'managerOwnerEmail', 'clientName', 'clientCode', 'orders', 'updatedAt']);
       allow delete: if isValidHex64(credHash) && (
         isAdmin() || (
           'managerId' in existing()
-          && isManagerOf(existing().managerId)
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_s_' + credHash, existing().managerId, credHash, 'delete')
+          )
         )
+      );
+    }
+
+    // 6f3. Permisos efímeros para operaciones de Gerente autenticado por PIN
+    match /pinWritePermits/{permitId} {
+      allow get, list: if false;
+      allow create: if isValidId(permitId)
+        && isValidPinWritePermit(incoming())
+        && incoming().id == permitId
+        && incoming().updatedAt == request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(2, 'm')
+        && (
+          isAdmin()
+          || isActivePinManagerFor(incoming().managerCredHash, incoming().managerId)
+        );
+      allow update: if isValidId(permitId)
+        && isValidPinWritePermit(incoming())
+        && incoming().id == existing().id
+        && incoming().managerId == existing().managerId
+        && incoming().managerCredHash == existing().managerCredHash
+        && incoming().updatedAt == request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(2, 'm')
+        && (
+          isAdmin()
+          || isActivePinManagerFor(existing().managerCredHash, existing().managerId)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['targetId', 'action', 'expiresAt', 'updatedAt']);
+      allow delete: if isValidId(permitId) && (
+        isAdmin() || existing().expiresAt <= request.time
+      );
+    }
+
+    // 6f4. Directorio de clientes por credHash de Gerente (acceso zero-index para sesión PIN)
+    match /managerClientDirectories/{credHash} {
+      allow get: if isValidHex64(credHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(credHash)
+        && isValidManagerClientDirectory(incoming())
+        && incoming().id == credHash
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(incoming().managerId)
+          || isActivePinManagerFor(credHash, incoming().managerId)
+          || hasValidPinPermit('w_md_' + credHash, incoming().managerId, credHash, 'write')
+        );
+      allow update: if isValidHex64(credHash)
+        && isValidManagerClientDirectory(incoming())
+        && incoming().id == existing().id
+        && incoming().managerId == existing().managerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(existing().managerId)
+          || isActivePinManagerFor(credHash, existing().managerId)
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clients', 'updatedAt']);
+      allow delete: if isValidHex64(credHash) && (
+        isAdmin()
+        || isManagerOf(existing().managerId)
+        || hasValidPinPermit('del_md_' + credHash, existing().managerId, credHash, 'delete')
       );
     }
 

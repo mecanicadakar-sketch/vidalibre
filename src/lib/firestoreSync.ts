@@ -327,6 +327,92 @@ export async function syncManagerToFirestoreDoc(manager: Manager): Promise<void>
   });
 }
 
+export async function syncManagerSelfProfileToFirestore(params: {
+  managerId: string;
+  ownerEmail?: string;
+  logoUrl?: string;
+  paymentAlias?: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  bankAccountHolder?: string;
+  newPin?: string;
+  previousPin?: string;
+  username?: string;
+  managerName?: string;
+  companyName?: string;
+  whatsappNumber?: string;
+}): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const docId = sanitizeId(params.managerId);
+  const safeLogo = sanitizeSafeImageUrl(params.logoUrl, '');
+  const cleanAlias = (params.paymentAlias || '').trim().slice(0, 120);
+  const cleanBank = (params.bankName || '').trim().slice(0, 80);
+  const cleanAccount = (params.bankAccountNumber || '').trim().slice(0, 60);
+  const cleanHolder = (params.bankAccountHolder || '').trim().slice(0, 120);
+  const cleanNewPin = (params.newPin || '').trim().slice(0, 64);
+
+  const allowedUpdates: Record<string, unknown> = {
+    logoUrl: safeLogo,
+    paymentAlias: cleanAlias,
+    bankName: cleanBank,
+    bankAccountNumber: cleanAccount,
+    bankAccountHolder: cleanHolder,
+    updatedAt: serverTimestamp(),
+  };
+
+  const mgrUpdate: Record<string, unknown> = {
+    ...allowedUpdates,
+    ...(cleanNewPin.length >= 4 ? { accessPin: cleanNewPin } : {}),
+  };
+
+  try {
+    await updateDoc(doc(db, 'managers', docId), mgrUpdate);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `managers/${docId}`);
+  }
+
+  try {
+    await updateDoc(doc(db, 'publicManagers', docId), allowedUpdates);
+  } catch (err) {
+    console.warn(`No se pudo actualizar publicManagers/${docId}:`, err);
+  }
+
+  const cleanEmail = params.ownerEmail?.trim().toLowerCase();
+  if (cleanEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    try {
+      const emailHash = await hashEmailKey(cleanEmail);
+      await updateDoc(doc(db, 'managerAccess', emailHash), allowedUpdates);
+    } catch {
+      // Non-fatal if managerAccess update is skipped
+    }
+  }
+
+  const cleanUsername = params.username?.trim().toLowerCase();
+  if (cleanNewPin.length >= 4 && cleanUsername) {
+    const newCredHash = await computePinAccessHash('gerente', cleanUsername, cleanNewPin);
+    await setDoc(doc(db, 'pinAccess', newCredHash), {
+      id: newCredHash,
+      role: 'gerente',
+      username: cleanUsername,
+      nombre: ensureMinLen(params.managerName || 'Gerente', 2, 120, 'Gerente'),
+      empresa: ensureMinLen(params.companyName || 'Sucursal', 2, 120, 'Sucursal'),
+      managerId: docId,
+      ...(cleanEmail ? { ownerEmail: cleanEmail } : {}),
+      ...(params.whatsappNumber
+        ? { whatsappNumber: sanitizeStrictPhone(params.whatsappNumber, '+595975635770') }
+        : {}),
+      activa: true,
+      updatedAt: serverTimestamp(),
+    });
+    if (params.previousPin && params.previousPin.trim().length >= 4 && params.previousPin.trim() !== cleanNewPin) {
+      const oldCredHash = await computePinAccessHash('gerente', cleanUsername, params.previousPin.trim());
+      if (oldCredHash !== newCredHash) {
+        await deleteDoc(doc(db, 'pinAccess', oldCredHash)).catch(() => {});
+      }
+    }
+  }
+}
+
 function buildOrderFirestoreFields(order: Order): Record<string, unknown> {
   const limitedItems = order.items.slice(0, 30);
   const itemIds = limitedItems.map((item) => sanitizeId(item.productId)).filter(Boolean);
