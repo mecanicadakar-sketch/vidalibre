@@ -153,7 +153,7 @@ export function CustomerPortalView({
   externalPortalOnly = false,
   clientSessionMeta = null,
   clientToken = null,
-  sessionPersistence = 'local',
+  sessionPersistence = 'session',
   products = [],
   fallbackCurrency = 'USD',
   activeSessionOrder,
@@ -166,8 +166,7 @@ export function CustomerPortalView({
   onGoToCatalog,
 }: CustomerPortalViewProps) {
   const isAuthenticatedClient = Boolean(
-    clientSessionMeta &&
-      (clientSessionMeta.role === 'cliente' || clientSessionMeta.role === 'personal')
+    clientSessionMeta && clientSessionMeta.role === 'cliente'
   );
 
   const [accessMode, setAccessMode] = useState<'credentials' | 'code'>(() =>
@@ -541,7 +540,12 @@ export function CustomerPortalView({
         return;
       }
 
-      await setAuthPersistenceMode(sessionPersistence).catch(() => {});
+      try {
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+      } catch {
+        // Ignore storage errors
+      }
+      await setAuthPersistenceMode('session').catch(() => {});
       if (data.firebaseCustomToken) {
         await signInWithServerCustomToken(data.firebaseCustomToken).catch(() => false);
       }

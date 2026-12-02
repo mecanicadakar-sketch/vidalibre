@@ -1163,7 +1163,7 @@ async function verifyAnyUserBearer(authHeader: string | undefined): Promise<Veri
 interface StaffUser {
   uid: string;
   email: string;
-  role: 'super_admin' | 'manager' | 'cliente' | 'unauthorized';
+  role: 'super_admin' | 'manager' | 'personal' | 'cliente' | 'unauthorized';
   manager: Manager | null;
   clientMeta?: {
     nombre?: string;
@@ -1193,7 +1193,12 @@ async function resolveStaffFromFirestoreWithCallerToken(params: {
   uid: string;
   emailLower: string;
   idToken: string;
-}): Promise<{ role: 'super_admin' | 'manager'; manager: StoredManager | null } | null> {
+}): Promise<{
+  role: 'super_admin' | 'manager' | 'personal';
+  manager: StoredManager | null;
+  staffName?: string;
+  staffEmpresa?: string;
+} | null> {
   if (!firebaseTarget) return null;
 
   const adminDoc = await fetchFirestoreDocRest(`admins/${params.uid}`, params.idToken);
@@ -1203,46 +1208,56 @@ async function resolveStaffFromFirestoreWithCallerToken(params: {
 
   const emailHash = crypto.createHash('sha256').update(params.emailLower).digest('hex');
   const accessDoc = await fetchFirestoreDocRest(`managerAccess/${emailHash}`, params.idToken);
-  if (!accessDoc || accessDoc.active === false) {
-    return null;
+  if (accessDoc && accessDoc.active !== false) {
+    const managerId = typeof accessDoc.managerId === 'string' ? accessDoc.managerId.trim() : '';
+    const mgrDoc = managerId
+      ? await fetchFirestoreDocRest(`managers/${managerId}`, params.idToken)
+      : null;
+    const source = mgrDoc || accessDoc;
+    if (source.active !== false) {
+      const now = new Date().toISOString();
+      const resolvedManager: StoredManager = {
+        id: String(source.id || managerId || `mgr_${emailHash.slice(0, 8)}`),
+        username: typeof source.username === 'string' ? source.username : undefined,
+        ownerEmail: typeof source.ownerEmail === 'string' ? source.ownerEmail : params.emailLower,
+        managerName: String(source.managerName || 'Gerente'),
+        companyName: String(source.companyName || 'Sucursal'),
+        companyRuc: typeof source.companyRuc === 'string' ? source.companyRuc : undefined,
+        logoUrl:
+          typeof source.logoUrl === 'string' && source.logoUrl.trim()
+            ? source.logoUrl.trim()
+            : undefined,
+        whatsappNumber: String(source.whatsappNumber || DEFAULT_ADMIN_WHATSAPP),
+        paymentAlias: typeof source.paymentAlias === 'string' ? source.paymentAlias : undefined,
+        bankName: typeof source.bankName === 'string' ? source.bankName : undefined,
+        bankAccountNumber:
+          typeof source.bankAccountNumber === 'string' ? source.bankAccountNumber : undefined,
+        bankAccountHolder:
+          typeof source.bankAccountHolder === 'string' ? source.bankAccountHolder : undefined,
+        active: source.active !== false,
+        managerUid: params.uid,
+        createdAt: typeof source.createdAt === 'string' && source.createdAt ? source.createdAt : now,
+        updatedAt: typeof source.updatedAt === 'string' && source.updatedAt ? source.updatedAt : now,
+      };
+
+      upsertServerManagerFromRecord(resolvedManager);
+      return { role: 'manager', manager: resolvedManager };
+    }
   }
 
-  const managerId = typeof accessDoc.managerId === 'string' ? accessDoc.managerId.trim() : '';
-  const mgrDoc = managerId
-    ? await fetchFirestoreDocRest(`managers/${managerId}`, params.idToken)
-    : null;
-  const source = mgrDoc || accessDoc;
-  if (source.active === false) {
-    return null;
+  const licDoc = await fetchFirestoreDocRest(`licencias/${emailHash}`, params.idToken);
+  if (licDoc && licDoc.activa !== false && licDoc.role === 'personal') {
+    const managerId = typeof licDoc.managerId === 'string' ? licDoc.managerId.trim() : '';
+    const matchedLocalMgr = managerId ? store.managers.find((m) => m.id === managerId) || null : null;
+    return {
+      role: 'personal',
+      manager: matchedLocalMgr,
+      staffName: typeof licDoc.nombre === 'string' ? licDoc.nombre : undefined,
+      staffEmpresa: typeof licDoc.empresa === 'string' ? licDoc.empresa : undefined,
+    };
   }
 
-  const now = new Date().toISOString();
-  const resolvedManager: StoredManager = {
-    id: String(source.id || managerId || `mgr_${emailHash.slice(0, 8)}`),
-    username: typeof source.username === 'string' ? source.username : undefined,
-    ownerEmail: typeof source.ownerEmail === 'string' ? source.ownerEmail : params.emailLower,
-    managerName: String(source.managerName || 'Gerente'),
-    companyName: String(source.companyName || 'Sucursal'),
-    companyRuc: typeof source.companyRuc === 'string' ? source.companyRuc : undefined,
-    logoUrl:
-      typeof source.logoUrl === 'string' && source.logoUrl.trim()
-        ? source.logoUrl.trim()
-        : undefined,
-    whatsappNumber: String(source.whatsappNumber || DEFAULT_ADMIN_WHATSAPP),
-    paymentAlias: typeof source.paymentAlias === 'string' ? source.paymentAlias : undefined,
-    bankName: typeof source.bankName === 'string' ? source.bankName : undefined,
-    bankAccountNumber:
-      typeof source.bankAccountNumber === 'string' ? source.bankAccountNumber : undefined,
-    bankAccountHolder:
-      typeof source.bankAccountHolder === 'string' ? source.bankAccountHolder : undefined,
-    active: source.active !== false,
-    managerUid: params.uid,
-    createdAt: typeof source.createdAt === 'string' && source.createdAt ? source.createdAt : now,
-    updatedAt: typeof source.updatedAt === 'string' && source.updatedAt ? source.updatedAt : now,
-  };
-
-  upsertServerManagerFromRecord(resolvedManager);
-  return { role: 'manager', manager: resolvedManager };
+  return null;
 }
 
 async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffUser | null> {
@@ -1266,7 +1281,7 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
       : sess.role === 'manager'
         ? store.managers.find((m) => m.username && m.username === sess.username)
         : undefined;
-    if (sess.role === 'cliente' || sess.role === 'personal') {
+    if (sess.role === 'cliente') {
       return {
         uid: String(sess.uid || sess.username || 'cliente'),
         email: String(sess.email || `@${sess.username || 'cliente'}`),
@@ -1276,6 +1291,21 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
           nombre: typeof sess.nombre === 'string' ? sess.nombre : undefined,
           empresa: typeof sess.empresa === 'string' ? sess.empresa : undefined,
           clientCode: typeof sess.clientCode === 'string' ? sess.clientCode : undefined,
+          customerPhone: typeof sess.customerPhone === 'string' ? sess.customerPhone : undefined,
+          ruc: typeof sess.ruc === 'string' ? sess.ruc : undefined,
+          credHash: typeof sess.credHash === 'string' ? sess.credHash : undefined,
+        },
+      };
+    }
+    if (sess.role === 'personal') {
+      return {
+        uid: String(sess.uid || sess.username || 'personal'),
+        email: String(sess.email || `@${sess.username || 'personal'}`),
+        role: 'personal',
+        manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
+        clientMeta: {
+          nombre: typeof sess.nombre === 'string' ? sess.nombre : undefined,
+          empresa: typeof sess.empresa === 'string' ? sess.empresa : undefined,
           customerPhone: typeof sess.customerPhone === 'string' ? sess.customerPhone : undefined,
           ruc: typeof sess.ruc === 'string' ? sess.ruc : undefined,
           credHash: typeof sess.credHash === 'string' ? sess.credHash : undefined,
@@ -1353,6 +1383,18 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
         manager: sanitizeManagerForAdmin(fsResolved.manager),
       };
     }
+    if (fsResolved?.role === 'personal') {
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        role: 'personal',
+        manager: fsResolved.manager ? sanitizeManagerForAdmin(fsResolved.manager) : null,
+        clientMeta: {
+          nombre: fsResolved.staffName,
+          empresa: fsResolved.staffEmpresa,
+        },
+      };
+    }
 
     return {
       uid: decoded.uid,
@@ -1423,7 +1465,7 @@ function safeTokenEquals(a: string, b: string): boolean {
 interface SocketClientMeta {
   ws: WebSocket;
   role: 'admin' | 'customer' | 'public';
-  staffRole?: 'super_admin' | 'manager';
+  staffRole?: 'super_admin' | 'manager' | 'personal';
   uid?: string;
   email?: string;
   managerId?: string;
@@ -1443,6 +1485,7 @@ function broadcastEvent(
     if (target.role === 'admin' && client.role === 'admin') {
       if (
         client.staffRole === 'super_admin' ||
+        (client.staffRole === 'personal' && !client.managerId) ||
         (target.managerId && client.managerId === target.managerId)
       ) {
         client.ws.send(frame);
@@ -3123,7 +3166,11 @@ async function startServer() {
     if (req.method === 'POST') {
       const body = (req.body || {}) as { role?: string; username?: string; pin?: string };
       const requestedRole =
-        body.role === 'cliente' || body.role === 'personal' ? 'cliente' : 'gerente';
+        body.role === 'cliente'
+          ? 'cliente'
+          : body.role === 'personal'
+            ? 'personal'
+            : 'gerente';
       const cleanUser = normalizeManagerUsername(String(body.username || ''));
       const cleanPin = String(body.pin || '').trim();
 
@@ -3178,53 +3225,56 @@ async function startServer() {
             return;
           }
         } else {
-          const localClient = store.usuarios.find(
+          const localUser = store.usuarios.find(
             (u) =>
-              (u.role === 'cliente' || u.role === 'personal') &&
+              u.role === requestedRole &&
               u.username &&
               u.username.toLowerCase() === cleanUser &&
               u.accessPin &&
               u.accessPin === cleanPin
           );
-          if (localClient) {
-            if (!localClient.activa || !localClient.licenciaActiva) {
+          if (localUser) {
+            if (!localUser.activa || !localUser.licenciaActiva) {
               res.status(403).json({
-                error: 'Esta cuenta de cliente está pausada. Contacta al comercio o al Administrador.',
+                error:
+                  requestedRole === 'personal'
+                    ? 'Esta cuenta de personal está pausada. Contacta al Administrador.'
+                    : 'Esta cuenta de cliente está pausada. Contacta al comercio o al Administrador.',
               });
               return;
             }
-            const credHash = computePinAccessId('cliente', cleanUser, cleanPin);
-            const matchedMgr = localClient.managerId
-              ? store.managers.find((m) => m.id === localClient.managerId)
+            const credHash = computePinAccessId(requestedRole, cleanUser, cleanPin);
+            const matchedMgr = localUser.managerId
+              ? store.managers.find((m) => m.id === localUser.managerId)
               : undefined;
-            const uid = `pin_cliente_${cleanUser}`;
+            const uid = `pin_${requestedRole}_${cleanUser}`;
             const token = signSessionToken({
-              role: 'cliente',
-              staffRole: 'cliente',
+              role: requestedRole,
+              staffRole: requestedRole,
               username: cleanUser,
               uid,
-              nombre: localClient.nombre,
-              empresa: localClient.empresa || matchedMgr?.companyName || store.config.storeName,
-              managerId: localClient.managerId || undefined,
-              email: localClient.email || `@${cleanUser}`,
-              clientCode: localClient.clientCode || undefined,
-              customerPhone: localClient.whatsappNumber || undefined,
-              ruc: localClient.ruc || undefined,
+              nombre: localUser.nombre,
+              empresa: localUser.empresa || matchedMgr?.companyName || store.config.storeName,
+              managerId: localUser.managerId || undefined,
+              email: localUser.email || `@${cleanUser}`,
+              clientCode: localUser.clientCode || undefined,
+              customerPhone: localUser.whatsappNumber || undefined,
+              ruc: localUser.ruc || undefined,
               credHash,
             });
             await resetIpAttempts(req.ip || '127.0.0.1').catch(() => {});
             res.json({
               ok: true,
               token,
-              role: 'cliente',
-              staffRole: 'cliente',
-              email: localClient.email || `@${cleanUser}`,
-              nombre: localClient.nombre,
-              empresa: localClient.empresa || matchedMgr?.companyName || store.config.storeName,
-              managerId: localClient.managerId || null,
-              clientCode: localClient.clientCode || null,
-              customerPhone: localClient.whatsappNumber || null,
-              ruc: localClient.ruc || null,
+              role: requestedRole,
+              staffRole: requestedRole,
+              email: localUser.email || `@${cleanUser}`,
+              nombre: localUser.nombre,
+              empresa: localUser.empresa || matchedMgr?.companyName || store.config.storeName,
+              managerId: localUser.managerId || null,
+              clientCode: localUser.clientCode || null,
+              customerPhone: localUser.whatsappNumber || null,
+              ruc: localUser.ruc || null,
               credHash,
               manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
               ipStatus: {
@@ -3337,8 +3387,9 @@ async function startServer() {
       const scoped = store.usuarios
         .filter((u) => {
           if (u.role !== 'cliente' && u.role !== 'personal') return false;
-          if (caller.role === 'manager' && caller.managerId) {
-            return u.managerId === caller.managerId;
+          if (caller.role === 'manager') {
+            if (u.role !== 'cliente') return false;
+            if (caller.managerId) return u.managerId === caller.managerId;
           }
           return true;
         })
@@ -3350,6 +3401,7 @@ async function startServer() {
     if (req.method === 'POST' || req.method === 'PUT') {
       const body = (req.body || {}) as {
         id?: string;
+        role?: string;
         nombre?: string;
         username?: string;
         pin?: string;
@@ -3362,10 +3414,11 @@ async function startServer() {
         managerId?: string;
         activa?: boolean;
       };
-      const clientId = String(body.id || `cli_${crypto.randomUUID().slice(0, 8)}`).replace(
-        /[^a-zA-Z0-9_-]/g,
-        '_'
-      );
+      const targetRole =
+        caller.role === 'super_admin' && body.role === 'personal' ? 'personal' : 'cliente';
+      const clientId = String(
+        body.id || `${targetRole === 'personal' ? 'per' : 'cli'}_${crypto.randomUUID().slice(0, 8)}`
+      ).replace(/[^a-zA-Z0-9_-]/g, '_');
       const nombre = String(body.nombre || '').trim().slice(0, 120);
       const username = body.username ? normalizeManagerUsername(String(body.username)) : '';
       const rawPin = String(body.pin || body.accessPin || '').trim().slice(0, 64);
@@ -3380,12 +3433,12 @@ async function startServer() {
       const activa = body.activa !== false;
 
       if (nombre.length < 2) {
-        res.status(400).json({ error: 'Ingresa el nombre del cliente (mín. 2 caracteres).' });
+        res.status(400).json({ error: 'Ingresa el nombre completo (mín. 2 caracteres).' });
         return;
       }
       if (!username && !email) {
         res.status(400).json({
-          error: 'Ingresa un Usuario + Contraseña/PIN o un correo Google para el cliente.',
+          error: 'Ingresa un Usuario + Contraseña/PIN o un correo Google.',
         });
         return;
       }
@@ -3412,7 +3465,7 @@ async function startServer() {
       const effectivePin = rawPin || existing?.accessPin || '';
       if (username && effectivePin.length < 4) {
         res.status(400).json({
-          error: 'La contraseña o PIN del cliente debe tener al menos 4 caracteres.',
+          error: 'La contraseña o PIN debe tener al menos 4 caracteres.',
         });
         return;
       }
@@ -3421,12 +3474,14 @@ async function startServer() {
         ? store.usuarios.find(
             (u) =>
               u.id !== clientId &&
-              (u.role === 'cliente' || u.role === 'personal') &&
+              u.role === targetRole &&
               u.username?.toLowerCase() === username
           )
         : undefined;
       if (duplicateUser) {
-        res.status(400).json({ error: `Ya existe un cliente registrado con el usuario @${username}.` });
+        res.status(400).json({
+          error: `Ya existe un ${targetRole === 'personal' ? 'personal' : 'cliente'} registrado con el usuario @${username}.`,
+        });
         return;
       }
 
@@ -3441,7 +3496,7 @@ async function startServer() {
       const now = new Date().toISOString();
       const record: UsuarioSistemaRecord = {
         id: clientId,
-        role: 'cliente',
+        role: targetRole,
         username: username || undefined,
         accessPin: effectivePin || undefined,
         email: email || undefined,
@@ -3519,6 +3574,8 @@ async function startServer() {
       role: staff.role,
       email: staff.email,
       manager: staff.manager,
+      staffName: staff.clientMeta?.nombre,
+      staffEmpresa: staff.clientMeta?.empresa,
     });
   });
 
@@ -3535,6 +3592,33 @@ async function startServer() {
         customers: store.customers,
         whatsappLogs: store.whatsappLogs,
         notifications: store.notifications.filter((n) => n.role === 'admin'),
+      });
+      return;
+    }
+
+    if (staff.role === 'personal') {
+      const assignedMgrId = staff.manager?.id;
+      const scopedOrders = assignedMgrId
+        ? store.orders.filter((o) => o.managerId === assignedMgrId)
+        : store.orders;
+      res.json({
+        role: staff.role,
+        manager: staff.manager || null,
+        staffName: staff.clientMeta?.nombre,
+        staffEmpresa: staff.clientMeta?.empresa,
+        orders: scopedOrders.map(sanitizeOrderForClient),
+        products: store.products,
+        config: store.config,
+        managers: staff.manager
+          ? [staff.manager]
+          : store.managers.map((m) => sanitizeManagerForAdmin(m, false)),
+        customers: [],
+        whatsappLogs: assignedMgrId
+          ? store.whatsappLogs.filter((l) => l.managerId === assignedMgrId)
+          : store.whatsappLogs,
+        notifications: store.notifications.filter(
+          (n) => n.role === 'admin' && (!assignedMgrId || n.managerId === assignedMgrId)
+        ),
       });
       return;
     }
@@ -4035,8 +4119,11 @@ async function startServer() {
       res.status(404).json({ error: 'Pedido no encontrado.' });
       return;
     }
-    if (staff.role === 'manager' && order.managerId !== staff.manager?.id) {
-      res.status(403).json({ error: 'Solo puedes procesar pedidos asignados a tu gerencia.' });
+    if (
+      (staff.role === 'manager' || (staff.role === 'personal' && staff.manager?.id)) &&
+      order.managerId !== staff.manager?.id
+    ) {
+      res.status(403).json({ error: 'Solo puedes procesar pedidos asignados a tu sucursal.' });
       return;
     }
 
@@ -4133,8 +4220,11 @@ async function startServer() {
       res.status(404).json({ error: 'Pedido no encontrado.' });
       return;
     }
-    if (staff.role === 'manager' && order.managerId !== staff.manager?.id) {
-      res.status(403).json({ error: 'Solo puedes cobrar pedidos asignados a tu gerencia.' });
+    if (
+      (staff.role === 'manager' || (staff.role === 'personal' && staff.manager?.id)) &&
+      order.managerId !== staff.manager?.id
+    ) {
+      res.status(403).json({ error: 'Solo puedes cobrar pedidos asignados a tu sucursal.' });
       return;
     }
     if (order.status === 'cancelled') {
@@ -4395,7 +4485,7 @@ async function startServer() {
     }
 
     const selectedManager: Manager | null =
-      staff.role === 'manager'
+      staff.role === 'manager' || (staff.role === 'personal' && staff.manager)
         ? staff.manager
         : body.managerId
           ? store.managers.find((m) => m.id === String(body.managerId).trim() && m.active) || null

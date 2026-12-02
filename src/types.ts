@@ -193,12 +193,12 @@ export interface PublicManagerProfile {
   managerUid?: string;
 }
 
-export type StaffTabRole = 'gerente' | 'cliente' | 'admin';
-export type LegacyStaffRole = StaffTabRole | 'personal';
+export type StaffTabRole = 'gerente' | 'personal' | 'admin';
+export type LegacyStaffRole = StaffTabRole | 'cliente';
 export type SessionPersistenceMode = 'local' | 'session';
 
 export interface AdminRoleInfo {
-  role: 'super_admin' | 'manager' | 'cliente' | 'personal';
+  role: 'super_admin' | 'manager' | 'personal' | 'cliente';
   email: string;
   manager: Manager | null;
   managerId?: string;

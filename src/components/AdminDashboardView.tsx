@@ -125,7 +125,6 @@ interface AdminDashboardViewProps {
   managerToken?: string | null;
   onManagerTokenChange?: (token: string | null, modeOverride?: SessionPersistenceMode) => void;
   sessionPersistence?: SessionPersistenceMode;
-  onSessionPersistenceChange?: (mode: SessionPersistenceMode) => void;
   products: Product[];
   config: StoreConfig;
   managers: Manager[];
@@ -181,8 +180,7 @@ export function AdminDashboardView({
   backendAvailable = null,
   managerToken,
   onManagerTokenChange,
-  sessionPersistence = 'local',
-  onSessionPersistenceChange,
+  sessionPersistence = 'session',
   products,
   config,
   managers,
@@ -444,10 +442,7 @@ export function AdminDashboardView({
             if (Array.isArray(payload.clients)) {
               for (const row of payload.clients) {
                 if (!row?.id) continue;
-                byId.set(row.id, {
-                  ...row,
-                  role: (row.role as string) === 'personal' ? 'cliente' : row.role,
-                });
+                byId.set(row.id, row);
               }
             }
           }
@@ -472,10 +467,7 @@ export function AdminDashboardView({
           ) {
             continue;
           }
-          byId.set(row.id, {
-            ...row,
-            role: (row.role as string) === 'personal' ? 'cliente' : row.role,
-          });
+          byId.set(row.id, row);
         }
       }
 
@@ -536,7 +528,7 @@ export function AdminDashboardView({
 
   const loadFirestoreDashboard = useCallback(
     async (currentRole: AdminRoleInfo) => {
-      if (currentRole.role === 'cliente' || currentRole.role === 'personal') {
+      if (currentRole.role === 'cliente') {
         await loadClientPortalOrders(currentRole);
         return;
       }
@@ -544,7 +536,7 @@ export function AdminDashboardView({
       const isAdminRole = currentRole.role === 'super_admin';
       const fsData = await loadAdminDashboardFromFirestore({
         isSuperAdmin: isAdminRole,
-        userEmail: user?.email || currentRole.email || null,
+        userEmail: user?.email || currentRole.manager?.ownerEmail || currentRole.email || null,
         fallbackConfig: configRef.current,
         fallbackProducts: productsRef.current,
       });
@@ -564,7 +556,11 @@ export function AdminDashboardView({
         notifications: [],
       });
 
-      await loadClientsDirectory(currentRole).catch(() => {});
+      if (isAdminRole || currentRole.role === 'manager') {
+        await loadClientsDirectory(currentRole).catch(() => {});
+      } else {
+        setStaffUsuarios([]);
+      }
 
       if (isAdminRole && user && auth.currentUser?.emailVerified) {
         void loadIpSecurityRecordsFromFirestore()
@@ -614,8 +610,10 @@ export function AdminDashboardView({
       }
       setApiUnavailable(false);
       let data = (await res.json()) as {
-        role: 'super_admin' | 'manager';
+        role: 'super_admin' | 'manager' | 'personal';
         manager: Manager | null;
+        staffName?: string;
+        staffEmpresa?: string;
         orders: Order[];
         products: Product[];
         config: StoreConfig;
@@ -697,13 +695,21 @@ export function AdminDashboardView({
         }
       }
 
+      const resolvedEmail =
+        user?.email ||
+        data.manager?.ownerEmail ||
+        roleInfoRef.current?.email ||
+        (data.manager?.username
+          ? `@${data.manager.username}`
+          : data.role === 'personal'
+            ? 'Personal'
+            : 'Gerente');
       setRoleInfo({
         role: data.role,
-        email:
-          user?.email ||
-          data.manager?.ownerEmail ||
-          (data.manager?.username ? `@${data.manager.username}` : 'Gerente'),
+        email: resolvedEmail,
         manager: data.manager,
+        staffName: data.staffName || roleInfoRef.current?.staffName,
+        staffEmpresa: data.staffEmpresa || roleInfoRef.current?.staffEmpresa,
       });
       setCustomers(data.customers || []);
       if (data.role === 'manager' && data.manager) {
@@ -714,20 +720,21 @@ export function AdminDashboardView({
         products: data.products,
         config: data.config,
         managers:
-          data.role === 'manager' && data.managers.length === 0 && data.manager
+          (data.role === 'manager' || data.role === 'personal') &&
+          data.managers.length === 0 &&
+          data.manager
             ? [data.manager]
             : data.managers,
         whatsappLogs: data.whatsappLogs,
         notifications: data.notifications,
       });
-      void loadClientsDirectory({
-        role: data.role,
-        email:
-          user?.email ||
-          data.manager?.ownerEmail ||
-          (data.manager?.username ? `@${data.manager.username}` : 'Gerente'),
-        manager: data.manager,
-      }).catch(() => {});
+      if (data.role === 'super_admin' || data.role === 'manager') {
+        void loadClientsDirectory({
+          role: data.role,
+          email: resolvedEmail,
+          manager: data.manager,
+        }).catch(() => {});
+      }
     } catch {
       if (user && roleInfoRef.current) {
         setApiUnavailable(true);
@@ -760,7 +767,7 @@ export function AdminDashboardView({
   // Real-time Firestore orders listener (works on static hosting & cross-device WhatsApp orders)
   useEffect(() => {
     if (!user || !roleInfo) return;
-    if (roleInfo.role === 'cliente' || roleInfo.role === 'personal') return;
+    if (roleInfo.role === 'cliente') return;
     const isAdminUser = roleInfo.role === 'super_admin';
     const unsubscribe = subscribeToFirestoreOrders({
       isSuperAdmin: isAdminUser,
@@ -784,9 +791,15 @@ export function AdminDashboardView({
 
   function readStoredStaffMeta(): AdminRoleInfo | null {
     try {
-      const raw =
-        window.sessionStorage.getItem('vidalibre_staff_session_meta') ||
-        window.localStorage.getItem('vidalibre_staff_session_meta');
+      try {
+        window.localStorage.removeItem('vidalibre_staff_session_meta');
+      } catch {
+        // Ignore storage errors
+      }
+      if (window.sessionStorage.getItem('vidalibre_tab_session_ok') !== '1') {
+        return null;
+      }
+      const raw = window.sessionStorage.getItem('vidalibre_staff_session_meta');
       if (!raw) return null;
       const parsed = JSON.parse(raw) as AdminRoleInfo;
       if (
@@ -796,10 +809,7 @@ export function AdminDashboardView({
           parsed.role === 'cliente' ||
           parsed.role === 'personal')
       ) {
-        return {
-          ...parsed,
-          role: parsed.role === 'personal' ? 'cliente' : parsed.role,
-        };
+        return parsed;
       }
     } catch {
       // Ignore invalid stored metadata
@@ -807,17 +817,15 @@ export function AdminDashboardView({
     return null;
   }
 
-  function writeStoredStaffMeta(meta: AdminRoleInfo | null, mode: SessionPersistenceMode) {
+  function writeStoredStaffMeta(meta: AdminRoleInfo | null, _mode?: SessionPersistenceMode) {
     try {
       window.localStorage.removeItem('vidalibre_staff_session_meta');
+      window.localStorage.removeItem('vidalibre_staff_token');
+      window.localStorage.removeItem('vidalibre_session_persistence');
       window.sessionStorage.removeItem('vidalibre_staff_session_meta');
       if (!meta) return;
-      const raw = JSON.stringify(meta);
-      if (mode === 'local') {
-        window.localStorage.setItem('vidalibre_staff_session_meta', raw);
-      } else {
-        window.sessionStorage.setItem('vidalibre_staff_session_meta', raw);
-      }
+      window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+      window.sessionStorage.setItem('vidalibre_staff_session_meta', JSON.stringify(meta));
     } catch {
       // Ignore storage errors
     }
@@ -859,10 +867,10 @@ export function AdminDashboardView({
       try {
         if (managerToken && managerToken.startsWith('vl_')) {
           const storedMeta = readStoredStaffMeta();
-          if (storedMeta && (storedMeta.role === 'cliente' || storedMeta.role === 'personal')) {
+          if (storedMeta && storedMeta.role === 'cliente') {
             setAuthError(null);
-            setRoleInfo({ ...storedMeta, role: 'cliente' });
-            await loadClientPortalOrdersRef.current({ ...storedMeta, role: 'cliente' });
+            setRoleInfo(storedMeta);
+            await loadClientPortalOrdersRef.current(storedMeta);
             return;
           }
         }
@@ -885,10 +893,10 @@ export function AdminDashboardView({
           if (res.status === 401 || res.status === 403) {
             if (managerToken && managerToken.startsWith('vl_')) {
               const storedMeta = readStoredStaffMeta();
-              if (storedMeta && (storedMeta.role === 'cliente' || storedMeta.role === 'personal')) {
+              if (storedMeta && storedMeta.role === 'cliente') {
                 setAuthError(null);
-                setRoleInfo({ ...storedMeta, role: 'cliente' });
-                await loadClientPortalOrdersRef.current({ ...storedMeta, role: 'cliente' });
+                setRoleInfo(storedMeta);
+                await loadClientPortalOrdersRef.current(storedMeta);
                 return;
               }
             }
@@ -1015,7 +1023,7 @@ export function AdminDashboardView({
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, managerToken, roleRetryTick, sessionPersistence]);
+  }, [authReady, user, managerToken, roleRetryTick]);
 
   // Keep selectedOrder synced with live WebSocket updates
   useEffect(() => {
@@ -1028,23 +1036,31 @@ export function AdminDashboardView({
 
   const isSuperAdmin = roleInfo?.role === 'super_admin';
   const isManager = roleInfo?.role === 'manager';
-  const isCliente = roleInfo?.role === 'cliente' || roleInfo?.role === 'personal';
+  const isPersonal = roleInfo?.role === 'personal';
+  const isCliente = roleInfo?.role === 'cliente';
 
   useEffect(() => {
     if (roleInfo?.role === 'manager' && (activeTab === 'catalog' || activeTab === 'settings')) {
       setActiveTab('orders');
     }
     if (
-      (roleInfo?.role === 'cliente' || roleInfo?.role === 'personal') &&
-      activeTab !== 'orders'
+      roleInfo?.role === 'personal' &&
+      (activeTab === 'managers' || activeTab === 'catalog' || activeTab === 'settings')
     ) {
+      setActiveTab('orders');
+    }
+    if (roleInfo?.role === 'cliente' && activeTab !== 'orders') {
       setActiveTab('orders');
     }
   }, [roleInfo, activeTab]);
 
   useEffect(() => {
     onActiveStaffManagerChange?.(
-      roleInfo?.role === 'manager' || roleInfo?.role === 'cliente' ? roleInfo.manager : null
+      roleInfo?.role === 'manager' ||
+        roleInfo?.role === 'personal' ||
+        roleInfo?.role === 'cliente'
+        ? roleInfo.manager
+        : null
     );
   }, [roleInfo, onActiveStaffManagerChange]);
 
@@ -1172,34 +1188,40 @@ export function AdminDashboardView({
   async function handleSaveClientUser(e: React.FormEvent) {
     e.preventDefault();
     if (!isSuperAdmin && !isManager) return;
+    const targetRole: 'personal' | 'cliente' = isSuperAdmin ? 'personal' : 'cliente';
+    const roleLabel = targetRole === 'personal' ? 'personal' : 'cliente';
+    const roleTitle = targetRole === 'personal' ? 'Personal' : 'Cliente';
+
     const cleanName = staffNameInput.trim();
     const cleanPhone = clientPhoneInput.trim();
     const cleanRuc = clientRucInput.trim();
-    const cleanCode = clientCodeInput.trim().toUpperCase();
+    const cleanCode = targetRole === 'cliente' ? clientCodeInput.trim().toUpperCase() : '';
     const cleanEmail = staffEmailInput.trim().toLowerCase();
     const cleanUser = staffUserInput.trim().replace(/^@+/, '').toLowerCase();
     const cleanPin = staffPinInput.trim();
 
     if (cleanName.length < 2) {
-      setActionBanner('Ingresa el nombre completo del cliente.');
+      setActionBanner(`Ingresa el nombre completo del ${roleLabel}.`);
       return;
     }
     if (!cleanEmail && !cleanUser) {
-      setActionBanner('Asigna un Usuario y Contraseña / PIN (o un correo Google) para el cliente.');
+      setActionBanner(
+        `Asigna un Usuario y Contraseña / PIN (o un correo Google) para el ${roleLabel}.`
+      );
       return;
     }
     if (cleanUser && !/^[a-z0-9._-]{3,40}$/.test(cleanUser)) {
       setActionBanner(
-        'El usuario del cliente debe tener entre 3 y 40 caracteres (letras minúsculas, números, punto o guion).'
+        `El usuario del ${roleLabel} debe tener entre 3 y 40 caracteres (letras minúsculas, números, punto o guion).`
       );
       return;
     }
     if (cleanUser && cleanPin.length < 4) {
-      setActionBanner('La contraseña o PIN del cliente debe tener al menos 4 caracteres.');
+      setActionBanner(`La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`);
       return;
     }
     if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setActionBanner('El correo electrónico del cliente no tiene un formato válido.');
+      setActionBanner(`El correo electrónico del ${roleLabel} no tiene un formato válido.`);
       return;
     }
 
@@ -1214,8 +1236,9 @@ export function AdminDashboardView({
     setSavingStaffUser(true);
     setActionBanner(null);
     try {
-      const userId = editingClientId || `cli_${crypto.randomUUID().slice(0, 8)}`;
-      const existingClient = editingClientId
+      const idPrefix = targetRole === 'personal' ? 'per_' : 'cli_';
+      const userId = editingClientId || `${idPrefix}${crypto.randomUUID().slice(0, 8)}`;
+      const existingRecord = editingClientId
         ? staffUsuarios.find((u) => u.id === editingClientId)
         : undefined;
       let savedViaApi = false;
@@ -1232,6 +1255,7 @@ export function AdminDashboardView({
             },
             body: JSON.stringify({
               id: userId,
+              role: targetRole,
               nombre: cleanName,
               username: cleanUser || undefined,
               pin: cleanPin || undefined,
@@ -1241,7 +1265,7 @@ export function AdminDashboardView({
               clientCode: cleanCode || undefined,
               managerId: targetManagerId,
               empresa,
-              activa: existingClient?.activa ?? true,
+              activa: existingRecord?.activa ?? true,
             }),
           });
           const ct = res.headers.get('content-type') || '';
@@ -1256,7 +1280,7 @@ export function AdminDashboardView({
             } else if (data.requiresGoogleSession) {
               serverRequiresGoogle = true;
             } else if (!res.ok) {
-              setActionBanner(data.error || 'No se pudo guardar el cliente.');
+              setActionBanner(data.error || `No se pudo guardar el ${roleLabel}.`);
               return;
             }
           }
@@ -1270,15 +1294,15 @@ export function AdminDashboardView({
         setActionBanner(
           serverRequiresGoogle || isManager
             ? 'Para crear clientes directamente en Firestore sin servidor Node, inicia sesión con tu correo Google autorizado en la solapa GERENTES.'
-            : 'Inicia sesión con Google Admin para crear o editar clientes en Firestore.'
+            : `Inicia sesión con Google Admin para crear o editar ${roleLabel} en Firestore.`
         );
         return;
       }
 
-      const effectivePin = cleanPin || existingClient?.accessPin || '';
-      const savedClientShareRecord: UsuarioSistemaRecord = {
+      const effectivePin = cleanPin || existingRecord?.accessPin || '';
+      const savedShareRecord: UsuarioSistemaRecord = {
         id: userId,
-        role: 'cliente',
+        role: targetRole,
         username: cleanUser || undefined,
         accessPin: effectivePin || undefined,
         email: cleanEmail || undefined,
@@ -1292,16 +1316,16 @@ export function AdminDashboardView({
         managerOwnerEmail: isManager
           ? user?.email || undefined
           : targetManager?.ownerEmail || user?.email || undefined,
-        activa: existingClient?.activa ?? true,
-        licenciaActiva: existingClient?.activa ?? true,
-        createdAt: existingClient?.createdAt || new Date().toISOString(),
+        activa: existingRecord?.activa ?? true,
+        licenciaActiva: existingRecord?.activa ?? true,
+        createdAt: existingRecord?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
 
       if (canWriteFirestore) {
         await syncUsuarioAndLicencia({
           id: userId,
-          role: 'cliente',
+          role: targetRole,
           username: cleanUser || undefined,
           accessPin: effectivePin || undefined,
           email: cleanEmail || undefined,
@@ -1314,17 +1338,17 @@ export function AdminDashboardView({
           managerUid:
             isManager
               ? user!.uid
-              : targetManager?.managerUid || existingClient?.managerUid || user!.uid,
+              : targetManager?.managerUid || existingRecord?.managerUid || user!.uid,
           managerOwnerEmail:
             isManager
               ? user!.email || undefined
-              : targetManager?.ownerEmail || existingClient?.managerOwnerEmail || user!.email || undefined,
-          activa: existingClient?.activa ?? true,
+              : targetManager?.ownerEmail || existingRecord?.managerOwnerEmail || user!.email || undefined,
+          activa: existingRecord?.activa ?? true,
         });
 
         if (cleanUser && effectivePin.length >= 4) {
           await syncPinAccessRecord({
-            role: 'cliente',
+            role: targetRole,
             username: cleanUser,
             pin: effectivePin,
             nombre: cleanName,
@@ -1334,32 +1358,36 @@ export function AdminDashboardView({
             clientCode: cleanCode || undefined,
             whatsappNumber: cleanPhone || undefined,
             ruc: cleanRuc || undefined,
-            activa: existingClient?.activa ?? true,
+            activa: existingRecord?.activa ?? true,
           });
         }
 
-        await syncClientPortalSnapshotsForClients({
-          clients: [savedClientShareRecord],
-          orders: liveOrders,
-          managerUid: savedClientShareRecord.managerUid,
-          managerOwnerEmail: savedClientShareRecord.managerOwnerEmail,
-        }).catch(() => {});
+        if (targetRole === 'cliente') {
+          await syncClientPortalSnapshotsForClients({
+            clients: [savedShareRecord],
+            orders: liveOrders,
+            managerUid: savedShareRecord.managerUid,
+            managerOwnerEmail: savedShareRecord.managerOwnerEmail,
+          }).catch(() => {});
+        }
       }
 
       if (roleInfo) {
         await loadClientsDirectory(roleInfo);
       }
-      setLastSavedClientShare(savedClientShareRecord);
+      setLastSavedClientShare(savedShareRecord);
       populateClientForm(null, true);
       setActionBanner(
-        `Cliente "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}${cleanCode ? ` · ${cleanCode}` : ''}. Ya puedes enviarle sus datos por WhatsApp o compartirle el Panel Cliente.`
+        targetRole === 'personal'
+          ? `Personal "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}. Ya puede ingresar en la solapa PERSONAL del Panel Admin.`
+          : `${roleTitle} "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}${cleanCode ? ` · ${cleanCode}` : ''}. Ya puedes enviarle sus datos por WhatsApp o compartirle el Panel Cliente.`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       setActionBanner(
         msg.includes('Missing or insufficient permissions')
-          ? 'Firestore rechazó el guardado del cliente. Asegúrate de haber iniciado sesión con tu correo Google autorizado.'
-          : 'No se pudo guardar el cliente.'
+          ? `Firestore rechazó el guardado de ${roleLabel}. Asegúrate de haber iniciado sesión con tu correo Google autorizado.`
+          : `No se pudo guardar el ${roleLabel}.`
       );
     } finally {
       setSavingStaffUser(false);
@@ -1368,6 +1396,7 @@ export function AdminDashboardView({
 
   async function handleToggleClientUser(u: UsuarioSistemaRecord) {
     if (!isSuperAdmin && !isManager) return;
+    const recordRole: 'personal' | 'cliente' = u.role === 'personal' ? 'personal' : 'cliente';
     const nextActive = !u.activa;
     try {
       let toggledViaApi = false;
@@ -1382,6 +1411,7 @@ export function AdminDashboardView({
             },
             body: JSON.stringify({
               id: u.id,
+              role: recordRole,
               nombre: u.nombre,
               username: u.username,
               pin: u.accessPin,
@@ -1403,7 +1433,7 @@ export function AdminDashboardView({
       if (user && auth.currentUser?.emailVerified) {
         await syncUsuarioAndLicencia({
           id: u.id,
-          role: 'cliente',
+          role: recordRole,
           username: u.username,
           accessPin: u.accessPin,
           email: u.email,
@@ -1419,7 +1449,7 @@ export function AdminDashboardView({
         });
         if (u.username && u.accessPin && u.accessPin.length >= 4) {
           await syncPinAccessRecord({
-            role: 'cliente',
+            role: recordRole,
             username: u.username,
             pin: u.accessPin,
             nombre: u.nombre,
@@ -1433,7 +1463,7 @@ export function AdminDashboardView({
           });
         }
       } else if (!toggledViaApi) {
-        setActionBanner('Inicia sesión con Google para cambiar el estado de clientes en Firestore.');
+        setActionBanner('Inicia sesión con Google para cambiar el estado en Firestore.');
         return;
       }
 
@@ -1442,12 +1472,13 @@ export function AdminDashboardView({
       }
       setActionBanner(`Acceso de ${u.nombre} ${nextActive ? 'activado' : 'pausado'}.`);
     } catch {
-      setActionBanner('No se pudo actualizar el acceso del cliente.');
+      setActionBanner(`No se pudo actualizar el acceso del ${recordRole}.`);
     }
   }
 
   async function handleDeleteClientUser(u: UsuarioSistemaRecord) {
     if (!isSuperAdmin && !isManager) return;
+    const recordRole = u.role === 'personal' ? 'personal' : 'cliente';
     try {
       let deletedViaApi = false;
       const token = await getAuthBearerToken();
@@ -1465,12 +1496,12 @@ export function AdminDashboardView({
 
       if (user && auth.currentUser?.emailVerified) {
         await deleteUsuarioAndLicencia(u.id, u.email, {
-          role: u.role,
+          role: recordRole,
           username: u.username,
           accessPin: u.accessPin,
         });
       } else if (!deletedViaApi) {
-        setActionBanner('Inicia sesión con Google para eliminar clientes en Firestore.');
+        setActionBanner('Inicia sesión con Google para eliminar registros en Firestore.');
         return;
       }
 
@@ -1478,9 +1509,11 @@ export function AdminDashboardView({
         populateClientForm(null);
       }
       setStaffUsuarios((prev) => prev.filter((item) => item.id !== u.id));
-      setActionBanner(`Cliente ${u.nombre} eliminado.`);
+      setActionBanner(
+        `${recordRole === 'personal' ? 'Personal' : 'Cliente'} ${u.nombre} eliminado.`
+      );
     } catch {
-      setActionBanner('No se pudo eliminar el cliente.');
+      setActionBanner(`No se pudo eliminar el ${recordRole}.`);
     }
   }
 
@@ -1507,17 +1540,33 @@ export function AdminDashboardView({
   async function handleLogout() {
     autoSyncedRef.current = false;
     setActiveTab('orders');
-    writeStoredStaffMeta(null, sessionPersistence);
-    onManagerTokenChange?.(null, sessionPersistence);
+    try {
+      window.sessionStorage.removeItem('vidalibre_tab_session_ok');
+      window.sessionStorage.removeItem('vidalibre_staff_token');
+      window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+      window.sessionStorage.removeItem('vidalibre_session_persistence');
+      window.localStorage.removeItem('vidalibre_staff_token');
+      window.localStorage.removeItem('vidalibre_staff_session_meta');
+      window.localStorage.removeItem('vidalibre_session_persistence');
+    } catch {
+      // Ignore storage errors
+    }
+    writeStoredStaffMeta(null);
+    onManagerTokenChange?.(null, 'session');
+    onActiveStaffManagerChange?.(null);
     setRoleInfo(null);
+    setStaffUsuarios([]);
+    setClientPortalOrders([]);
+    setSelectedOrder(null);
+    setCajaOrder(null);
+    setLastSavedClientShare(null);
+    setCustomers([]);
     setAuthError(null);
     setRoleDeniedEmail(null);
     setRoleDeniedReason(null);
     setRoleDeniedDetail(null);
     populateManagerForm(null);
-    if (user) {
-      await signOut(auth);
-    }
+    await signOut(auth).catch(() => {});
   }
 
   const computeIsPushActive = useCallback((status: PushSystemStatus): boolean => {
@@ -1722,12 +1771,13 @@ export function AdminDashboardView({
             if (isSuperAdmin) {
               void syncOrderToFirestore(data.order, user.uid).catch(() => {});
             }
-            if (staffUsuarios.length > 0) {
+            const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
+            if (clientRecords.length > 0) {
               const updatedOrdersList = liveOrders.map((o) =>
                 o?.id === data.order!.id ? data.order! : o
               );
               void syncClientPortalSnapshotsForClients({
-                clients: staffUsuarios,
+                clients: clientRecords,
                 orders: updatedOrdersList,
                 managerUid: user.uid,
                 managerOwnerEmail: user.email || undefined,
@@ -1747,12 +1797,13 @@ export function AdminDashboardView({
         const updatedOrder = await updateOrderStatusInFirestore(order, nextStatus);
         setSelectedOrder(updatedOrder);
         setStatusNote('');
-        if (staffUsuarios.length > 0) {
+        const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
+        if (clientRecords.length > 0) {
           const updatedOrdersList = liveOrders.map((o) =>
             o?.id === updatedOrder.id ? updatedOrder : o
           );
           void syncClientPortalSnapshotsForClients({
-            clients: staffUsuarios,
+            clients: clientRecords,
             orders: updatedOrdersList,
             managerUid: user.uid,
             managerOwnerEmail: user.email || undefined,
@@ -1854,9 +1905,10 @@ export function AdminDashboardView({
           });
           if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
             void checkoutOrderInCajaFirestore(data.order, user.uid).catch(() => {});
-            if (staffUsuarios.length > 0) {
+            const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
+            if (clientRecords.length > 0) {
               void syncClientPortalSnapshotsForClients({
-                clients: staffUsuarios,
+                clients: clientRecords,
                 orders: nextOrdersList,
                 managerUid: user.uid,
                 managerOwnerEmail: user.email || undefined,
@@ -1962,9 +2014,10 @@ export function AdminDashboardView({
         whatsappLogs: liveLogs,
         notifications: liveNotifications,
       });
-      if (user && auth.currentUser?.uid === user.uid && staffUsuarios.length > 0) {
+      const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
+      if (user && auth.currentUser?.uid === user.uid && clientRecords.length > 0) {
         void syncClientPortalSnapshotsForClients({
-          clients: staffUsuarios,
+          clients: clientRecords,
           orders: nextOrdersList,
           managerUid: user.uid,
           managerOwnerEmail: user.email || undefined,
@@ -3004,6 +3057,39 @@ export function AdminDashboardView({
     return { panelUrl, message, whatsappUrl };
   }
 
+  function buildPersonalWhatsappShareData(staff: {
+    nombre?: string;
+    username?: string;
+    accessPin?: string;
+    whatsappNumber?: string;
+    email?: string;
+    empresa?: string;
+  }): { panelUrl: string; message: string; whatsappUrl: string } {
+    const cleanUser = (staff.username || '').trim().replace(/^@+/, '').toLowerCase();
+    const params = new URLSearchParams({ vista: 'admin', rol: 'personal' });
+    if (cleanUser) params.set('u', cleanUser);
+
+    const panelUrl = `${window.location.origin}/?${params.toString()}`;
+    const companyLabel = staff.empresa || config.storeName;
+    const lines = [
+      `Hola${staff.nombre ? ` ${staff.nombre.trim()}` : ''}, ya tienes habilitado tu acceso de *Personal* en *${companyLabel}*:`,
+      '',
+      `Link de acceso (Panel Admin · solapa PERSONAL): ${panelUrl}`,
+      ...(cleanUser ? [`Usuario: ${cleanUser}`] : []),
+      ...(staff.accessPin ? [`Contraseña / PIN: ${staff.accessPin}`] : []),
+      ...(staff.email ? [`Correo Google: ${staff.email}`] : []),
+      '',
+      'Ingresa en la solapa PERSONAL para gestionar pedidos en vivo, Caja y envíos por WhatsApp.',
+    ];
+    const message = lines.join('\n');
+    const digits = (staff.whatsappNumber || '').replace(/[^\d]/g, '');
+    const whatsappUrl =
+      digits.length >= 7
+        ? `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+        : `https://wa.me/?text=${encodeURIComponent(message)}`;
+    return { panelUrl, message, whatsappUrl };
+  }
+
   function handleCopyText(key: string, value: string) {
     void navigator.clipboard.writeText(value);
     setCopiedKey(key);
@@ -3049,10 +3135,9 @@ export function AdminDashboardView({
     return (
       <LoginForm
         sessionPersistence={sessionPersistence}
-        onSessionPersistenceChange={onSessionPersistenceChange}
         onGoogleAuthenticated={(_authedUser, resolvedRole) => {
-          writeStoredStaffMeta(null, sessionPersistence);
-          onManagerTokenChange?.(null, sessionPersistence);
+          writeStoredStaffMeta(null);
+          onManagerTokenChange?.(null, 'session');
           setAuthError(null);
           setRoleDeniedEmail(null);
           setRoleDeniedReason(null);
@@ -3063,40 +3148,44 @@ export function AdminDashboardView({
           }
           void loadFirestoreDashboardRef.current(resolvedRole);
         }}
-          onPinAuthenticated={(token, meta, persistence) => {
-            writeStoredStaffMeta(meta, persistence);
-            setAuthError(null);
-            setRoleDeniedEmail(null);
-            setRoleDeniedReason(null);
-            setRoleDeniedDetail(null);
-            setRoleInfo(meta);
-            onRefreshPublicCatalog();
-            onManagerTokenChange?.(token, persistence);
-            if (meta.role === 'cliente' || meta.role === 'personal') {
-              void loadClientPortalOrders(meta);
-            }
-          }}
-          onLogout={handleLogout}
-          onRetryRoleCheck={() => setRoleRetryTick((prev) => prev + 1)}
-          roleDeniedEmail={roleDeniedEmail}
-          roleDeniedReason={roleDeniedReason}
-          roleDeniedDetail={roleDeniedDetail}
-          externalError={authError}
-          defaultStoreName={config.storeName}
-          defaultWhatsappNumber={config.whatsappNumber}
-        />
-      );
-    }
+        onPinAuthenticated={(token, meta, persistence) => {
+          writeStoredStaffMeta(meta, persistence);
+          setAuthError(null);
+          setRoleDeniedEmail(null);
+          setRoleDeniedReason(null);
+          setRoleDeniedDetail(null);
+          setRoleInfo(meta);
+          onRefreshPublicCatalog();
+          onManagerTokenChange?.(token, persistence);
+          if (meta.role === 'cliente') {
+            void loadClientPortalOrders(meta);
+          }
+        }}
+        onLogout={handleLogout}
+        onRetryRoleCheck={() => setRoleRetryTick((prev) => prev + 1)}
+        roleDeniedEmail={roleDeniedEmail}
+        roleDeniedReason={roleDeniedReason}
+        roleDeniedDetail={roleDeniedDetail}
+        externalError={authError}
+        defaultStoreName={config.storeName}
+        defaultWhatsappNumber={config.whatsappNumber}
+      />
+    );
+  }
 
   const effectiveManager =
     roleInfo.manager || (managers.length === 1 && managers[0] ? managers[0] : null);
   const managerClients = staffUsuarios.filter((u) => {
     if (!u?.id) return false;
-    if (u.role !== 'cliente' && (u.role as string) !== 'personal') return false;
+    if (u.role !== 'cliente') return false;
     if (isManager && effectiveManager?.id && u.managerId) {
       return u.managerId === effectiveManager.id;
     }
     return true;
+  });
+  const personalStaffList = staffUsuarios.filter((u) => {
+    if (!u?.id) return false;
+    return u.role === 'personal';
   });
 
   const filteredClientPortalOrders = clientPortalOrders.filter((ord) => {
@@ -3116,18 +3205,24 @@ export function AdminDashboardView({
         { key: 'orders', label: 'Pedidos en vivo' },
         { key: 'cashier', label: 'Caja y Tickets' },
         { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
-        { key: 'managers', label: `Gerentes (${managers.length})` },
+        { key: 'managers', label: `Gerentes y Personal (${managers.length})` },
         { key: 'catalog', label: 'Productos' },
         { key: 'settings', label: 'Configuración' },
       ]
     : isCliente
       ? [{ key: 'orders', label: `Mis Pedidos (${clientPortalOrders.length})` }]
-      : [
-          { key: 'orders', label: 'Mis Pedidos' },
-          { key: 'cashier', label: 'Caja y Tickets' },
-          { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
-          { key: 'managers', label: `Mi Empresa y Clientes (${managerClients.length})` },
-        ];
+      : isPersonal
+        ? [
+            { key: 'orders', label: 'Pedidos en vivo' },
+            { key: 'cashier', label: 'Caja y Tickets' },
+            { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
+          ]
+        : [
+            { key: 'orders', label: 'Mis Pedidos' },
+            { key: 'cashier', label: 'Caja y Tickets' },
+            { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
+            { key: 'managers', label: `Mi Empresa y Clientes (${managerClients.length})` },
+          ];
 
   return (
     <section className="max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-24 md:pb-8 space-y-5 sm:space-y-6">
@@ -3140,7 +3235,9 @@ export function AdminDashboardView({
                 ? `Administrador General · ${roleInfo.email} · WhatsApp ${config.whatsappNumber}`
                 : isCliente
                   ? `Cliente: ${roleInfo.staffName || 'Cliente'} · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName}${roleInfo.clientCode ? ` · ${roleInfo.clientCode}` : ''} · ${roleInfo.email}`
-                  : `Gerente: ${effectiveManager?.managerName || roleInfo.staffName || 'Titular'} · ${effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName} · ${roleInfo.email}`}{' '}
+                  : isPersonal
+                    ? `Personal: ${roleInfo.staffName || 'Personal'} · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName} · ${roleInfo.email}`
+                    : `Gerente: ${effectiveManager?.managerName || roleInfo.staffName || 'Titular'} · ${effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName} · ${roleInfo.email}`}{' '}
               {!isCliente ? `· ${liveNotifications.length} eventos` : ''}
             </p>
             <h1 className="text-xl sm:text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5 truncate">
@@ -3148,7 +3245,7 @@ export function AdminDashboardView({
                 ? 'Centro de Operaciones y Gerencias'
                 : isCliente
                   ? `Mis Pedidos · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName}`
-                  : effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName}
+                  : roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName}
             </h1>
           </div>
 
@@ -3722,7 +3819,7 @@ export function AdminDashboardView({
           managers={managers}
           selectedOrderForCaja={cajaOrder}
           whatsappCloudConfigured={integrations.whatsappCloudConfigured}
-          cashierName={roleInfo.email || effectiveManager?.managerName}
+          cashierName={roleInfo.staffName || roleInfo.email || effectiveManager?.managerName}
           onSelectOrderForCaja={(order) => setCajaOrder(order)}
           onConfirmCajaCheckout={handleConfirmCajaCheckout}
         />
@@ -3739,7 +3836,9 @@ export function AdminDashboardView({
               <p className="text-xs text-stone-500 mt-1">
                 {isSuperAdmin
                   ? 'Elige si envías el catálogo con el número del Administrador General o el de un Gerente para que reciba los pedidos y muestre sus datos de cobro.'
-                  : `El catálogo incluirá el nombre de ${roleInfo.manager?.companyName}, tu número (${roleInfo.manager?.whatsappNumber}) y tus datos de cobro.`}
+                  : effectiveManager
+                    ? `El catálogo incluirá el nombre de ${effectiveManager.companyName}, el número (${effectiveManager.whatsappNumber}) y sus datos de cobro.`
+                    : `El catálogo incluirá el nombre de ${config.storeName} y el número (${config.whatsappNumber}).`}
               </p>
             </div>
 
@@ -4492,8 +4591,8 @@ export function AdminDashboardView({
                       {editingClientId ? 'Editar Cliente' : 'Crear Cliente (Usuario y Contraseña)'}
                     </h2>
                     <p className="text-xs text-stone-500 mt-0.5">
-                      Crea usuarios y contraseñas para tus clientes. Podrán ingresar en la solapa{' '}
-                      <strong>CLIENTES</strong> y verificar el estado de sus pedidos realizados.
+                      Crea usuarios y contraseñas para tus clientes. Podrán ingresar en el{' '}
+                      <strong>Panel Cliente externo</strong> y verificar el estado de sus pedidos realizados.
                     </p>
                   </div>
                   {editingClientId && (
@@ -4782,7 +4881,7 @@ export function AdminDashboardView({
                     <h3 className="font-semibold text-stone-900">
                       Clientes registrados ({managerClients.length})
                     </h3>
-                    <span className="text-stone-500">Acceso Panel Cliente y CLIENTES</span>
+                    <span className="text-stone-500">Acceso externo Panel Cliente</span>
                   </div>
 
                   {managerClients.length === 0 ? (
@@ -5207,11 +5306,11 @@ export function AdminDashboardView({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-semibold text-stone-900">
-                    Clientes registrados y Licencias (<span className="font-mono-num">usuarios</span> /{' '}
+                    Personal registrado y Licencias (<span className="font-mono-num">usuarios</span> /{' '}
                     <span className="font-mono-num">licencias</span>)
                   </h2>
                   <p className="text-xs text-stone-500 mt-0.5">
-                    Crea o administra cuentas de Clientes (Usuario + Contraseña o correo Google) para que ingresen en la solapa <strong>CLIENTES</strong> y verifiquen sus pedidos realizados.
+                    Crea o administra cuentas de Personal (Usuario + Contraseña o correo Google) para que ingresen en la solapa <strong>PERSONAL</strong> del Panel Admin y gestionen pedidos, Caja y WhatsApp.
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
@@ -5221,11 +5320,11 @@ export function AdminDashboardView({
                       onClick={() => populateClientForm(null)}
                       className="text-xs font-medium text-stone-600 hover:text-stone-900 underline"
                     >
-                      Nuevo cliente
+                      Nuevo integrante
                     </button>
                   )}
                   <span className="text-xs font-medium text-stone-600 font-mono-num">
-                    {managerClients.length} clientes
+                    {personalStaffList.length} integrantes
                   </span>
                 </div>
               </div>
@@ -5236,7 +5335,7 @@ export function AdminDashboardView({
               >
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre del cliente *
+                    Nombre del personal *
                   </label>
                   <input
                     type="text"
@@ -5244,7 +5343,7 @@ export function AdminDashboardView({
                     minLength={2}
                     value={staffNameInput}
                     onChange={(e) => setStaffNameInput(e.target.value)}
-                    placeholder="Ej. María González"
+                    placeholder="Ej. Lucas Benítez"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                   />
                 </div>
@@ -5261,10 +5360,10 @@ export function AdminDashboardView({
                     {managers
                       .filter((m) => Boolean(m?.id))
                       .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.companyName} · {m.managerName}
-                      </option>
-                    ))}
+                        <option key={m.id} value={m.id}>
+                          {m.companyName} · {m.managerName}
+                        </option>
+                      ))}
                   </select>
                 </div>
                 <div>
@@ -5281,34 +5380,16 @@ export function AdminDashboardView({
                   />
                 </div>
                 <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-xs font-medium text-stone-700">
-                      RUC / N° Cliente
-                    </label>
-                    <button
-                      type="button"
-                      onClick={handleGenerateClientCode}
-                      className="text-[11px] font-medium text-emerald-900 hover:underline"
-                    >
-                      Generar CLI
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <input
-                      type="text"
-                      value={clientRucInput}
-                      onChange={(e) => setClientRucInput(e.target.value)}
-                      placeholder="RUC"
-                      className="w-full min-h-[42px] px-2.5 py-2 text-xs border border-stone-200 rounded-xl font-mono-num bg-white"
-                    />
-                    <input
-                      type="text"
-                      value={clientCodeInput}
-                      onChange={(e) => setClientCodeInput(e.target.value.toUpperCase())}
-                      placeholder="CLI-..."
-                      className="w-full min-h-[42px] px-2.5 py-2 text-xs border border-stone-200 rounded-xl font-mono-num bg-white"
-                    />
-                  </div>
+                  <label className="block text-xs font-medium text-stone-700 mb-1">
+                    CI / Cargo (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={clientRucInput}
+                    onChange={(e) => setClientRucInput(e.target.value)}
+                    placeholder="Ej. Cajero / Ventas"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">
@@ -5318,7 +5399,7 @@ export function AdminDashboardView({
                     type="email"
                     value={staffEmailInput}
                     onChange={(e) => setStaffEmailInput(e.target.value)}
-                    placeholder="cliente@gmail.com"
+                    placeholder="personal@gmail.com"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                   />
                 </div>
@@ -5331,7 +5412,7 @@ export function AdminDashboardView({
                     required={!staffEmailInput.trim()}
                     value={staffUserInput}
                     onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
-                    placeholder="maria.cliente"
+                    placeholder="lucas.personal"
                     className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl font-mono-num bg-white"
                   />
                 </div>
@@ -5380,12 +5461,11 @@ export function AdminDashboardView({
                       ? 'Guardando...'
                       : editingClientId
                         ? 'Guardar cambios'
-                        : 'Registrar Cliente'}
+                        : 'Registrar Personal'}
                   </button>
                   {(() => {
                     const hasDraft = Boolean(
-                      staffNameInput.trim() &&
-                        (staffUserInput.trim() || staffEmailInput.trim() || clientCodeInput.trim())
+                      staffNameInput.trim() && (staffUserInput.trim() || staffEmailInput.trim())
                     );
                     const targetMgr = clientManagerIdInput
                       ? managers.find((m) => m.id === clientManagerIdInput)
@@ -5396,14 +5476,14 @@ export function AdminDashboardView({
                           username: staffUserInput.trim().replace(/^@+/, '').toLowerCase(),
                           accessPin: staffPinInput.trim(),
                           whatsappNumber: clientPhoneInput.trim(),
-                          clientCode: clientCodeInput.trim().toUpperCase(),
                           email: staffEmailInput.trim().toLowerCase(),
                           empresa: targetMgr?.companyName || config.storeName,
-                          managerId: clientManagerIdInput || undefined,
                         }
-                      : lastSavedClientShare;
+                      : lastSavedClientShare && lastSavedClientShare.role === 'personal'
+                        ? lastSavedClientShare
+                        : null;
                     if (!src) return null;
-                    const share = buildClientWhatsappShareData(src);
+                    const share = buildPersonalWhatsappShareData(src);
                     return (
                       <a
                         href={share.whatsappUrl}
@@ -5419,10 +5499,20 @@ export function AdminDashboardView({
                 </div>
               </form>
 
-              {managerClients.length > 0 && (
+              {personalStaffList.length === 0 ? (
+                <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
+                  <p className="text-xs font-medium text-stone-800">
+                    Aún no registraste integrantes de Personal
+                  </p>
+                  <p className="text-[11px] text-stone-500 mt-1">
+                    Crea un usuario y contraseña arriba para que el personal pueda ingresar en la solapa{' '}
+                    <strong>PERSONAL</strong> del Panel Admin.
+                  </p>
+                </div>
+              ) : (
                 <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
-                  {managerClients.map((u) => {
-                    const adminClientShare = buildClientWhatsappShareData({
+                  {personalStaffList.map((u) => {
+                    const personalShare = buildPersonalWhatsappShareData({
                       ...u,
                       empresa: u.empresa || config.storeName,
                     });
@@ -5434,11 +5524,9 @@ export function AdminDashboardView({
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-semibold text-stone-900">{u.nombre}</span>
-                            {u.clientCode && (
-                              <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
-                                {u.clientCode}
-                              </span>
-                            )}
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700 uppercase">
+                              Personal
+                            </span>
                             <span
                               className={`font-medium ${
                                 u.activa ? 'text-emerald-800' : 'text-rose-700'
@@ -5450,7 +5538,7 @@ export function AdminDashboardView({
                           <p className="text-stone-500 font-mono-num truncate">
                             {u.empresa ? `${u.empresa} · ` : ''}
                             {u.whatsappNumber ? `${u.whatsappNumber} · ` : ''}
-                            {u.ruc ? `RUC ${u.ruc} · ` : ''}
+                            {u.ruc ? `${u.ruc} · ` : ''}
                             {u.email || ''}
                           </p>
                           {(u.username || u.accessPin) && (
@@ -5493,13 +5581,13 @@ export function AdminDashboardView({
                                     type="button"
                                     onClick={() =>
                                       handleCopyText(
-                                        `admin-cli-creds-${u.id}`,
-                                        adminClientShare.message
+                                        `admin-per-creds-${u.id}`,
+                                        personalShare.message
                                       )
                                     }
                                     className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline"
                                   >
-                                    {copiedKey === `admin-cli-creds-${u.id}` ? (
+                                    {copiedKey === `admin-per-creds-${u.id}` ? (
                                       <>
                                         <Check className="w-3 h-3" />
                                         Copiado
@@ -5518,7 +5606,7 @@ export function AdminDashboardView({
                         </div>
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <a
-                            href={adminClientShare.whatsappUrl}
+                            href={personalShare.whatsappUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"

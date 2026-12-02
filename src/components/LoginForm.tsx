@@ -67,15 +67,15 @@ const ROLE_META: Record<
     pinLabel: 'PIN / Clave de Gerente',
     submitLabel: 'Ingresar como Gerente',
   },
-  cliente: {
-    tabLabel: 'CLIENTES',
-    badge: 'Ver mis pedidos',
+  personal: {
+    tabLabel: 'PERSONAL',
+    badge: 'Personal / Pedidos y Caja',
     googleText:
-      'Inicia sesión con tu correo Google habilitado como Cliente para verificar tus pedidos realizados.',
-    userLabel: 'Usuario de Cliente',
-    userPlaceholder: 'ej. carlos.cliente',
-    pinLabel: 'Contraseña / PIN de Cliente',
-    submitLabel: 'Ingresar como Cliente',
+      'Inicia sesión con tu correo Google habilitado como Personal autorizado para gestionar pedidos, caja y WhatsApp.',
+    userLabel: 'Usuario de Personal',
+    userPlaceholder: 'ej. juan.caja',
+    pinLabel: 'Contraseña / PIN de Personal',
+    submitLabel: 'Ingresar como Personal',
   },
   admin: {
     tabLabel: 'ADMINISTRADOR',
@@ -90,8 +90,7 @@ const ROLE_META: Record<
 };
 
 export function LoginForm({
-  sessionPersistence = 'local',
-  onSessionPersistenceChange,
+  sessionPersistence = 'session',
   onGoogleAuthenticated,
   onPinAuthenticated,
   onLogout,
@@ -104,8 +103,6 @@ export function LoginForm({
   defaultWhatsappNumber = '+595975635770',
 }: LoginFormProps) {
   const [loginTabRole, setLoginTabRole] = useState<StaffTabRole>('gerente');
-  const [localPersistence, setLocalPersistence] =
-    useState<SessionPersistenceMode>(sessionPersistence);
   const [ipStatus, setIpStatus] = useState<IpCheckStatus | null>(null);
   const [loadingIpStatus, setLoadingIpStatus] = useState(false);
 
@@ -121,16 +118,8 @@ export function LoginForm({
     detail: string | null;
   } | null>(null);
 
-  useEffect(() => {
-    setLocalPersistence(sessionPersistence);
-  }, [sessionPersistence]);
-
-  const activePersistence = onSessionPersistenceChange ? sessionPersistence : localPersistence;
-
-  const handleSelectPersistence = (mode: SessionPersistenceMode) => {
-    setLocalPersistence(mode);
-    onSessionPersistenceChange?.(mode);
-  };
+  const activePersistence: SessionPersistenceMode =
+    sessionPersistence === 'session' ? 'session' : 'session';
 
   const refreshIpStatus = useCallback(async () => {
     setLoadingIpStatus(true);
@@ -157,6 +146,11 @@ export function LoginForm({
     setLocalDenied(null);
     setSubmittingGoogle(true);
     try {
+      try {
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+      } catch {
+        // Ignore storage errors
+      }
       await setAuthPersistenceMode(activePersistence);
       const cred = await signInWithPopup(auth, googleProvider);
       const fbUser = cred.user;
@@ -198,18 +192,25 @@ export function LoginForm({
       }
 
       const resolvedRole = resolution.roleInfo.role;
+      if (resolvedRole === 'cliente') {
+        await signOut(auth).catch(() => {});
+        setAuthError(
+          'Esta cuenta corresponde a un Cliente. Por favor ingresa desde el Panel Cliente externo con tu usuario y contraseña.'
+        );
+        return;
+      }
+
       const tabMatches =
         resolvedRole === 'super_admin' ||
         (loginTabRole === 'gerente' && resolvedRole === 'manager') ||
-        (loginTabRole === 'cliente' &&
-          (resolvedRole === 'cliente' || resolvedRole === 'personal'));
+        (loginTabRole === 'personal' && resolvedRole === 'personal');
 
       if (!tabMatches) {
         const expectedTabLabel =
           resolvedRole === 'manager'
             ? 'GERENTES'
-            : resolvedRole === 'cliente' || resolvedRole === 'personal'
-              ? 'CLIENTES'
+            : resolvedRole === 'personal'
+              ? 'PERSONAL'
               : 'ADMINISTRADOR';
         await signOut(auth).catch(() => {});
         setAuthError(
@@ -307,20 +308,23 @@ export function LoginForm({
         return;
       }
 
+      try {
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+      } catch {
+        // Ignore storage errors
+      }
       await setAuthPersistenceMode(activePersistence);
       if (data.firebaseCustomToken) {
         await signInWithServerCustomToken(data.firebaseCustomToken).catch(() => false);
       }
 
       const resolvedRole: AdminRoleInfo['role'] =
-        data.role === 'personal'
-          ? 'cliente'
-          : data.role ||
-            (loginTabRole === 'admin'
-              ? 'super_admin'
-              : loginTabRole === 'cliente'
-                ? 'cliente'
-                : 'manager');
+        data.role ||
+        (loginTabRole === 'admin'
+          ? 'super_admin'
+          : loginTabRole === 'personal'
+            ? 'personal'
+            : 'manager');
 
       const meta: AdminRoleInfo = {
         role: resolvedRole,
@@ -431,7 +435,7 @@ export function LoginForm({
             aria-label="Seleccionar rol de acceso"
             className="grid grid-cols-3 gap-1.5 p-1 bg-stone-100 rounded-xl"
           >
-            {(['gerente', 'cliente', 'admin'] as StaffTabRole[]).map((tabKey) => {
+            {(['gerente', 'personal', 'admin'] as StaffTabRole[]).map((tabKey) => {
               const selected = loginTabRole === tabKey;
               return (
                 <button
@@ -519,46 +523,6 @@ export function LoginForm({
             {displayedError}
           </p>
         )}
-
-        {/* Session Persistence Visual Selector (applies to Google Auth & PIN) */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] font-medium text-stone-600">
-            <span>Persistencia de sesión</span>
-            <span className="font-mono-num text-stone-400">
-              {activePersistence === 'local' ? 'localStorage' : 'sessionStorage'}
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => handleSelectPersistence('local')}
-              className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors text-left ${
-                activePersistence === 'local'
-                  ? 'bg-emerald-50 border-emerald-800 text-emerald-900'
-                  : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
-              }`}
-            >
-              <span className="block">Mantener activa</span>
-              <span className="block text-[10px] font-normal opacity-80">
-                Recordar en este equipo
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectPersistence('session')}
-              className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors text-left ${
-                activePersistence === 'session'
-                  ? 'bg-emerald-50 border-emerald-800 text-emerald-900'
-                  : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
-              }`}
-            >
-              <span className="block">Cerrar al salir</span>
-              <span className="block text-[10px] font-normal opacity-80">
-                Solo esta pestaña
-              </span>
-            </button>
-          </div>
-        </div>
 
         {/* Option A: Google Auth */}
         <div className="rounded-xl border border-stone-200 bg-stone-50/60 p-4 space-y-3">

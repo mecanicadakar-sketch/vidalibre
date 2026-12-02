@@ -583,8 +583,7 @@ export async function verifyAnySessionCaller(authHeader) {
 
   const pinSession = verifySessionToken(token);
   if (pinSession) {
-    const normalizedRole =
-      pinSession.role === 'personal' ? 'cliente' : pinSession.role || 'cliente';
+    const normalizedRole = pinSession.role || 'cliente';
     return {
       kind: 'session_token',
       role: normalizedRole,
@@ -650,7 +649,9 @@ export async function verifyAnySessionCaller(authHeader) {
         ? 'super_admin'
         : rawRole === 'gerente'
           ? 'manager'
-          : 'cliente';
+          : rawRole === 'personal'
+            ? 'personal'
+            : 'cliente';
     return {
       kind: 'firebase',
       role: resolvedRole,

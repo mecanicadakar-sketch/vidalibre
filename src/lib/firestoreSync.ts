@@ -1345,7 +1345,7 @@ export async function syncPinAccessRecord(params: {
   const cleanUser = params.username.trim().replace(/^@+/, '').toLowerCase().slice(0, 40);
   if (!/^[a-z0-9._-]{3,40}$/.test(cleanUser) || !params.pin || params.pin.length < 4) return null;
 
-  const normalizedRole = params.role === 'personal' ? 'cliente' : params.role;
+  const normalizedRole = params.role;
   const credHash = await computePinAccessHash(normalizedRole, cleanUser, params.pin);
   const docRef = doc(db, 'pinAccess', credHash);
   const payload: Record<string, unknown> = {
@@ -1394,13 +1394,17 @@ export async function syncUsuarioAndLicencia(params: {
   const cleanEmail = params.email?.trim().toLowerCase().slice(0, 254) || '';
   const cleanUsername = params.username?.trim().replace(/^@+/, '').toLowerCase().slice(0, 40) || '';
   const cleanPin = params.accessPin?.trim().slice(0, 64) || '';
-  const normalizedRole: StaffTabRole =
-    params.role === 'personal' ? 'cliente' : (params.role as StaffTabRole);
+  const normalizedRole: LegacyStaffRole = params.role as LegacyStaffRole;
   const resolvedManagerUid =
-    params.managerUid || (normalizedRole === 'cliente' ? auth.currentUser?.uid : undefined);
+    params.managerUid ||
+    (normalizedRole === 'cliente' || normalizedRole === 'personal'
+      ? auth.currentUser?.uid
+      : undefined);
   const resolvedManagerOwnerEmail = (
     params.managerOwnerEmail ||
-    (normalizedRole === 'cliente' ? auth.currentUser?.email || undefined : undefined)
+    (normalizedRole === 'cliente' || normalizedRole === 'personal'
+      ? auth.currentUser?.email || undefined
+      : undefined)
   )
     ?.trim()
     .toLowerCase()
@@ -1494,18 +1498,20 @@ export async function deleteUsuarioAndLicencia(
     }
   }
   if (pinCredentials?.username && pinCredentials?.accessPin && pinCredentials.accessPin.length >= 4) {
-    const rawRole = pinCredentials.role === 'gerente' ? 'gerente' : 'cliente';
+    const rawRole =
+      pinCredentials.role === 'gerente'
+        ? 'gerente'
+        : pinCredentials.role === 'personal'
+          ? 'personal'
+          : 'cliente';
     const hashesToDelete = [
       await computePinAccessHash(rawRole, pinCredentials.username, pinCredentials.accessPin),
     ];
-    if (rawRole === 'cliente') {
-      hashesToDelete.push(
-        await computePinAccessHash('personal', pinCredentials.username, pinCredentials.accessPin)
-      );
-    }
     for (const credHash of hashesToDelete) {
       await deleteDoc(doc(db, 'pinAccess', credHash)).catch(() => {});
-      await deleteDoc(doc(db, 'clientPortalSnapshots', credHash)).catch(() => {});
+      if (rawRole === 'cliente') {
+        await deleteDoc(doc(db, 'clientPortalSnapshots', credHash)).catch(() => {});
+      }
     }
   }
 }
@@ -1515,7 +1521,7 @@ function mapUsuarioDoc(docSnap: QueryDocumentSnapshot): UsuarioSistemaRecord {
   const rawRole = String(d.role || 'cliente');
   return {
     id: String(d.id || docSnap.id),
-    role: rawRole === 'personal' ? 'cliente' : (rawRole as StaffTabRole),
+    role: rawRole as LegacyStaffRole,
     username: typeof d.username === 'string' ? d.username : undefined,
     accessPin: typeof d.accessPin === 'string' ? d.accessPin : undefined,
     email: typeof d.email === 'string' ? d.email : undefined,
@@ -1697,7 +1703,7 @@ export async function syncClientPortalSnapshotsForClients(params: {
 }): Promise<void> {
   if (!hasVerifiedSession()) return;
   for (const client of params.clients) {
-    if (client.role !== 'cliente' && (client.role as string) !== 'personal') continue;
+    if (client.role !== 'cliente') continue;
     await syncClientPortalSnapshotForClient({
       client,
       orders: params.orders,
@@ -1802,7 +1808,7 @@ export async function loadClientPortalOrdersFromFirestore(params: {
 
 export interface GoogleLicenseCheckResult {
   authorized: boolean;
-  role?: 'super_admin' | 'manager' | 'cliente';
+  role?: 'super_admin' | 'manager' | 'personal' | 'cliente';
   nombre?: string;
   empresa?: string;
   managerId?: string;
@@ -1833,9 +1839,11 @@ export async function verifyGoogleLicenseInFirestore(
         role:
           licRole === 'admin'
             ? 'super_admin'
-            : licRole === 'cliente' || licRole === 'personal'
-              ? 'cliente'
-              : 'manager',
+            : licRole === 'personal'
+              ? 'personal'
+              : licRole === 'cliente'
+                ? 'cliente'
+                : 'manager',
         nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
         empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
         managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
@@ -1857,9 +1865,11 @@ export async function verifyGoogleLicenseInFirestore(
         role:
           uRole === 'admin'
             ? 'super_admin'
-            : uRole === 'cliente' || uRole === 'personal'
-              ? 'cliente'
-              : 'manager',
+            : uRole === 'personal'
+              ? 'personal'
+              : uRole === 'cliente'
+                ? 'cliente'
+                : 'manager',
         nombre: typeof d.nombre === 'string' ? d.nombre : undefined,
         empresa: typeof d.empresa === 'string' ? d.empresa : undefined,
         managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
@@ -1992,7 +2002,10 @@ export async function resolveFirestoreRoleForUser(
       deniedDetail: null,
     };
   }
-  if (licenseCheck.authorized && licenseCheck.role === 'cliente') {
+  if (
+    licenseCheck.authorized &&
+    (licenseCheck.role === 'cliente' || licenseCheck.role === 'personal')
+  ) {
     let clientManager: Manager | null = null;
     if (licenseCheck.managerId) {
       try {
@@ -2023,10 +2036,14 @@ export async function resolveFirestoreRoleForUser(
     }
     return {
       roleInfo: {
-        role: 'cliente',
+        role: licenseCheck.role,
         email: fbUser.email || emailLower,
         manager: clientManager,
-        staffName: licenseCheck.nombre || fbUser.displayName || 'Cliente autorizado',
+        managerId: licenseCheck.managerId || clientManager?.id,
+        staffName:
+          licenseCheck.nombre ||
+          fbUser.displayName ||
+          (licenseCheck.role === 'personal' ? 'Personal autorizado' : 'Cliente autorizado'),
         staffEmpresa:
           licenseCheck.empresa || clientManager?.companyName || fallbackStoreName,
         clientCode: licenseCheck.clientCode,

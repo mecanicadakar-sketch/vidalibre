@@ -29,7 +29,11 @@ export default async function handler(req, res) {
 
     const body = await readJsonBody(req);
     const requestedRole =
-      body.role === 'cliente' || body.role === 'personal' ? 'cliente' : 'gerente';
+      body.role === 'cliente'
+        ? 'cliente'
+        : body.role === 'personal'
+          ? 'personal'
+          : 'gerente';
     const username = String(body.username || '').trim().replace(/^@+/, '').toLowerCase();
     const pin = String(body.pin || '').trim();
 
@@ -42,9 +46,7 @@ export default async function handler(req, res) {
     }
 
     const primaryCredHash = computePinAccessId(requestedRole, username, pin);
-    const legacyCredHash =
-      requestedRole === 'cliente' ? computePinAccessId('personal', username, pin) : null;
-    let resolvedCredHash = primaryCredHash;
+    const resolvedCredHash = primaryCredHash;
     let matched = null;
 
     // 1. Try Firebase Admin SDK (if service account env vars are configured in Vercel)
@@ -54,12 +56,6 @@ export default async function handler(req, res) {
         const pinSnap = await adminFull.db.collection('pinAccess').doc(primaryCredHash).get();
         if (pinSnap.exists) {
           matched = pinSnap.data();
-        } else if (legacyCredHash) {
-          const legacySnap = await adminFull.db.collection('pinAccess').doc(legacyCredHash).get();
-          if (legacySnap.exists) {
-            matched = legacySnap.data();
-            resolvedCredHash = legacyCredHash;
-          }
         }
 
         if (!matched && requestedRole === 'gerente') {
@@ -85,7 +81,7 @@ export default async function handler(req, res) {
               };
             }
           }
-        } else if (!matched && requestedRole === 'cliente') {
+        } else if (!matched && (requestedRole === 'cliente' || requestedRole === 'personal')) {
           const userQuery = await adminFull.db
             .collection('usuarios')
             .where('username', '==', username)
@@ -94,12 +90,12 @@ export default async function handler(req, res) {
           for (const docSnap of userQuery.docs) {
             const u = docSnap.data();
             if (
-              (u?.role === 'cliente' || u?.role === 'personal') &&
+              u?.role === requestedRole &&
               u?.accessPin &&
               String(u.accessPin) === pin
             ) {
               matched = {
-                role: 'cliente',
+                role: requestedRole,
                 username,
                 managerId: u.managerId || null,
                 nombre: u.nombre,
@@ -122,21 +118,21 @@ export default async function handler(req, res) {
     // 2. Zero-config Starter Tier fallback via keyed single-doc Firestore REST lookup
     if (!matched) {
       matched = await firestoreRestGetDoc(`pinAccess/${primaryCredHash}`);
-      if (!matched && legacyCredHash) {
-        matched = await firestoreRestGetDoc(`pinAccess/${legacyCredHash}`);
-        if (matched) {
-          resolvedCredHash = legacyCredHash;
-        }
-      }
     }
 
     if (!matched) {
       const nextStatus = await recordFailedIpAttempt(ip);
       const remaining = Math.max(0, nextStatus.maxIntentos - nextStatus.intentos);
+      const roleLabel =
+        requestedRole === 'cliente'
+          ? 'Cliente'
+          : requestedRole === 'personal'
+            ? 'Personal'
+            : 'Gerente';
       return sendJson(res, nextStatus.bloqueado ? 423 : 401, {
         error: nextStatus.bloqueado
           ? `IP ${ip} bloqueada por 15 minutos tras 3 intentos fallidos. Solo el Administrador puede desbloquearla desde su panel.`
-          : `Usuario o PIN incorrectos para ${requestedRole === 'cliente' ? 'Cliente' : 'Gerente'}. Te quedan ${remaining} intento(s).`,
+          : `Usuario o PIN incorrectos para ${roleLabel}. Te quedan ${remaining} intento(s).`,
         ...nextStatus,
       });
     }
@@ -182,7 +178,12 @@ export default async function handler(req, res) {
       }
     }
 
-    const mappedRole = requestedRole === 'cliente' ? 'cliente' : 'manager';
+    const mappedRole =
+      requestedRole === 'cliente'
+        ? 'cliente'
+        : requestedRole === 'personal'
+          ? 'personal'
+          : 'manager';
     const token = signSessionToken({
       role: mappedRole,
       staffRole: requestedRole,

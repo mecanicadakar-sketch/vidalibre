@@ -144,13 +144,14 @@ interface ToastAlert {
 
 function readStoredClientSessionMeta(): AdminRoleInfo | null {
   try {
-    const raw =
-      window.sessionStorage.getItem('vidalibre_staff_session_meta') ||
-      window.localStorage.getItem('vidalibre_staff_session_meta');
+    if (window.sessionStorage.getItem('vidalibre_tab_session_ok') !== '1') {
+      return null;
+    }
+    const raw = window.sessionStorage.getItem('vidalibre_staff_session_meta');
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AdminRoleInfo;
-    if (parsed && (parsed.role === 'cliente' || parsed.role === 'personal')) {
-      return { ...parsed, role: 'cliente' };
+    if (parsed && parsed.role === 'cliente') {
+      return parsed;
     }
   } catch {
     // Ignore storage errors
@@ -242,22 +243,18 @@ export default function App() {
   // Auth & Admin Live State
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [sessionPersistence, setSessionPersistence] = useState<SessionPersistenceMode>(() => {
-    try {
-      return window.localStorage.getItem('vidalibre_session_persistence') === 'session'
-        ? 'session'
-        : 'local';
-    } catch {
-      return 'local';
-    }
-  });
+  const sessionPersistence: SessionPersistenceMode = 'session';
   const [managerToken, setManagerTokenState] = useState<string | null>(() => {
     try {
-      return (
-        window.sessionStorage.getItem('vidalibre_staff_token') ||
-        window.localStorage.getItem('vidalibre_staff_token') ||
-        null
-      );
+      window.localStorage.removeItem('vidalibre_staff_token');
+      window.localStorage.removeItem('vidalibre_staff_session_meta');
+      window.localStorage.removeItem('vidalibre_session_persistence');
+      if (window.sessionStorage.getItem('vidalibre_tab_session_ok') !== '1') {
+        window.sessionStorage.removeItem('vidalibre_staff_token');
+        window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+        return null;
+      }
+      return window.sessionStorage.getItem('vidalibre_staff_token') || null;
     } catch {
       return null;
     }
@@ -267,51 +264,27 @@ export default function App() {
   );
 
   const setManagerToken = useCallback(
-    (nextToken: string | null, modeOverride?: SessionPersistenceMode) => {
-      const mode = modeOverride || sessionPersistence;
+    (nextToken: string | null, _modeOverride?: SessionPersistenceMode) => {
       setManagerTokenState(nextToken);
       try {
         window.localStorage.removeItem('vidalibre_staff_token');
+        window.localStorage.removeItem('vidalibre_staff_session_meta');
+        window.localStorage.removeItem('vidalibre_session_persistence');
         window.sessionStorage.removeItem('vidalibre_staff_token');
         if (!nextToken) {
-          window.localStorage.removeItem('vidalibre_staff_session_meta');
           window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+          window.sessionStorage.removeItem('vidalibre_tab_session_ok');
           setClientSessionMeta(null);
           return;
         }
-        if (mode === 'local') {
-          window.localStorage.setItem('vidalibre_staff_token', nextToken);
-        } else {
-          window.sessionStorage.setItem('vidalibre_staff_token', nextToken);
-        }
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+        window.sessionStorage.setItem('vidalibre_staff_token', nextToken);
         setClientSessionMeta(readStoredClientSessionMeta());
       } catch {
         // Ignore storage errors
       }
     },
-    [sessionPersistence]
-  );
-
-  const handleSessionPersistenceChange = useCallback(
-    (mode: SessionPersistenceMode) => {
-      setSessionPersistence(mode);
-      try {
-        window.localStorage.setItem('vidalibre_session_persistence', mode);
-        if (managerToken) {
-          window.localStorage.removeItem('vidalibre_staff_token');
-          window.sessionStorage.removeItem('vidalibre_staff_token');
-          if (mode === 'local') {
-            window.localStorage.setItem('vidalibre_staff_token', managerToken);
-          } else {
-            window.sessionStorage.setItem('vidalibre_staff_token', managerToken);
-          }
-        }
-      } catch {
-        // Ignore storage errors
-      }
-      void setAuthPersistenceMode(mode).catch(() => {});
-    },
-    [managerToken]
+    []
   );
 
   const [staffManager, setStaffManager] = useState<Manager | null>(null);
@@ -350,16 +323,13 @@ export default function App() {
   }, []);
 
   const handleClientAuthenticated = useCallback(
-    (token: string, meta: AdminRoleInfo, persistence: SessionPersistenceMode) => {
+    (token: string, meta: AdminRoleInfo, _persistence: SessionPersistenceMode) => {
       try {
         window.localStorage.removeItem('vidalibre_staff_session_meta');
-        window.sessionStorage.removeItem('vidalibre_staff_session_meta');
-        const raw = JSON.stringify(meta);
-        if (persistence === 'local') {
-          window.localStorage.setItem('vidalibre_staff_session_meta', raw);
-        } else {
-          window.sessionStorage.setItem('vidalibre_staff_session_meta', raw);
-        }
+        window.localStorage.removeItem('vidalibre_staff_token');
+        window.localStorage.removeItem('vidalibre_session_persistence');
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+        window.sessionStorage.setItem('vidalibre_staff_session_meta', JSON.stringify(meta));
       } catch {
         // Ignore storage errors
       }
@@ -367,7 +337,7 @@ export default function App() {
       if (meta.manager) {
         setStaffManager(meta.manager);
       }
-      setManagerToken(token, persistence);
+      setManagerToken(token, 'session');
       pushToast(
         `Bienvenido, ${meta.staffName || 'Cliente'}`,
         meta.staffEmpresa ? `Portal de ${meta.staffEmpresa}` : 'Acceso de cliente iniciado.'
@@ -377,6 +347,16 @@ export default function App() {
   );
 
   const handleClientLogout = useCallback(async () => {
+    try {
+      window.sessionStorage.removeItem('vidalibre_tab_session_ok');
+      window.sessionStorage.removeItem('vidalibre_staff_token');
+      window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+      window.localStorage.removeItem('vidalibre_staff_token');
+      window.localStorage.removeItem('vidalibre_staff_session_meta');
+      window.localStorage.removeItem('vidalibre_session_persistence');
+    } catch {
+      // Ignore storage errors
+    }
     setClientSessionMeta(null);
     setStaffManager(null);
     setManagerToken(null);
@@ -552,11 +532,25 @@ export default function App() {
       }
     }, 3500);
 
+    void setAuthPersistenceMode('session').catch(() => {});
+
     const unsub = onAuthStateChanged(
       auth,
       (firebaseUser) => {
         authSettled = true;
         window.clearTimeout(authFallbackTimer);
+        let tabSessionOk = false;
+        try {
+          tabSessionOk = window.sessionStorage.getItem('vidalibre_tab_session_ok') === '1';
+        } catch {
+          tabSessionOk = false;
+        }
+        if (firebaseUser && !tabSessionOk) {
+          void signOut(auth).catch(() => {});
+          setUser(null);
+          setAuthReady(true);
+          return;
+        }
         setUser(firebaseUser);
         setAuthReady(true);
         if (firebaseUser) {
@@ -1218,7 +1212,6 @@ export default function App() {
             managerToken={managerToken}
             onManagerTokenChange={setManagerToken}
             sessionPersistence={sessionPersistence}
-            onSessionPersistenceChange={handleSessionPersistenceChange}
             products={products}
             config={config}
             managers={adminManagers}

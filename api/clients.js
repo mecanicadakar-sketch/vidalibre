@@ -179,13 +179,14 @@ export default async function handler(req, res) {
         const clients = snap.docs
           .map((d) => {
             const data = d.data();
+            const rawRole = String(data.role || 'cliente');
             return {
               id: String(data.id || d.id),
-              role: data.role === 'personal' ? 'cliente' : String(data.role || 'cliente'),
+              role: rawRole === 'personal' ? 'personal' : rawRole === 'gerente' ? 'gerente' : 'cliente',
               username: data.username || undefined,
               accessPin: data.accessPin || undefined,
               email: data.email || undefined,
-              nombre: String(data.nombre || 'Cliente'),
+              nombre: String(data.nombre || (rawRole === 'personal' ? 'Personal' : 'Cliente')),
               empresa: data.empresa || undefined,
               whatsappNumber: data.whatsappNumber || undefined,
               ruc: data.ruc || undefined,
@@ -201,8 +202,9 @@ export default async function handler(req, res) {
           })
           .filter((u) => {
             if (u.role !== 'cliente' && u.role !== 'personal') return false;
-            if (caller.role === 'manager' && caller.managerId) {
-              return u.managerId === caller.managerId;
+            if (caller.role === 'manager') {
+              if (u.role !== 'cliente') return false;
+              if (caller.managerId) return u.managerId === caller.managerId;
             }
             return true;
           })
@@ -227,10 +229,11 @@ export default async function handler(req, res) {
       }
 
       const body = await readJsonBody(req);
-      const clientId = String(body.id || `cli_${crypto.randomUUID().slice(0, 8)}`).replace(
-        /[^a-zA-Z0-9_-]/g,
-        '_'
-      );
+      const targetRole =
+        caller.role === 'super_admin' && body.role === 'personal' ? 'personal' : 'cliente';
+      const clientId = String(
+        body.id || `${targetRole === 'personal' ? 'per' : 'cli'}_${crypto.randomUUID().slice(0, 8)}`
+      ).replace(/[^a-zA-Z0-9_-]/g, '_');
       const nombre = String(body.nombre || '').trim().slice(0, 120);
       const username = String(body.username || '').trim().replace(/^@+/, '').toLowerCase().slice(0, 40);
       const pin = String(body.pin || body.accessPin || '').trim().slice(0, 64);
@@ -287,7 +290,7 @@ export default async function handler(req, res) {
 
       const usuarioDoc = {
         id: clientId,
-        role: 'cliente',
+        role: targetRole,
         ...(username ? { username } : {}),
         ...(effectivePin ? { accessPin: effectivePin } : {}),
         ...(email ? { email } : {}),
@@ -311,7 +314,7 @@ export default async function handler(req, res) {
         await adminFull.db.collection('licencias').doc(emailHash).set({
           id: emailHash,
           email,
-          role: 'cliente',
+          role: targetRole,
           activa,
           nombre,
           ...(managerCompany ? { empresa: managerCompany } : {}),
@@ -325,10 +328,10 @@ export default async function handler(req, res) {
       }
 
       if (username && effectivePin.length >= 4) {
-        const credHash = computePinAccessId('cliente', username, effectivePin);
+        const credHash = computePinAccessId(targetRole, username, effectivePin);
         await adminFull.db.collection('pinAccess').doc(credHash).set({
           id: credHash,
-          role: 'cliente',
+          role: targetRole,
           username,
           nombre,
           ...(managerCompany ? { empresa: managerCompany } : {}),
@@ -341,24 +344,26 @@ export default async function handler(req, res) {
           updatedAt: now,
         });
 
-        await adminFull.db
-          .collection('clientPortalSnapshots')
-          .doc(credHash)
-          .set(
-            {
-              id: credHash,
-              ...(targetManagerId ? { managerId: targetManagerId } : {}),
-              ...(caller.uid ? { managerUid: caller.uid } : {}),
-              ...(caller.email && caller.email.includes('@')
-                ? { managerOwnerEmail: caller.email.toLowerCase() }
-                : {}),
-              clientName: nombre,
-              ...(clientCode ? { clientCode } : {}),
-              orders: [],
-              updatedAt: now,
-            },
-            { merge: true }
-          );
+        if (targetRole === 'cliente') {
+          await adminFull.db
+            .collection('clientPortalSnapshots')
+            .doc(credHash)
+            .set(
+              {
+                id: credHash,
+                ...(targetManagerId ? { managerId: targetManagerId } : {}),
+                ...(caller.uid ? { managerUid: caller.uid } : {}),
+                ...(caller.email && caller.email.includes('@')
+                  ? { managerOwnerEmail: caller.email.toLowerCase() }
+                  : {}),
+                clientName: nombre,
+                ...(clientCode ? { clientCode } : {}),
+                orders: [],
+                updatedAt: now,
+              },
+              { merge: true }
+            );
+        }
       }
 
       return sendJson(res, 200, {
@@ -397,13 +402,16 @@ export default async function handler(req, res) {
             .catch(() => {});
         }
         if (d?.username && d?.accessPin) {
-          const credHash = computePinAccessId('cliente', String(d.username), String(d.accessPin));
+          const deleteRole = d?.role === 'personal' ? 'personal' : 'cliente';
+          const credHash = computePinAccessId(deleteRole, String(d.username), String(d.accessPin));
           await adminFull.db.collection('pinAccess').doc(credHash).delete().catch(() => {});
-          await adminFull.db
-            .collection('clientPortalSnapshots')
-            .doc(credHash)
-            .delete()
-            .catch(() => {});
+          if (deleteRole === 'cliente') {
+            await adminFull.db
+              .collection('clientPortalSnapshots')
+              .doc(credHash)
+              .delete()
+              .catch(() => {});
+          }
         }
         await adminFull.db.collection('usuarios').doc(clientId).delete();
       }

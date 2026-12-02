@@ -27,6 +27,7 @@ import {
   googleProvider,
   handleFirestoreError,
   OperationType,
+  setAuthPersistenceMode,
 } from '../lib/firebase.ts';
 import { formatDateTime } from '../lib/format.ts';
 import { enablePushNotifications } from '../lib/realtime.ts';
@@ -186,6 +187,12 @@ export function ProfilePreferencesView({
   async function handleGoogleLogin() {
     setAuthError(null);
     try {
+      try {
+        window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
+      } catch {
+        // Ignore storage errors
+      }
+      await setAuthPersistenceMode('session').catch(() => {});
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
       setAuthError(
@@ -461,7 +468,19 @@ export function ProfilePreferencesView({
 
           <button
             type="button"
-            onClick={() => void signOut(auth)}
+            onClick={() => {
+              try {
+                window.sessionStorage.removeItem('vidalibre_tab_session_ok');
+                window.sessionStorage.removeItem('vidalibre_staff_token');
+                window.sessionStorage.removeItem('vidalibre_staff_session_meta');
+                window.localStorage.removeItem('vidalibre_staff_token');
+                window.localStorage.removeItem('vidalibre_staff_session_meta');
+                window.localStorage.removeItem('vidalibre_session_persistence');
+              } catch {
+                // Ignore storage errors
+              }
+              void signOut(auth);
+            }}
             className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-stone-600 bg-white border border-stone-200 rounded-xl hover:bg-stone-50"
           >
             <LogOut className="w-3.5 h-3.5" />

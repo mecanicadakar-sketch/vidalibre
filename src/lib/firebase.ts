@@ -17,7 +17,9 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export async function setAuthPersistenceMode(mode: 'local' | 'session'): Promise<void> {
+void setPersistence(auth, browserSessionPersistence).catch(() => {});
+
+export async function setAuthPersistenceMode(mode: 'local' | 'session' = 'session'): Promise<void> {
   await setPersistence(
     auth,
     mode === 'local' ? browserLocalPersistence : browserSessionPersistence
