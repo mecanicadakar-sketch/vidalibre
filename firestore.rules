@@ -49,7 +49,11 @@ service cloud.firestore {
         && isValidId(managerId)
         && exists(/databases/$(database)/documents/managers/$(managerId))
         && (
-          get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+          (
+            'ownerEmail' in get(/databases/$(database)/documents/managers/$(managerId)).data
+            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail is string
+            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+          )
           || (
             'managerUid' in get(/databases/$(database)/documents/managers/$(managerId)).data
             && get(/databases/$(database)/documents/managers/$(managerId)).data.managerUid == request.auth.uid
@@ -434,10 +438,7 @@ service cloud.firestore {
         && incoming().id == managerId
         && incoming().updatedAt == request.time
         && (
-          isAdmin() || (
-            exists(/databases/$(database)/documents/managers/$(managerId))
-            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
-          )
+          isAdmin() || isManagerOf(managerId)
         );
       allow update: if isValidId(managerId)
         && isVerifiedEmail()
@@ -446,8 +447,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() || (
-            exists(/databases/$(database)/documents/managers/$(managerId))
-            && get(/databases/$(database)/documents/managers/$(managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+            isManagerOf(managerId)
             && incoming().active == existing().active
             && incoming().diff(existing()).affectedKeys().hasOnly(['managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
           )
@@ -487,9 +487,10 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (
         isAdmin() || (
           isVerifiedEmail()
-          && resource != null
           && (
-            ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            resource == null
+            || ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            || ('managerUid' in existing() && existing().managerUid == request.auth.uid)
             || ('managerId' in existing() && existing().managerId is string && isManagerOf(existing().managerId))
             || ('managerOwnerEmail' in existing() && existing().managerOwnerEmail is string && existing().managerOwnerEmail.lower() == request.auth.token.email.lower())
           )
@@ -548,9 +549,10 @@ service cloud.firestore {
       allow get: if isValidId(emailHash) && (
         isAdmin() || (
           isVerifiedEmail()
-          && resource != null
           && (
-            ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            resource == null
+            || ('email' in existing() && existing().email is string && existing().email.lower() == request.auth.token.email.lower())
+            || ('managerUid' in existing() && existing().managerUid == request.auth.uid)
             || ('managerId' in existing() && existing().managerId is string && isManagerOf(existing().managerId))
           )
         )

@@ -1387,6 +1387,7 @@ export async function syncUsuarioAndLicencia(params: {
   managerUid?: string;
   managerOwnerEmail?: string;
   activa: boolean;
+  isNew?: boolean;
 }): Promise<void> {
   if (!hasVerifiedSession()) return;
   const userId = sanitizeId(params.id);
@@ -1434,8 +1435,17 @@ export async function syncUsuarioAndLicencia(params: {
   }
 
   try {
-    const existingSnap = await getDoc(userRef);
-    if (existingSnap.exists()) {
+    let exists = false;
+    if (!params.isNew) {
+      try {
+        const existingSnap = await getDoc(userRef);
+        exists = existingSnap.exists();
+      } catch {
+        exists = false;
+      }
+    }
+
+    if (exists) {
       await updateDoc(userRef, userPayload);
     } else {
       await setDoc(userRef, {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { signOut, type User } from 'firebase/auth';
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   deleteDoc,
   doc,
@@ -64,6 +64,7 @@ import { apiFetch, apiUrl, getApiBaseUrl, resolveAssetUrl } from '../lib/api.ts'
 import {
   auth,
   db,
+  googleProvider,
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase.ts';
@@ -278,6 +279,12 @@ export function AdminDashboardView({
     null
   );
   const [savingStaffUser, setSavingStaffUser] = useState(false);
+  const [clientFormFeedback, setClientFormFeedback] = useState<{
+    type: 'error' | 'success';
+    text: string;
+    needsGoogleAuth?: boolean;
+  } | null>(null);
+  const [connectingGoogleForClient, setConnectingGoogleForClient] = useState(false);
 
   // Client Portal State (when logged in via CLIENTES tab)
   const [clientPortalOrders, setClientPortalOrders] = useState<ClientPortalOrderSummary[]>([]);
@@ -419,7 +426,7 @@ export function AdminDashboardView({
   }, [managerToken, user]);
 
   const loadClientsDirectory = useCallback(
-    async (currentRole: AdminRoleInfo) => {
+    async (currentRole: AdminRoleInfo, overrideUser?: User | null) => {
       if (currentRole.role === 'cliente' || currentRole.role === 'personal') {
         setStaffUsuarios([]);
         return;
@@ -428,7 +435,7 @@ export function AdminDashboardView({
       const byId = new Map<string, UsuarioSistemaRecord>();
 
       try {
-        const token = await getAuthBearerToken();
+        const token = overrideUser ? await overrideUser.getIdToken() : await getAuthBearerToken();
         if (token) {
           const res = await apiFetch('/api/clients', {
             headers: { Authorization: `Bearer ${token}` },
@@ -451,11 +458,19 @@ export function AdminDashboardView({
         // Fallback to Firestore client SDK below
       }
 
-      if (user && auth.currentUser?.emailVerified) {
+      const activeFbUser =
+        overrideUser ||
+        (user && auth.currentUser?.emailVerified
+          ? user
+          : auth.currentUser?.emailVerified
+            ? auth.currentUser
+            : null);
+
+      if (activeFbUser && activeFbUser.emailVerified) {
         const fsRows = await loadUsuariosFromFirestore({
           isSuperAdmin: isAdminRole,
-          managerUid: user.uid,
-          managerOwnerEmail: user.email || undefined,
+          managerUid: activeFbUser.uid,
+          managerOwnerEmail: activeFbUser.email || undefined,
         }).catch(() => [] as UsuarioSistemaRecord[]);
         for (const row of fsRows) {
           if (!row?.id) continue;
@@ -471,11 +486,15 @@ export function AdminDashboardView({
         }
       }
 
-      setStaffUsuarios(
-        Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      );
+      if (byId.size > 0) {
+        setStaffUsuarios(
+          Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        );
+      } else if (activeFbUser || !apiUnavailable) {
+        setStaffUsuarios([]);
+      }
     },
-    [getAuthBearerToken, user]
+    [getAuthBearerToken, user, apiUnavailable]
   );
 
   const loadClientPortalOrders = useCallback(
@@ -1136,6 +1155,7 @@ export function AdminDashboardView({
   function populateClientForm(client: UsuarioSistemaRecord | null, preserveShare = false) {
     if (!preserveShare) {
       setLastSavedClientShare(null);
+      setClientFormFeedback(null);
     }
     if (!client) {
       setEditingClientId(null);
@@ -1185,10 +1205,14 @@ export function AdminDashboardView({
     setClientCodeInput(`CLI-${suffix}`);
   }
 
-  async function handleSaveClientUser(e: React.FormEvent) {
-    e.preventDefault();
-    if (!isSuperAdmin && !isManager) return;
-    const targetRole: 'personal' | 'cliente' = isSuperAdmin ? 'personal' : 'cliente';
+  async function saveClientUserWithContext(
+    activeRole: AdminRoleInfo | null = roleInfo,
+    activeFbUser: User | null = user || auth.currentUser
+  ) {
+    const roleIsSuperAdmin = activeRole?.role === 'super_admin';
+    const roleIsManager = activeRole?.role === 'manager';
+    if (!roleIsSuperAdmin && !roleIsManager) return;
+    const targetRole: 'personal' | 'cliente' = roleIsSuperAdmin ? 'personal' : 'cliente';
     const roleLabel = targetRole === 'personal' ? 'personal' : 'cliente';
     const roleTitle = targetRole === 'personal' ? 'Personal' : 'Cliente';
 
@@ -1201,50 +1225,85 @@ export function AdminDashboardView({
     const cleanPin = staffPinInput.trim();
 
     if (cleanName.length < 2) {
-      setActionBanner(`Ingresa el nombre completo del ${roleLabel}.`);
+      const msg = `Ingresa el nombre completo del ${roleLabel}.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
       return;
     }
     if (!cleanEmail && !cleanUser) {
-      setActionBanner(
-        `Asigna un Usuario y Contraseña / PIN (o un correo Google) para el ${roleLabel}.`
-      );
+      const msg = `Asigna un Usuario y Contraseña / PIN (o un correo Google) para el ${roleLabel}.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
       return;
     }
     if (cleanUser && !/^[a-z0-9._-]{3,40}$/.test(cleanUser)) {
-      setActionBanner(
-        `El usuario del ${roleLabel} debe tener entre 3 y 40 caracteres (letras minúsculas, números, punto o guion).`
-      );
+      const msg = `El usuario del ${roleLabel} debe tener entre 3 y 40 caracteres (letras minúsculas, números, punto o guion).`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
       return;
     }
-    if (cleanUser && cleanPin.length < 4) {
-      setActionBanner(`La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`);
+    if (cleanUser && cleanPin.length < 4 && !editingClientId) {
+      const msg = `La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
       return;
     }
     if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setActionBanner(`El correo electrónico del ${roleLabel} no tiene un formato válido.`);
+      const msg = `El correo electrónico del ${roleLabel} no tiene un formato válido.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
       return;
     }
 
-    const targetManagerId = isManager
-      ? roleInfo?.manager?.id || undefined
+    const fallbackMgr = activeRole?.manager || (managers.length === 1 ? managers[0] : null);
+    const targetManagerId = roleIsManager
+      ? fallbackMgr?.id || undefined
       : clientManagerIdInput.trim() || undefined;
+    if (roleIsManager && !targetManagerId) {
+      const msg =
+        'No se encontró el identificador de tu empresa/gerencia. Recarga la página o vuelve a ingresar.';
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
+      return;
+    }
     const targetManager = targetManagerId
-      ? managers.find((m) => m.id === targetManagerId) || roleInfo?.manager || null
+      ? managers.find((m) => m.id === targetManagerId) || fallbackMgr || null
       : null;
-    const empresa = targetManager?.companyName || roleInfo?.manager?.companyName || config.storeName;
+    const empresa =
+      targetManager?.companyName ||
+      activeRole?.staffEmpresa ||
+      activeRole?.manager?.companyName ||
+      config.storeName;
 
     setSavingStaffUser(true);
     setActionBanner(null);
+    setClientFormFeedback(null);
     try {
       const idPrefix = targetRole === 'personal' ? 'per_' : 'cli_';
       const userId = editingClientId || `${idPrefix}${crypto.randomUUID().slice(0, 8)}`;
       const existingRecord = editingClientId
         ? staffUsuarios.find((u) => u.id === editingClientId)
         : undefined;
+      const effectivePin = cleanPin || existingRecord?.accessPin || '';
+      if (cleanUser && effectivePin.length < 4) {
+        const msg = `La contraseña o PIN del ${roleLabel} debe tener al menos 4 caracteres.`;
+        setActionBanner(msg);
+        setClientFormFeedback({ type: 'error', text: msg });
+        return;
+      }
+
+      const verifiedUser =
+        activeFbUser && activeFbUser.emailVerified
+          ? activeFbUser
+          : auth.currentUser && auth.currentUser.emailVerified
+            ? auth.currentUser
+            : null;
+      const canWriteFirestore = Boolean(verifiedUser);
+
       let savedViaApi = false;
       let serverRequiresGoogle = false;
 
-      const token = await getAuthBearerToken();
+      const token = verifiedUser ? await verifiedUser.getIdToken() : await getAuthBearerToken();
       if (!apiUnavailable && token) {
         try {
           const res = await apiFetch('/api/clients', {
@@ -1258,7 +1317,7 @@ export function AdminDashboardView({
               role: targetRole,
               nombre: cleanName,
               username: cleanUser || undefined,
-              pin: cleanPin || undefined,
+              pin: effectivePin || undefined,
               email: cleanEmail || undefined,
               whatsappNumber: cleanPhone || undefined,
               ruc: cleanRuc || undefined,
@@ -1279,8 +1338,15 @@ export function AdminDashboardView({
               savedViaApi = true;
             } else if (data.requiresGoogleSession) {
               serverRequiresGoogle = true;
-            } else if (!res.ok) {
-              setActionBanner(data.error || `No se pudo guardar el ${roleLabel}.`);
+            } else if (res.status === 400) {
+              const msg = data.error || `No se pudo guardar el ${roleLabel}.`;
+              setActionBanner(msg);
+              setClientFormFeedback({ type: 'error', text: msg });
+              return;
+            } else if (!canWriteFirestore) {
+              const msg = data.error || `No se pudo guardar el ${roleLabel}.`;
+              setActionBanner(msg);
+              setClientFormFeedback({ type: 'error', text: msg });
               return;
             }
           }
@@ -1289,17 +1355,20 @@ export function AdminDashboardView({
         }
       }
 
-      const canWriteFirestore = Boolean(user && auth.currentUser?.emailVerified);
       if (!savedViaApi && !canWriteFirestore) {
-        setActionBanner(
-          serverRequiresGoogle || isManager
-            ? 'Para crear clientes directamente en Firestore sin servidor Node, inicia sesión con tu correo Google autorizado en la solapa GERENTES.'
-            : `Inicia sesión con Google Admin para crear o editar ${roleLabel} en Firestore.`
-        );
+        const msg =
+          serverRequiresGoogle || roleIsManager
+            ? 'Iniciaste sesión solo con Usuario y PIN. Para guardar clientes en Firestore desde la web, conecta tu cuenta Google de Gerente aquí abajo (no perderás los datos cargados).'
+            : `Inicia sesión con Google Admin para crear o editar ${roleLabel} en Firestore.`;
+        setActionBanner(msg);
+        setClientFormFeedback({
+          type: 'error',
+          text: msg,
+          needsGoogleAuth: true,
+        });
         return;
       }
 
-      const effectivePin = cleanPin || existingRecord?.accessPin || '';
       const savedShareRecord: UsuarioSistemaRecord = {
         id: userId,
         role: targetRole,
@@ -1312,17 +1381,19 @@ export function AdminDashboardView({
         ruc: cleanRuc || undefined,
         clientCode: cleanCode || undefined,
         managerId: targetManagerId,
-        managerUid: isManager ? user?.uid : targetManager?.managerUid || user?.uid,
-        managerOwnerEmail: isManager
-          ? user?.email || undefined
-          : targetManager?.ownerEmail || user?.email || undefined,
+        managerUid: roleIsManager ? verifiedUser?.uid : targetManager?.managerUid || verifiedUser?.uid,
+        managerOwnerEmail: roleIsManager
+          ? verifiedUser?.email?.toLowerCase() || undefined
+          : targetManager?.ownerEmail?.toLowerCase() ||
+            verifiedUser?.email?.toLowerCase() ||
+            undefined,
         activa: existingRecord?.activa ?? true,
         licenciaActiva: existingRecord?.activa ?? true,
         createdAt: existingRecord?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
 
-      if (canWriteFirestore) {
+      if (canWriteFirestore && verifiedUser) {
         await syncUsuarioAndLicencia({
           id: userId,
           role: targetRole,
@@ -1335,15 +1406,14 @@ export function AdminDashboardView({
           ruc: cleanRuc || undefined,
           clientCode: cleanCode || undefined,
           managerId: targetManagerId,
-          managerUid:
-            isManager
-              ? user!.uid
-              : targetManager?.managerUid || existingRecord?.managerUid || user!.uid,
-          managerOwnerEmail:
-            isManager
-              ? user!.email || undefined
-              : targetManager?.ownerEmail || existingRecord?.managerOwnerEmail || user!.email || undefined,
+          managerUid: roleIsManager
+            ? verifiedUser.uid
+            : targetManager?.managerUid || existingRecord?.managerUid || verifiedUser.uid,
+          managerOwnerEmail: roleIsManager
+            ? verifiedUser.email || undefined
+            : targetManager?.ownerEmail || existingRecord?.managerOwnerEmail || verifiedUser.email || undefined,
           activa: existingRecord?.activa ?? true,
+          isNew: !editingClientId,
         });
 
         if (cleanUser && effectivePin.length >= 4) {
@@ -1372,25 +1442,100 @@ export function AdminDashboardView({
         }
       }
 
-      if (roleInfo) {
-        await loadClientsDirectory(roleInfo);
+      setStaffUsuarios((prev) => {
+        const others = prev.filter((item) => item.id !== savedShareRecord.id);
+        return [savedShareRecord, ...others];
+      });
+      if (activeRole) {
+        await loadClientsDirectory(activeRole, verifiedUser).catch(() => {});
+        setStaffUsuarios((prev) => {
+          if (prev.some((item) => item.id === savedShareRecord.id)) return prev;
+          return [savedShareRecord, ...prev];
+        });
       }
       setLastSavedClientShare(savedShareRecord);
       populateClientForm(null, true);
-      setActionBanner(
+      const okMsg =
         targetRole === 'personal'
           ? `Personal "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}. Ya puede ingresar en la solapa PERSONAL del Panel Admin.`
-          : `${roleTitle} "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}${cleanCode ? ` · ${cleanCode}` : ''}. Ya puedes enviarle sus datos por WhatsApp o compartirle el Panel Cliente.`
-      );
+          : `${roleTitle} "${cleanName}" guardado correctamente${cleanUser ? ` · Usuario: @${cleanUser}` : ''}${cleanCode ? ` · ${cleanCode}` : ''}. Ya puedes enviarle sus datos por WhatsApp o compartirle el Panel Cliente.`;
+      setActionBanner(okMsg);
+      setClientFormFeedback({ type: 'success', text: okMsg });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      setActionBanner(
-        msg.includes('Missing or insufficient permissions')
-          ? `Firestore rechazó el guardado de ${roleLabel}. Asegúrate de haber iniciado sesión con tu correo Google autorizado.`
-          : `No se pudo guardar el ${roleLabel}.`
-      );
+      const errText = msg.includes('Missing or insufficient permissions')
+        ? `Firestore rechazó el guardado de ${roleLabel}. Verifica que tu correo Google autorizado esté vinculado a esta gerencia.`
+        : `No se pudo guardar el ${roleLabel}. Intenta nuevamente.`;
+      setActionBanner(errText);
+      setClientFormFeedback({
+        type: 'error',
+        text: errText,
+        needsGoogleAuth: msg.includes('Missing or insufficient permissions'),
+      });
     } finally {
       setSavingStaffUser(false);
+    }
+  }
+
+  async function handleSaveClientUser(e: React.FormEvent) {
+    e.preventDefault();
+    await saveClientUserWithContext(roleInfo, user || auth.currentUser);
+  }
+
+  async function handleConnectGoogleForClientSave() {
+    setConnectingGoogleForClient(true);
+    setClientFormFeedback(null);
+    setActionBanner(null);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      const resolution = await resolveFirestoreRoleForUser(cred.user, {
+        storeName: config.storeName,
+        whatsappNumber: config.whatsappNumber,
+      });
+      const resolved = resolution.roleInfo;
+      if (!resolved || (resolved.role !== 'manager' && resolved.role !== 'super_admin')) {
+        const expectedOwner = effectiveManager?.ownerEmail;
+        const errText = expectedOwner
+          ? `La cuenta Google ${cred.user.email || ''} no coincide con el correo de esta gerencia (${expectedOwner}). Inicia sesión con ese Gmail o pide al Administrador General que actualice tu correo.`
+          : `La cuenta Google ${cred.user.email || ''} no tiene perfil de Gerente en Firebase. Pide al Administrador General que agregue tu Gmail en Gerentes.`;
+        setClientFormFeedback({
+          type: 'error',
+          text: errText,
+          needsGoogleAuth: true,
+        });
+        setActionBanner(errText);
+        await signOut(auth).catch(() => {});
+        return;
+      }
+
+      onManagerTokenChange?.(null, sessionPersistence);
+      writeStoredStaffMeta(null, sessionPersistence);
+      setRoleInfo(resolved);
+
+      const hasDraft = Boolean(
+        staffNameInput.trim().length >= 2 && (staffUserInput.trim() || staffEmailInput.trim())
+      );
+      if (hasDraft) {
+        await saveClientUserWithContext(resolved, cred.user);
+      } else {
+        await loadClientsDirectory(resolved, cred.user).catch(() => {});
+        const readyMsg = `Cuenta Google conectada (${cred.user.email}). Ahora ya puedes crear y gestionar clientes.`;
+        setClientFormFeedback({ type: 'success', text: readyMsg });
+        setActionBanner(readyMsg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const errText = msg.includes('popup-closed-by-user')
+        ? 'Se cerró la ventana de Google antes de completar la conexión.'
+        : 'No se pudo conectar la cuenta Google. Verifica que los popups estén permitidos.';
+      setClientFormFeedback({
+        type: 'error',
+        text: errText,
+        needsGoogleAuth: true,
+      });
+      setActionBanner(errText);
+    } finally {
+      setConnectingGoogleForClient(false);
     }
   }
 
@@ -1463,16 +1608,23 @@ export function AdminDashboardView({
           });
         }
       } else if (!toggledViaApi) {
-        setActionBanner('Inicia sesión con Google para cambiar el estado en Firestore.');
+        const msg = 'Conecta tu cuenta Google de Gerente para cambiar el estado en Firestore.';
+        setActionBanner(msg);
+        setClientFormFeedback({ type: 'error', text: msg, needsGoogleAuth: true });
         return;
       }
 
+      setStaffUsuarios((prev) =>
+        prev.map((item) => (item.id === u.id ? { ...item, activa: nextActive } : item))
+      );
       if (roleInfo) {
         await loadClientsDirectory(roleInfo);
       }
       setActionBanner(`Acceso de ${u.nombre} ${nextActive ? 'activado' : 'pausado'}.`);
     } catch {
-      setActionBanner(`No se pudo actualizar el acceso del ${recordRole}.`);
+      const msg = `No se pudo actualizar el acceso del ${recordRole}.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
     }
   }
 
@@ -1501,7 +1653,9 @@ export function AdminDashboardView({
           accessPin: u.accessPin,
         });
       } else if (!deletedViaApi) {
-        setActionBanner('Inicia sesión con Google para eliminar registros en Firestore.');
+        const msg = 'Conecta tu cuenta Google de Gerente para eliminar registros en Firestore.';
+        setActionBanner(msg);
+        setClientFormFeedback({ type: 'error', text: msg, needsGoogleAuth: true });
         return;
       }
 
@@ -1513,7 +1667,9 @@ export function AdminDashboardView({
         `${recordRole === 'personal' ? 'Personal' : 'Cliente'} ${u.nombre} eliminado.`
       );
     } catch {
-      setActionBanner(`No se pudo eliminar el ${recordRole}.`);
+      const msg = `No se pudo eliminar el ${recordRole}.`;
+      setActionBanner(msg);
+      setClientFormFeedback({ type: 'error', text: msg });
     }
   }
 
@@ -4297,7 +4453,7 @@ export function AdminDashboardView({
                         required={!mgrEmail.trim()}
                         minLength={3}
                         maxLength={40}
-                        pattern="[a-zA-Z0-9._\-]+"
+                        pattern="[a-zA-Z0-9._-]+"
                         value={mgrUsername}
                         onChange={(e) => setMgrUsername(e.target.value.toLowerCase())}
                         placeholder="ej. carlos.sur"
@@ -4679,7 +4835,7 @@ export function AdminDashboardView({
                       required={!staffEmailInput.trim()}
                       minLength={3}
                       maxLength={40}
-                      pattern="[a-zA-Z0-9._\-]+"
+                      pattern="[a-zA-Z0-9._-]+"
                       value={staffUserInput}
                       onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
                       placeholder="ej. maria.cli"
@@ -4736,6 +4892,33 @@ export function AdminDashboardView({
                       className="w-full min-h-[42px] px-3 py-2 text-sm border border-stone-200 rounded-xl bg-white"
                     />
                   </div>
+                  {clientFormFeedback && (
+                    <div
+                      className={`sm:col-span-2 rounded-xl border px-3.5 py-3 text-xs space-y-2 ${
+                        clientFormFeedback.type === 'success'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                          : 'border-rose-200 bg-rose-50 text-rose-900'
+                      }`}
+                    >
+                      <p className="font-medium leading-relaxed">{clientFormFeedback.text}</p>
+                      {clientFormFeedback.needsGoogleAuth && (
+                        <button
+                          type="button"
+                          disabled={connectingGoogleForClient}
+                          onClick={() => void handleConnectGoogleForClientSave()}
+                          className="min-h-[38px] inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-white bg-stone-900 rounded-lg hover:bg-stone-800 disabled:opacity-50"
+                        >
+                          <ShieldCheck className="w-4 h-4 shrink-0" />
+                          <span>
+                            {connectingGoogleForClient
+                              ? 'Conectando Google...'
+                              : 'Conectar Google de Gerente y guardar cliente'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <div className="sm:col-span-2 flex flex-col sm:flex-row gap-2.5">
                     <button
                       type="submit"
@@ -4773,11 +4956,12 @@ export function AdminDashboardView({
                         return (
                           <button
                             type="button"
-                            onClick={() =>
-                              setActionBanner(
-                                'Completa el nombre, usuario y contraseña del cliente (o crea el cliente) para enviar sus datos por WhatsApp.'
-                              )
-                            }
+                            onClick={() => {
+                              const msg =
+                                'Completa el nombre, usuario y contraseña del cliente (o crea el cliente) para enviar sus datos por WhatsApp.';
+                              setActionBanner(msg);
+                              setClientFormFeedback({ type: 'error', text: msg });
+                            }}
                             className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 whitespace-nowrap"
                           >
                             <MessageCircle className="w-4 h-4 shrink-0" />
@@ -5451,6 +5635,18 @@ export function AdminDashboardView({
                     </button>
                   </div>
                 </div>
+                {clientFormFeedback && (
+                  <div
+                    className={`sm:col-span-2 lg:col-span-4 rounded-xl border px-3.5 py-2.5 text-xs space-y-2 ${
+                      clientFormFeedback.type === 'success'
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                        : 'border-rose-200 bg-rose-50 text-rose-900'
+                    }`}
+                  >
+                    <p className="font-medium leading-relaxed">{clientFormFeedback.text}</p>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="submit"

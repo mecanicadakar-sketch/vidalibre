@@ -165,15 +165,30 @@ export default async function handler(req, res) {
     }
 
     // Only Super Admin or Gerente can list/create/update/delete client records
+    if (
+      caller.role === 'personal' ||
+      (caller.kind === 'session_token' && caller.role !== 'super_admin' && caller.role !== 'manager')
+    ) {
+      return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
+    }
+
+    if (!adminFull) {
+      if (req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, clients: [], requiresClientSdk: true });
+      }
+      return sendJson(res, 403, {
+        error:
+          'Inicia sesión con Google como Gerente o Administrador para guardar clientes directamente en Firestore.',
+        requiresGoogleSession: true,
+      });
+    }
+
     if (caller.role !== 'super_admin' && caller.role !== 'manager') {
       return sendJson(res, 403, { error: 'Solo un Gerente o Administrador puede gestionar clientes.' });
     }
 
     // 2. List clients
     if (req.method === 'GET') {
-      if (!adminFull) {
-        return sendJson(res, 200, { ok: true, clients: [], requiresClientSdk: true });
-      }
       try {
         const snap = await adminFull.db.collection('usuarios').get();
         const clients = snap.docs
@@ -220,13 +235,6 @@ export default async function handler(req, res) {
 
     // 3. Create or update client
     if (req.method === 'POST' || req.method === 'PUT') {
-      if (!adminFull) {
-        return sendJson(res, 403, {
-          error:
-            'Inicia sesión con Google como Gerente o Administrador para guardar clientes directamente en Firestore.',
-          requiresGoogleSession: true,
-        });
-      }
 
       const body = await readJsonBody(req);
       const targetRole =
