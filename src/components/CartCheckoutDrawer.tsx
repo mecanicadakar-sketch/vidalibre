@@ -180,7 +180,13 @@ export function CartCheckoutDrawer({
       };
       saveLocalCustomerProfile(customerProfile);
       saveLocalCustomerOrder(fallbackOrder, `local_${orderId}`);
-      await createPublicOrderInFirestore(fallbackOrder);
+      const persistedInCloud = await createPublicOrderInFirestore(fallbackOrder);
+      if (!persistedInCloud) {
+        setErrorMessage(
+          'No se pudo registrar el pedido en la base de datos. Verifica tu conexión e inténtalo nuevamente.'
+        );
+        return;
+      }
       void createPublicCustomerInFirestore(customerProfile);
 
       const targetWa = (
@@ -225,6 +231,8 @@ export function CartCheckoutDrawer({
           orderCode: billingProfile?.orderCode,
           billingDate: billingProfile?.billingDate,
           managerId: activeManager?.id || undefined,
+          managerUid: activeManager?.managerUid || undefined,
+          currency,
           customerName,
           customerPhone,
           ruc: ruc || undefined,
@@ -238,6 +246,9 @@ export function CartCheckoutDrawer({
           items: items.map((entry) => ({
             productId: entry.product.id,
             quantity: entry.quantity,
+            name: entry.product.name,
+            unitPriceCents: entry.product.priceCents,
+            imageUrl: entry.product.imageUrl,
           })),
         }),
       });
@@ -254,6 +265,7 @@ export function CartCheckoutDrawer({
         accessToken?: string;
         trackingUrl?: string;
         whatsappOrderUrl?: string;
+        persistedToFirestore?: boolean;
       };
 
       if (!response.ok || !data.order || !data.accessToken) {
@@ -283,10 +295,12 @@ export function CartCheckoutDrawer({
         void createPublicCustomerInFirestore(syncedCustomer);
       }
       saveLocalCustomerOrder(data.order, data.accessToken);
-      void createPublicOrderInFirestore({
-        ...data.order,
-        managerUid: data.order.managerUid || activeManager?.managerUid,
-      });
+      if (!data.persistedToFirestore) {
+        await createPublicOrderInFirestore({
+          ...data.order,
+          managerUid: data.order.managerUid || activeManager?.managerUid,
+        }).catch(() => false);
+      }
       onOrderCreated({
         order: data.order,
         accessToken: data.accessToken,

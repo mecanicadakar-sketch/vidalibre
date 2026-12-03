@@ -203,6 +203,7 @@ export default async function handler(req, res) {
       nombre: matched.nombre || username,
       empresa: matched.empresa || managerProfile?.companyName || 'Venta Libre',
       managerId: matched.managerId || undefined,
+      managerUid: managerProfile?.managerUid || undefined,
       email: matched.ownerEmail || `@${username}`,
       clientCode: matched.clientCode || undefined,
       customerPhone: matched.whatsappNumber || undefined,
@@ -242,6 +243,7 @@ export default async function handler(req, res) {
             bankAccountNumber: managerProfile.bankAccountNumber || undefined,
             bankAccountHolder: managerProfile.bankAccountHolder || undefined,
             active: managerProfile.active !== false,
+            managerUid: managerProfile.managerUid || undefined,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           }

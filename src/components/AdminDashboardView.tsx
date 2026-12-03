@@ -143,6 +143,8 @@ interface AdminDashboardViewProps {
   }) => void;
   onMergeRealtimeOrders?: (orders: Order[], addedOrders: Order[]) => void;
   onNotifyToast?: (title: string, body: string) => void;
+  onResetAdminSession?: () => void;
+  onMarkNotificationsRead?: () => void;
 }
 
 const ADMIN_EMAIL = 'mecanicadakar@gmail.com';
@@ -191,6 +193,9 @@ export function AdminDashboardView({
   onOpenProfilePreferences,
   onSyncDashboardData,
   onMergeRealtimeOrders,
+  onNotifyToast,
+  onResetAdminSession,
+  onMarkNotificationsRead,
 }: AdminDashboardViewProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
   const [roleInfo, setRoleInfo] = useState<AdminRoleInfo | null>(null);
@@ -239,6 +244,7 @@ export function AdminDashboardView({
     userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
   } | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [notificationsPanelOpen, setNotificationsPanelOpen] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   // WhatsApp Catalog Sender state
@@ -559,9 +565,14 @@ export function AdminDashboardView({
       }
 
       const isAdminRole = currentRole.role === 'super_admin';
+      const targetManagerUid =
+        currentRole.role === 'personal'
+          ? currentRole.manager?.managerUid || user?.uid || null
+          : user?.uid || null;
       const fsData = await loadAdminDashboardFromFirestore({
         isSuperAdmin: isAdminRole,
         userEmail: user?.email || currentRole.manager?.ownerEmail || currentRole.email || null,
+        managerUid: targetManagerUid,
         fallbackConfig: configRef.current,
         fallbackProducts: productsRef.current,
       });
@@ -785,19 +796,28 @@ export function AdminDashboardView({
   populateManagerFormRef.current = populateManagerForm;
   const onMergeRealtimeOrdersRef = useRef(onMergeRealtimeOrders);
   onMergeRealtimeOrdersRef.current = onMergeRealtimeOrders;
+  const onNotifyToastRef = useRef(onNotifyToast);
+  onNotifyToastRef.current = onNotifyToast;
 
   const loadClientPortalOrdersRef = useRef(loadClientPortalOrders);
   loadClientPortalOrdersRef.current = loadClientPortalOrders;
+
+  const knownPolledIdsRef = useRef<Set<string>>(new Set());
+  const pollInitializedRef = useRef(false);
 
   // Real-time Firestore orders listener (works on static hosting & cross-device WhatsApp orders)
   useEffect(() => {
     if (!user || !roleInfo) return;
     if (roleInfo.role === 'cliente') return;
     const isAdminUser = roleInfo.role === 'super_admin';
+    const targetManagerUid =
+      roleInfo.role === 'personal'
+        ? roleInfo.manager?.managerUid || user.uid
+        : user.uid;
     const unsubscribe = subscribeToFirestoreOrders({
       isSuperAdmin: isAdminUser,
-      userUid: user.uid,
-      products: productsRef.current,
+      userUid: targetManagerUid,
+      getProducts: () => productsRef.current,
       fallbackCurrency: configRef.current.currency,
       onOrdersUpdate: (orders, addedOrders) => {
         onMergeRealtimeOrdersRef.current?.(orders, addedOrders);
@@ -806,13 +826,122 @@ export function AdminDashboardView({
           setActionBanner(
             `Nuevo pedido recibido: ${newest.orderCode} de ${newest.customerName}.`
           );
+          onNotifyToastRef.current?.(
+            `Nuevo pedido · ${newest.orderCode}`,
+            `${newest.customerName} — ${formatMoney(newest.totalCents, newest.currency)}`
+          );
         }
       },
     });
     return () => {
       unsubscribe();
     };
-  }, [user, roleInfo, products.length]);
+  }, [user, roleInfo]);
+
+  // Serverless / PIN-authenticated Gerente & Personal orders inbox sync + 10s live polling
+  useEffect(() => {
+    if (!roleInfo || roleInfo.role === 'cliente') return;
+    const isPinStaff = Boolean(managerToken?.startsWith('vl_'));
+    if (!apiUnavailable && !isPinStaff) return;
+
+    let cancelled = false;
+    let intervalId: number | null = null;
+    knownPolledIdsRef.current = new Set();
+    pollInitializedRef.current = false;
+
+    const resolveToken = async (): Promise<string | null> => {
+      if (managerToken) return managerToken;
+      if (user) {
+        try {
+          return await user.getIdToken();
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    };
+
+    let didInitInbox = false;
+
+    const pollOrders = async () => {
+      if (cancelled) return;
+      const activeToken = await resolveToken();
+      if (!activeToken || cancelled) return;
+      try {
+        const res = await apiFetch('/api/orders', {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json') || cancelled) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          orders?: Order[];
+          inboxConfigured?: boolean;
+        };
+
+        if (
+          data.inboxConfigured === false &&
+          !didInitInbox &&
+          roleInfo.role === 'manager' &&
+          isPinStaff
+        ) {
+          didInitInbox = true;
+          try {
+            const initRes = await apiFetch('/api/orders?action=init-inbox', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${activeToken}` },
+            });
+            if (initRes.ok && !cancelled) {
+              await pollOrders();
+              return;
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        if (!Array.isArray(data.orders) || cancelled) return;
+
+        const validOrders = data.orders.filter((o): o is Order => Boolean(o?.id));
+        const newlyArrived = pollInitializedRef.current
+          ? validOrders.filter((o) => !knownPolledIdsRef.current.has(o.id))
+          : [];
+
+        for (const o of validOrders) {
+          knownPolledIdsRef.current.add(o.id);
+        }
+        pollInitializedRef.current = true;
+
+        onMergeRealtimeOrdersRef.current?.(validOrders, newlyArrived);
+        if (newlyArrived.length > 0) {
+          const newest = newlyArrived[0];
+          setActionBanner(
+            `Nuevo pedido recibido: ${newest.orderCode} de ${newest.customerName}.`
+          );
+        }
+      } catch {
+        // Non-fatal polling error; retries on next 10s tick
+      }
+    };
+
+    const startPolling = async () => {
+      await pollOrders();
+      if (cancelled) return;
+
+      intervalId = window.setInterval(() => {
+        void pollOrders();
+      }, 10000);
+    };
+
+    void startPolling();
+
+    return () => {
+      cancelled = true;
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+      }
+    };
+  }, [roleInfo, managerToken, user, apiUnavailable]);
 
   function readStoredStaffMeta(): AdminRoleInfo | null {
     try {
@@ -1706,6 +1835,9 @@ export function AdminDashboardView({
 
   async function handleLogout() {
     autoSyncedRef.current = false;
+    knownPolledIdsRef.current = new Set();
+    pollInitializedRef.current = false;
+    setNotificationsPanelOpen(false);
     setActiveTab('orders');
     try {
       window.sessionStorage.removeItem('vidalibre_tab_session_ok');
@@ -1721,6 +1853,7 @@ export function AdminDashboardView({
     writeStoredStaffMeta(null);
     onManagerTokenChange?.(null, 'session');
     onActiveStaffManagerChange?.(null);
+    onResetAdminSession?.();
     setRoleInfo(null);
     setStaffUsuarios([]);
     setClientPortalOrders([]);
@@ -1982,7 +2115,69 @@ export function AdminDashboardView({
         if (roleInfo) {
           await loadFirestoreDashboard(roleInfo);
         }
+        return;
       }
+
+      if (idToken) {
+        const patchRes = await apiFetch('/api/orders', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            id: order.id,
+            status: nextStatus,
+            note: statusNote || undefined,
+          }),
+        });
+        const patchCt = patchRes.headers.get('content-type') || '';
+        if (patchCt.includes('application/json')) {
+          const patchData = (await patchRes.json()) as {
+            ok?: boolean;
+            status?: OrderStatus;
+            paymentStatus?: Order['paymentStatus'];
+            updatedAt?: string;
+            error?: string;
+          };
+          if (!patchRes.ok || !patchData.ok) {
+            setActionBanner(patchData.error || 'No se pudo actualizar el estado del pedido.');
+            return;
+          }
+          const nowIso = patchData.updatedAt || new Date().toISOString();
+          const finalStatus = patchData.status || nextStatus;
+          const updatedOrder: Order = {
+            ...order,
+            status: finalStatus,
+            paymentStatus:
+              patchData.paymentStatus ||
+              (finalStatus === 'paid' && order.paymentStatus === 'unpaid'
+                ? 'paid'
+                : order.paymentStatus),
+            updatedAt: nowIso,
+            timeline: [
+              ...(Array.isArray(order.timeline) ? order.timeline : []),
+              {
+                status: finalStatus,
+                label: ORDER_STATUS_META[finalStatus].label,
+                timestamp: nowIso,
+                note: statusNote || 'Actualizado desde el panel',
+              },
+            ],
+          };
+          setSelectedOrder(updatedOrder);
+          setStatusNote('');
+          const updatedOrdersList = liveOrders.map((o) =>
+            o?.id === updatedOrder.id ? updatedOrder : o
+          );
+          onMergeRealtimeOrdersRef.current?.(updatedOrdersList, []);
+          setActionBanner(
+            `Pedido ${updatedOrder.orderCode} actualizado a ${ORDER_STATUS_META[finalStatus].label}.`
+          );
+          return;
+        }
+      }
+      setActionBanner('No se pudo actualizar el estado del pedido con la sesión actual.');
     } catch {
       setActionBanner('Error al actualizar el estado del pedido.');
     } finally {
@@ -2166,6 +2361,38 @@ export function AdminDashboardView({
       if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
         persistedOrder = await checkoutOrderInCajaFirestore(updatedLocalOrder, user.uid);
         persistedOrder.saleTicket = builtTicket;
+      } else if (idToken) {
+        const patchRes = await apiFetch('/api/orders', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            id: order.id,
+            action: 'pos-checkout',
+            customerName,
+            customerPhone,
+            ruc,
+            shippingAddress,
+            paymentMethod,
+            totalCents,
+            discountCents: safeDiscount,
+            cashReceivedCents,
+            changeCents,
+            ticketNumber,
+            note,
+            saleTicket: builtTicket,
+          }),
+        });
+        const patchCt = patchRes.headers.get('content-type') || '';
+        if (patchCt.includes('application/json')) {
+          const patchData = (await patchRes.json()) as { ok?: boolean; error?: string };
+          if (!patchRes.ok || !patchData.ok) {
+            setActionBanner(patchData.error || 'No se pudo guardar el cobro en Caja.');
+            return null;
+          }
+        }
       }
 
       setSelectedOrder(persistedOrder);
@@ -3441,6 +3668,11 @@ export function AdminDashboardView({
     return { totalOrders, paidRevenueCents, pendingCount, deliveredCount };
   }, [liveOrders]);
 
+  const unreadNotifications = useMemo(
+    () => liveNotifications.filter((n) => n && !n.read),
+    [liveNotifications]
+  );
+
   if ((!authReady && !managerToken) || checkingRole) {
     return (
       <section className="max-w-3xl mx-auto px-6 py-20 text-center text-sm text-stone-500">
@@ -3570,7 +3802,31 @@ export function AdminDashboardView({
                   : isPersonal
                     ? `Personal: ${roleInfo.staffName || 'Personal'} · ${roleInfo.staffEmpresa || effectiveManager?.companyName || config.storeName} · ${roleInfo.email}`
                     : `Gerente: ${effectiveManager?.managerName || roleInfo.staffName || 'Titular'} · ${effectiveManager?.companyName || roleInfo.staffEmpresa || config.storeName} · ${roleInfo.email}`}{' '}
-              {!isCliente ? `· ${liveNotifications.length} eventos` : ''}
+              {!isCliente && (
+                <>
+                  {' · '}
+                  <button
+                    type="button"
+                    onClick={() => setNotificationsPanelOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border transition-colors align-middle ${
+                      unreadNotifications.length > 0
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-semibold hover:bg-emerald-100'
+                        : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                    }`}
+                  >
+                    {unreadNotifications.length > 0 ? (
+                      <BellRing className="w-3 h-3 text-emerald-700 shrink-0" />
+                    ) : (
+                      <Bell className="w-3 h-3 text-stone-500 shrink-0" />
+                    )}
+                    <span>
+                      {unreadNotifications.length > 0
+                        ? `${unreadNotifications.length} nuevo${unreadNotifications.length === 1 ? '' : 's'} (${liveNotifications.length} eventos)`
+                        : `${liveNotifications.length} eventos`}
+                    </span>
+                  </button>
+                </>
+              )}
             </p>
             <h1 className="text-xl sm:text-2xl md:text-3xl font-semibold text-stone-900 tracking-tight mt-0.5 truncate">
               {isSuperAdmin
@@ -3706,6 +3962,90 @@ export function AdminDashboardView({
           >
             Cerrar
           </button>
+        </div>
+      )}
+
+      {!isCliente && (notificationsPanelOpen || unreadNotifications.length > 0) && (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <BellRing className="w-4 h-4 text-emerald-800 shrink-0" />
+              <h2 className="text-xs font-semibold text-emerald-950">
+                Avisos de pedidos ({unreadNotifications.length} sin leer · {liveNotifications.length} total)
+              </h2>
+            </div>
+            <div className="flex items-center gap-2">
+              {unreadNotifications.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onMarkNotificationsRead?.();
+                  }}
+                  className="px-2.5 py-1 text-[11px] font-medium text-emerald-900 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors"
+                >
+                  Marcar leídos
+                </button>
+              )}
+              {notificationsPanelOpen && (
+                <button
+                  type="button"
+                  onClick={() => setNotificationsPanelOpen(false)}
+                  className="px-2 py-1 text-[11px] font-medium text-stone-600 hover:text-stone-900"
+                >
+                  Ocultar
+                </button>
+              )}
+            </div>
+          </div>
+
+          {liveNotifications.length === 0 ? (
+            <p className="text-xs text-stone-600">
+              No hay eventos registrados todavía. Cuando un cliente confirme un pedido aparecerá aquí al instante.
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-60 overflow-y-auto">
+              {(notificationsPanelOpen ? liveNotifications : unreadNotifications)
+                .slice(0, 8)
+                .map((notif) => {
+                  const matchedOrder = liveOrders.find(
+                    (o) =>
+                      (notif.orderId && o?.id === notif.orderId) ||
+                      (notif.orderCode && o?.orderCode === notif.orderCode)
+                  );
+                  return (
+                    <div
+                      key={notif.id}
+                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-xl border ${
+                        notif.read
+                          ? 'bg-white/80 border-stone-200 text-stone-700'
+                          : 'bg-white border-emerald-300 text-stone-900 shadow-2xs'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">{notif.title}</p>
+                        <p className="text-[11px] text-stone-600 truncate">
+                          {notif.body} · {formatDateTime(notif.timestamp)}
+                        </p>
+                      </div>
+                      {matchedOrder && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTab('orders');
+                            setSelectedOrder(matchedOrder);
+                            onMarkNotificationsRead?.();
+                            setNotificationsPanelOpen(false);
+                          }}
+                          className="self-start sm:self-center shrink-0 px-3 py-1.5 text-[11px] font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800 transition-colors"
+                        >
+                          Ver pedido
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
         </div>
       )}
 

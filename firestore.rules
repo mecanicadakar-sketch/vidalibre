@@ -71,6 +71,16 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.managerId == managerId;
     }
 
+    function isActivePinStaffFor(credHash, managerId) {
+      return isValidHex64(credHash)
+        && isValidId(managerId)
+        && exists(/databases/$(database)/documents/pinAccess/$(credHash))
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.role in ['gerente', 'personal']
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.activa == true
+        && 'managerId' in get(/databases/$(database)/documents/pinAccess/$(credHash)).data
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.managerId == managerId;
+    }
+
     function hasValidPinPermit(permitId, managerId, targetId, action) {
       return isValidId(permitId)
         && isValidId(managerId)
@@ -154,7 +164,7 @@ service cloud.firestore {
 
     function isValidPublicManager(data) {
       return data.keys().hasAll(['id', 'managerName', 'companyName', 'whatsappNumber', 'active', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerName', 'companyName', 'companyRuc', 'logoUrl', 'whatsappNumber', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'active', 'managerUid', 'inboxId', 'inboxPublicKey', 'updatedAt'])
         && isValidId(data.id)
         && data.managerName is string && data.managerName.size() >= 2 && data.managerName.size() <= 120
         && data.companyName is string && data.companyName.size() >= 2 && data.companyName.size() <= 120
@@ -168,6 +178,8 @@ service cloud.firestore {
         && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
         && data.active is bool
         && (!('managerUid' in data) || isValidId(data.managerUid))
+        && (!('inboxId' in data) || isValidHex64(data.inboxId))
+        && (!('inboxPublicKey' in data) || (data.inboxPublicKey is string && data.inboxPublicKey.size() >= 64 && data.inboxPublicKey.size() <= 1024))
         && data.updatedAt is timestamp;
     }
 
@@ -384,6 +396,28 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidOrderInbox(data) {
+      return data.keys().hasAll(['id', 'managerId', 'items', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'items', 'updatedAt'])
+        && isValidHex64(data.id)
+        && isValidId(data.managerId)
+        && data.items is list && data.items.size() <= 100
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidManagerOrderKey(data) {
+      return data.keys().hasAll(['id', 'managerId', 'inboxId', 'inboxPublicKey', 'encryptedPrivateKey', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'inboxId', 'inboxPublicKey', 'encryptedPrivateKey', 'statusOverrides', 'updatedAt'])
+        && isValidHex64(data.id)
+        && isValidId(data.managerId)
+        && isValidHex64(data.inboxId)
+        && data.inboxPublicKey is string && data.inboxPublicKey.size() >= 64 && data.inboxPublicKey.size() <= 1024
+        && data.encryptedPrivateKey is string && data.encryptedPrivateKey.size() >= 32 && data.encryptedPrivateKey.size() <= 8192
+        && (!('statusOverrides' in data) || (data.statusOverrides is map && data.statusOverrides.size() <= 100))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidIpSecurity(data) {
       return data.keys().hasAll(['id', 'ip', 'intentos', 'updatedAt'])
         && data.keys().hasOnly(['id', 'ip', 'intentos', 'bloqueadoHasta', 'ultimoFallo', 'updatedAt'])
@@ -513,7 +547,7 @@ service cloud.firestore {
             && incoming().companyName == existing().companyName
             && incoming().whatsappNumber == existing().whatsappNumber
             && (!('companyRuc' in existing()) || incoming().companyRuc == existing().companyRuc)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['logoUrl', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'managerUid', 'inboxId', 'inboxPublicKey', 'updatedAt'])
           )
         );
       allow delete: if isValidId(managerId) && isAdmin();
@@ -868,6 +902,77 @@ service cloud.firestore {
         isAdmin()
         || isManagerOf(existing().managerId)
         || hasValidPinPermit('del_md_' + credHash, existing().managerId, credHash, 'delete')
+      );
+    }
+
+    // 6f5. Buzón cifrado de pedidos por inboxId (RSA-OAEP + AES-GCM sin PII en texto plano)
+    match /orderInboxes/{inboxId} {
+      allow get: if isValidHex64(inboxId);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(inboxId)
+        && isValidOrderInbox(incoming())
+        && incoming().id == inboxId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(incoming().managerId)
+          || hasValidPinPermit('w_oi_' + inboxId, incoming().managerId, inboxId, 'write')
+        );
+      allow update: if isValidHex64(inboxId)
+        && isValidOrderInbox(incoming())
+        && incoming().id == existing().id
+        && incoming().managerId == existing().managerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(existing().managerId)
+          || hasValidPinPermit('w_oi_' + inboxId, existing().managerId, inboxId, 'write')
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt'])
+            && incoming().items.size() >= existing().items.size()
+            && incoming().items.size() <= 100
+            && exists(/databases/$(database)/documents/publicManagers/$(existing().managerId))
+            && get(/databases/$(database)/documents/publicManagers/$(existing().managerId)).data.inboxId == inboxId
+          )
+        );
+      allow delete: if isValidHex64(inboxId) && (
+        isAdmin()
+        || isManagerOf(existing().managerId)
+        || hasValidPinPermit('del_oi_' + inboxId, existing().managerId, inboxId, 'delete')
+      );
+    }
+
+    // 6f6. Llave privada cifrada y estados de pedidos por credHash de Gerente / Personal
+    match /managerOrderKeys/{credHash} {
+      allow get: if isValidHex64(credHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(credHash)
+        && isValidManagerOrderKey(incoming())
+        && incoming().id == credHash
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(incoming().managerId)
+          || hasValidPinPermit('w_ok_' + credHash, incoming().managerId, credHash, 'write')
+        );
+      allow update: if isValidHex64(credHash)
+        && isValidManagerOrderKey(incoming())
+        && incoming().id == existing().id
+        && incoming().managerId == existing().managerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || isManagerOf(existing().managerId)
+          || hasValidPinPermit('w_ok_' + credHash, existing().managerId, credHash, 'write')
+          || (
+            isActivePinStaffFor(credHash, existing().managerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['statusOverrides', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidHex64(credHash) && (
+        isAdmin()
+        || isManagerOf(existing().managerId)
+        || hasValidPinPermit('del_ok_' + credHash, existing().managerId, credHash, 'delete')
       );
     }
 

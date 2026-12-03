@@ -516,15 +516,130 @@ export async function syncOrderToFirestore(
   }
 }
 
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+async function encryptOrderEnvelopeBrowser(
+  orderObj: Order,
+  inboxPublicKeySpkiB64: string
+): Promise<{ id: string; ek: string; iv: string; tag: string; ct: string; ts: string } | null> {
+  if (typeof window === 'undefined' || !window.crypto?.subtle) return null;
+  try {
+    const dek = window.crypto.getRandomValues(new Uint8Array(32));
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const aesKey = await window.crypto.subtle.importKey('raw', dek, 'AES-GCM', false, ['encrypt']);
+    const plaintext = new TextEncoder().encode(JSON.stringify(orderObj));
+    const encryptedBuffer = await window.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, tagLength: 128 },
+      aesKey,
+      plaintext
+    );
+    const encryptedBytes = new Uint8Array(encryptedBuffer);
+    if (encryptedBytes.length < 16) return null;
+    const ct = encryptedBytes.slice(0, encryptedBytes.length - 16);
+    const tag = encryptedBytes.slice(encryptedBytes.length - 16);
+
+    const spkiBytes = base64ToBytes(inboxPublicKeySpkiB64);
+    const rsaKey = await window.crypto.subtle.importKey(
+      'spki',
+      spkiBytes.buffer as ArrayBuffer,
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      false,
+      ['encrypt']
+    );
+    const ekBuffer = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, dek);
+
+    return {
+      id: String(orderObj.id),
+      ek: bytesToBase64Url(new Uint8Array(ekBuffer)),
+      iv: bytesToBase64Url(iv),
+      tag: bytesToBase64Url(tag),
+      ct: bytesToBase64Url(ct),
+      ts: String(orderObj.createdAt || new Date().toISOString()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function deliverOrderEnvelopeToInbox(
+  orderObj: Order,
+  inboxId: string,
+  inboxPublicKey: string
+): Promise<void> {
+  if (!/^[a-f0-9]{64}$/.test(inboxId) || !inboxPublicKey.trim()) return;
+  const envelope = await encryptOrderEnvelopeBrowser(orderObj, inboxPublicKey.trim());
+  if (!envelope) return;
+  const inboxRef = doc(db, 'orderInboxes', inboxId);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const snap = await getDocFromServer(inboxRef).catch(() => getDoc(inboxRef));
+      if (!snap.exists()) return;
+      const prevItems = Array.isArray(snap.data().items) ? snap.data().items : [];
+      const nextItems = [...prevItems.slice(-99), envelope];
+      await updateDoc(inboxRef, {
+        items: nextItems,
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    } catch {
+      // Retry once on concurrent write conflict
+    }
+  }
+}
+
 export async function createPublicOrderInFirestore(order: Order): Promise<boolean> {
   const docId = sanitizeId(order.id);
   const docRef = doc(db, 'orders', docId);
-  const ownerUid = hasVerifiedSession() && auth.currentUser ? sanitizeId(auth.currentUser.uid) : 'public_whatsapp';
-  const baseFields = buildOrderFirestoreFields({
+  const ownerUid =
+    hasVerifiedSession() && auth.currentUser ? sanitizeId(auth.currentUser.uid) : 'public_whatsapp';
+  let resolvedManagerUid = order.managerUid;
+  let inboxId = '';
+  let inboxPublicKey = '';
+  if (order.managerId) {
+    try {
+      const pmSnap = await getDoc(doc(db, 'publicManagers', sanitizeId(order.managerId)));
+      if (pmSnap.exists()) {
+        const pmData = pmSnap.data();
+        const pmUid = pmData.managerUid;
+        if (!resolvedManagerUid && typeof pmUid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(pmUid)) {
+          resolvedManagerUid = pmUid;
+        }
+        if (typeof pmData.inboxId === 'string' && /^[a-f0-9]{64}$/.test(pmData.inboxId)) {
+          inboxId = pmData.inboxId;
+        }
+        if (typeof pmData.inboxPublicKey === 'string' && pmData.inboxPublicKey.trim().length >= 64) {
+          inboxPublicKey = pmData.inboxPublicKey.trim();
+        }
+      }
+    } catch {
+      // Non-fatal if publicManagers lookup fails
+    }
+  }
+  const normalizedOrder: Order = {
     ...order,
+    id: docId,
+    managerUid: resolvedManagerUid,
     status: 'pending_payment',
     paymentStatus: 'unpaid',
-  });
+  };
+  const baseFields = buildOrderFirestoreFields(normalizedOrder);
 
   try {
     await setDoc(docRef, {
@@ -533,6 +648,9 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
       ...baseFields,
       createdAt: serverTimestamp(),
     });
+    if (inboxId && inboxPublicKey) {
+      await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
+    }
     return true;
   } catch (err) {
     console.warn(`No se pudo guardar el pedido ${docId} en Firestore:`, err);
@@ -813,16 +931,27 @@ export async function lookupFirestoreManagerByEmail(email: string): Promise<Mana
         updatedAt: timestampToIso(resolvedData.updatedAt),
       };
 
-      if (currentUid && resolvedData.managerUid !== currentUid) {
-        try {
-          await updateDoc(doc(db, 'managers', managerId), {
-            managerUid: currentUid,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // Non-fatal if manager doc update is blocked
+      if (currentUid) {
+        if (resolvedData.managerUid !== currentUid) {
+          try {
+            await updateDoc(doc(db, 'managers', managerId), {
+              managerUid: currentUid,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-fatal if manager doc update is blocked
+          }
+          await syncPublicManagerToFirestore({ ...resolvedManager, managerUid: currentUid });
+        } else {
+          try {
+            const pmSnap = await getDoc(doc(db, 'publicManagers', sanitizeId(managerId)));
+            if (!pmSnap.exists() || pmSnap.data().managerUid !== currentUid) {
+              await syncPublicManagerToFirestore({ ...resolvedManager, managerUid: currentUid });
+            }
+          } catch {
+            // Non-fatal if publicManagers check fails
+          }
         }
-        await syncPublicManagerToFirestore({ ...resolvedManager, managerUid: currentUid });
       }
 
       return {
@@ -1090,17 +1219,16 @@ function mapFirestoreOrderDoc(
 export function subscribeToFirestoreOrders(params: {
   isSuperAdmin: boolean;
   userUid: string | null;
-  products: Product[];
+  products?: Product[];
+  getProducts?: () => Product[];
   fallbackCurrency: CurrencyCode;
   onOrdersUpdate: (orders: Order[], addedOrders: Order[]) => void;
 }): () => void {
-  const { isSuperAdmin, userUid, products, fallbackCurrency, onOrdersUpdate } = params;
+  const { isSuperAdmin, userUid, products = [], getProducts, fallbackCurrency, onOrdersUpdate } =
+    params;
   if (!isSuperAdmin && !userUid) {
     return () => {};
   }
-  const productLookup = new Map<string, Product>(
-    (products || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
-  );
   const ordersQuery = isSuperAdmin
     ? collection(db, 'orders')
     : query(collection(db, 'orders'), where('managerUid', '==', userUid!));
@@ -1111,6 +1239,10 @@ export function subscribeToFirestoreOrders(params: {
   return onSnapshot(
     ordersQuery,
     (snapshot) => {
+      const currentProducts = getProducts ? getProducts() : products;
+      const productLookup = new Map<string, Product>(
+        (currentProducts || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+      );
       const mapped = snapshot.docs
         .map((docSnap) => mapFirestoreOrderDoc(docSnap, productLookup, fallbackCurrency))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -1140,6 +1272,7 @@ export function subscribeToFirestoreOrders(params: {
 export async function loadAdminDashboardFromFirestore(params: {
   isSuperAdmin: boolean;
   userEmail: string | null;
+  managerUid?: string | null;
   fallbackConfig: StoreConfig;
   fallbackProducts: Product[];
 }): Promise<{
@@ -1149,7 +1282,7 @@ export async function loadAdminDashboardFromFirestore(params: {
   orders: Order[];
   customers: CustomerProfile[];
 }> {
-  const { isSuperAdmin, userEmail, fallbackConfig, fallbackProducts } = params;
+  const { isSuperAdmin, userEmail, managerUid, fallbackConfig, fallbackProducts } = params;
 
   let loadedConfig: StoreConfig = fallbackConfig;
   try {
@@ -1249,11 +1382,12 @@ export async function loadAdminDashboardFromFirestore(params: {
   );
 
   let loadedOrders: Order[] = [];
+  const targetOrderUid = managerUid || auth.currentUser?.uid || null;
   try {
     const ordersSnap = isSuperAdmin
       ? await getDocs(collection(db, 'orders'))
-      : auth.currentUser?.uid
-        ? await getDocs(query(collection(db, 'orders'), where('managerUid', '==', auth.currentUser.uid)))
+      : targetOrderUid
+        ? await getDocs(query(collection(db, 'orders'), where('managerUid', '==', targetOrderUid)))
         : null;
     if (ordersSnap) {
       loadedOrders = ordersSnap.docs
@@ -2122,6 +2256,7 @@ export async function resolveFirestoreRoleForUser(
             bankAccountHolder:
               typeof pm.bankAccountHolder === 'string' ? pm.bankAccountHolder : undefined,
             active: pm.active !== false,
+            managerUid: typeof pm.managerUid === 'string' ? pm.managerUid : undefined,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           };

@@ -290,6 +290,66 @@ export async function firestoreRestGetDoc(docPath, bearerToken) {
   }
 }
 
+export async function firestoreRestRunQuery(collectionId, filters, bearerToken, limitCount = 200) {
+  const cfg = loadFirebaseAppletConfig();
+  if (!cfg.projectId) return [];
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+  const structuredQuery = {
+    from: [{ collectionId }],
+    limit: Math.max(1, Math.min(500, Number(limitCount) || 200)),
+  };
+  if (Array.isArray(filters) && filters.length === 1) {
+    structuredQuery.where = {
+      fieldFilter: {
+        field: { fieldPath: filters[0].field },
+        op: filters[0].op || 'EQUAL',
+        value: toFirestoreValue(filters[0].value),
+      },
+    };
+  } else if (Array.isArray(filters) && filters.length > 1) {
+    structuredQuery.where = {
+      compositeFilter: {
+        op: 'AND',
+        filters: filters.map((f) => ({
+          fieldFilter: {
+            field: { fieldPath: f.field },
+            op: f.op || 'EQUAL',
+            value: toFirestoreValue(f.value),
+          },
+        })),
+      },
+    };
+  }
+  try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const docs = [];
+    for (const row of rows) {
+      if (!row?.document?.fields) continue;
+      const docName = String(row.document.name || '');
+      const docId = docName.split('/').pop() || '';
+      const out = {};
+      for (const [k, fv] of Object.entries(row.document.fields)) {
+        out[k] = parseFirestoreValue(fv);
+      }
+      if (!out.id && docId) out.id = docId;
+      docs.push(out);
+    }
+    return docs;
+  } catch {
+    return [];
+  }
+}
+
 export async function firestoreRestPatchDoc(docPath, dataObj, bearerToken) {
   const cfg = loadFirebaseAppletConfig();
   if (!cfg.projectId) return false;
@@ -647,6 +707,7 @@ export async function verifyAnySessionCaller(authHeader) {
       username: pinSession.username || '',
       nombre: pinSession.nombre || '',
       managerId: pinSession.managerId || null,
+      managerUid: pinSession.managerUid || null,
       clientCode: pinSession.clientCode || null,
       customerPhone: pinSession.customerPhone || null,
       ruc: pinSession.ruc || null,

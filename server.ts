@@ -14,8 +14,11 @@ import checkIpHandler from './api/check-ip.js';
 import authAdminHandler from './api/auth-admin.js';
 import authPinHandler from './api/auth-pin.js';
 import clientsHandler from './api/clients.js';
+import ordersHandler from './api/orders.js';
 import {
   computePinAccessId,
+  firestoreRestCommit,
+  firestoreRestGetDoc,
   resetIpAttempts,
   signSessionToken,
   verifyAnySessionCaller,
@@ -193,6 +196,35 @@ async function fetchFirestoreDocRest(
   } catch {
     return null;
   }
+}
+
+function encryptOrderEnvelopeServer(orderObj: Order, inboxPublicKeySpkiB64: string) {
+  const dek = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', dek, iv);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(orderObj), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const publicKeyObj = crypto.createPublicKey({
+    key: Buffer.from(String(inboxPublicKeySpkiB64), 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+  const ek = crypto.publicEncrypt(
+    {
+      key: publicKeyObj,
+      padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256',
+    },
+    dek
+  );
+  return {
+    id: String(orderObj.id),
+    ek: ek.toString('base64url'),
+    iv: iv.toString('base64url'),
+    tag: tag.toString('base64url'),
+    ct: ct.toString('base64url'),
+    ts: String(orderObj.createdAt || new Date().toISOString()),
+  };
 }
 
 async function runFirestoreActiveProductsQueryRest(): Promise<Product[]> {
@@ -1276,11 +1308,50 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
         manager: null,
       };
     }
-    const matchedMgr = sess.managerId
+    let matchedMgr = sess.managerId
       ? store.managers.find((m) => m.id === sess.managerId)
       : sess.role === 'manager'
         ? store.managers.find((m) => m.username && m.username === sess.username)
         : undefined;
+    if (!matchedMgr && typeof sess.managerId === 'string' && sess.managerId.trim()) {
+      const cleanMgrId = sess.managerId.trim();
+      const pubMgr = (await firestoreRestGetDoc(`publicManagers/${cleanMgrId}`).catch(
+        () => null
+      )) as Record<string, unknown> | null;
+      const nowIso = new Date().toISOString();
+      matchedMgr = {
+        id: cleanMgrId,
+        username: typeof sess.username === 'string' ? sess.username : undefined,
+        ownerEmail:
+          typeof sess.email === 'string' && sess.email.includes('@') ? sess.email : undefined,
+        managerName: String(pubMgr?.managerName || sess.nombre || 'Gerente'),
+        companyName: String(pubMgr?.companyName || sess.empresa || store.config.storeName),
+        companyRuc: typeof pubMgr?.companyRuc === 'string' ? pubMgr.companyRuc : undefined,
+        logoUrl:
+          typeof pubMgr?.logoUrl === 'string' && pubMgr.logoUrl.trim()
+            ? pubMgr.logoUrl.trim()
+            : undefined,
+        whatsappNumber: String(pubMgr?.whatsappNumber || store.config.whatsappNumber),
+        paymentAlias: typeof pubMgr?.paymentAlias === 'string' ? pubMgr.paymentAlias : undefined,
+        bankName: typeof pubMgr?.bankName === 'string' ? pubMgr.bankName : undefined,
+        bankAccountNumber:
+          typeof pubMgr?.bankAccountNumber === 'string' ? pubMgr.bankAccountNumber : undefined,
+        bankAccountHolder:
+          typeof pubMgr?.bankAccountHolder === 'string' ? pubMgr.bankAccountHolder : undefined,
+        active: pubMgr ? pubMgr.active !== false : true,
+        managerUid:
+          typeof pubMgr?.managerUid === 'string'
+            ? pubMgr.managerUid
+            : typeof sess.managerUid === 'string'
+              ? sess.managerUid
+              : undefined,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (pubMgr && pubMgr.active !== false) {
+        upsertServerManagerFromRecord(matchedMgr);
+      }
+    }
     if (sess.role === 'cliente') {
       return {
         uid: String(sess.uid || sess.username || 'cliente'),
@@ -1317,6 +1388,11 @@ async function verifyStaffBearer(authHeader: string | undefined): Promise<StaffU
       email: String(sess.email || `@${sess.username || 'staff'}`),
       role: 'manager',
       manager: matchedMgr ? sanitizeManagerForAdmin(matchedMgr) : null,
+      clientMeta: {
+        nombre: typeof sess.nombre === 'string' ? sess.nombre : undefined,
+        empresa: typeof sess.empresa === 'string' ? sess.empresa : undefined,
+        credHash: typeof sess.credHash === 'string' ? sess.credHash : undefined,
+      },
     };
   }
 
@@ -2461,13 +2537,26 @@ async function startServer() {
     });
   });
 
+  // Zero-Config encrypted inbox & Firestore orders feed/status handlers for staff & PIN managers
+  app.get('/api/orders', (req: Request, res: Response) => {
+    void ordersHandler(req, res);
+  });
+  app.patch('/api/orders', (req: Request, res: Response) => {
+    void ordersHandler(req, res);
+  });
+
   // Create customer order (server-authoritative pricing + manager routing + instant admin/manager notification)
   app.post('/api/orders', async (req: Request, res: Response) => {
+    if (String(req.query.action || '') === 'init-inbox') {
+      void ordersHandler(req, res);
+      return;
+    }
     const body = req.body as {
       clientCode?: string;
       orderCode?: string;
       billingDate?: string;
       managerId?: string;
+      managerUid?: string;
       customerName?: string;
       customerPhone?: string;
       ruc?: string;
@@ -2533,43 +2622,60 @@ async function startServer() {
       ? store.managers.find((m) => m.id === requestedManagerId && m.active) || null
       : null;
 
-    if (
-      requestedManagerId &&
-      !assignedManager &&
-      /^[a-zA-Z0-9_-]{3,80}$/.test(requestedManagerId)
-    ) {
-      const publicMgrDoc = await fetchFirestoreDocRest(`publicManagers/${requestedManagerId}`);
+    let managerInboxId = '';
+    let managerInboxPublicKey = '';
+    const lookupManagerId = assignedManager?.id || requestedManagerId;
+
+    if (lookupManagerId && /^[a-zA-Z0-9_-]{3,80}$/.test(lookupManagerId)) {
+      const publicMgrDoc = await fetchFirestoreDocRest(`publicManagers/${lookupManagerId}`);
       if (publicMgrDoc && publicMgrDoc.active !== false) {
-        const hydratedMgr: StoredManager = {
-          id: String(publicMgrDoc.id || requestedManagerId),
-          managerName: String(publicMgrDoc.managerName || 'Gerente'),
-          companyName: String(publicMgrDoc.companyName || 'Sucursal'),
-          companyRuc:
-            typeof publicMgrDoc.companyRuc === 'string' ? publicMgrDoc.companyRuc : undefined,
-          logoUrl:
-            typeof publicMgrDoc.logoUrl === 'string' && publicMgrDoc.logoUrl.trim()
-              ? publicMgrDoc.logoUrl.trim()
-              : undefined,
-          whatsappNumber: String(publicMgrDoc.whatsappNumber || store.config.whatsappNumber),
-          paymentAlias:
-            typeof publicMgrDoc.paymentAlias === 'string' ? publicMgrDoc.paymentAlias : undefined,
-          bankName: typeof publicMgrDoc.bankName === 'string' ? publicMgrDoc.bankName : undefined,
-          bankAccountNumber:
-            typeof publicMgrDoc.bankAccountNumber === 'string'
-              ? publicMgrDoc.bankAccountNumber
-              : undefined,
-          bankAccountHolder:
-            typeof publicMgrDoc.bankAccountHolder === 'string'
-              ? publicMgrDoc.bankAccountHolder
-              : undefined,
-          active: true,
-          managerUid:
-            typeof publicMgrDoc.managerUid === 'string' ? publicMgrDoc.managerUid : undefined,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-        upsertServerManagerFromRecord(hydratedMgr);
-        assignedManager = hydratedMgr;
+        if (typeof publicMgrDoc.inboxId === 'string' && /^[a-f0-9]{64}$/.test(publicMgrDoc.inboxId)) {
+          managerInboxId = publicMgrDoc.inboxId;
+        }
+        if (
+          typeof publicMgrDoc.inboxPublicKey === 'string' &&
+          publicMgrDoc.inboxPublicKey.trim().length >= 64
+        ) {
+          managerInboxPublicKey = publicMgrDoc.inboxPublicKey.trim();
+        }
+        if (!assignedManager) {
+          const hydratedMgr: StoredManager = {
+            id: String(publicMgrDoc.id || lookupManagerId),
+            managerName: String(publicMgrDoc.managerName || 'Gerente'),
+            companyName: String(publicMgrDoc.companyName || 'Sucursal'),
+            companyRuc:
+              typeof publicMgrDoc.companyRuc === 'string' ? publicMgrDoc.companyRuc : undefined,
+            logoUrl:
+              typeof publicMgrDoc.logoUrl === 'string' && publicMgrDoc.logoUrl.trim()
+                ? publicMgrDoc.logoUrl.trim()
+                : undefined,
+            whatsappNumber: String(publicMgrDoc.whatsappNumber || store.config.whatsappNumber),
+            paymentAlias:
+              typeof publicMgrDoc.paymentAlias === 'string' ? publicMgrDoc.paymentAlias : undefined,
+            bankName: typeof publicMgrDoc.bankName === 'string' ? publicMgrDoc.bankName : undefined,
+            bankAccountNumber:
+              typeof publicMgrDoc.bankAccountNumber === 'string'
+                ? publicMgrDoc.bankAccountNumber
+                : undefined,
+            bankAccountHolder:
+              typeof publicMgrDoc.bankAccountHolder === 'string'
+                ? publicMgrDoc.bankAccountHolder
+                : undefined,
+            active: true,
+            managerUid:
+              typeof publicMgrDoc.managerUid === 'string' ? publicMgrDoc.managerUid : undefined,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          upsertServerManagerFromRecord(hydratedMgr);
+          assignedManager = hydratedMgr;
+        } else if (
+          typeof publicMgrDoc.managerUid === 'string' &&
+          !assignedManager.managerUid
+        ) {
+          assignedManager.managerUid = publicMgrDoc.managerUid;
+          upsertServerManagerFromRecord(assignedManager);
+        }
       }
     }
 
@@ -2799,6 +2905,73 @@ async function startServer() {
     saveStore();
 
     const publicOrder = sanitizeOrderForClient(newOrder);
+
+    let persistedToFirestore = false;
+    if (firebaseTarget) {
+      const resolvedMgrUid =
+        assignedManager?.managerUid ||
+        (body.managerUid && /^[a-zA-Z0-9_-]{1,128}$/.test(String(body.managerUid).trim())
+          ? String(body.managerUid).trim()
+          : undefined);
+      const fsOrderPayload: Record<string, unknown> = {
+        id: orderId,
+        orderCode,
+        ...(resolvedClientCode ? { clientCode: resolvedClientCode } : {}),
+        ownerUid: 'public_whatsapp',
+        customerName,
+        customerPhone,
+        ...(ruc && ruc.length >= 4 ? { ruc } : {}),
+        ...(billingDate ? { billingDate } : {}),
+        ...(assignedManager?.id ? { managerId: assignedManager.id } : {}),
+        ...(resolvedMgrUid ? { managerUid: resolvedMgrUid } : {}),
+        ...(customerEmail && customerEmail.includes('@') ? { customerEmail } : {}),
+        shippingAddress,
+        ...(locationUrl && /^https:\/\/[^\s]+$/.test(locationUrl) ? { locationUrl } : {}),
+        ...(notes ? { notes } : {}),
+        itemIds: verifiedItems.map((i) => i.productId),
+        itemQtys: verifiedItems.map((i) => Math.max(1, Math.round(i.quantity))),
+        totalCents: Math.max(0, Math.round(totalCents)),
+        currency: newOrder.currency,
+        status: 'pending_payment',
+        paymentMethod,
+        paymentStatus: 'unpaid',
+      };
+      const fsCommit = await firestoreRestCommit([
+        {
+          path: `orders/${orderId}`,
+          data: fsOrderPayload,
+          serverTimeFields: ['createdAt', 'updatedAt'],
+        },
+      ]).catch(() => ({ ok: false }));
+      persistedToFirestore = Boolean(fsCommit.ok);
+
+      if (managerInboxId && managerInboxPublicKey) {
+        try {
+          const envelope = encryptOrderEnvelopeServer(publicOrder, managerInboxPublicKey);
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const inboxDoc = (await firestoreRestGetDoc(`orderInboxes/${managerInboxId}`)) as Record<
+              string,
+              unknown
+            > | null;
+            if (!inboxDoc) break;
+            const prevItems = Array.isArray(inboxDoc.items) ? inboxDoc.items : [];
+            const nextItems = [...prevItems.slice(-99), envelope];
+            const inboxCommit = await firestoreRestCommit([
+              {
+                path: `orderInboxes/${managerInboxId}`,
+                data: { items: nextItems },
+                updateMaskFields: ['items'],
+                serverTimeFields: ['updatedAt'],
+              },
+            ]);
+            if (inboxCommit.ok) break;
+          }
+        } catch {
+          // Non-fatal if encrypted inbox append fails
+        }
+      }
+    }
+
     broadcastEvent({ role: 'admin', managerId: assignedManager?.id }, 'order:created', publicOrder);
 
     await dispatchPushNotification({
@@ -2817,6 +2990,7 @@ async function startServer() {
       accessToken,
       trackingUrl,
       whatsappOrderUrl,
+      persistedToFirestore,
     });
   });
 

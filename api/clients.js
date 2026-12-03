@@ -10,6 +10,7 @@ import {
   signSessionToken,
   verifyAnySessionCaller,
 } from './_firebase.js';
+import { unwrapPrivateKeyForCredHash, wrapPrivateKeyForCredHash } from './orders.js';
 
 function normalizeDigits(raw) {
   return String(raw || '').replace(/[^\d]/g, '');
@@ -397,6 +398,18 @@ export default async function handler(req, res) {
         const oldDirDoc = isRotatingPin
           ? await firestoreRestGetDoc(`managerClientDirectories/${oldCredHash}`)
           : null;
+        const oldOrderKeyDoc = isRotatingPin
+          ? await firestoreRestGetDoc(`managerOrderKeys/${oldCredHash}`)
+          : null;
+        let rotatedEncryptedPrivateKey = null;
+        if (isRotatingPin && oldOrderKeyDoc?.encryptedPrivateKey) {
+          try {
+            const pem = unwrapPrivateKeyForCredHash(oldOrderKeyDoc.encryptedPrivateKey, oldCredHash);
+            rotatedEncryptedPrivateKey = wrapPrivateKeyForCredHash(pem, newCredHash);
+          } catch {
+            rotatedEncryptedPrivateKey = null;
+          }
+        }
 
         const permitExpiresAt = new Date(Date.now() + 60_000);
         const permitWrites = [
@@ -420,6 +433,12 @@ export default async function handler(req, res) {
             permitWrites.push(
               buildPinPermitWrite(`w_md_${newCredHash}`, oldCredHash, managerId, newCredHash, 'write', permitExpiresAt),
               buildPinPermitWrite(`del_md_${oldCredHash}`, oldCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+            );
+          }
+          if (oldOrderKeyDoc && rotatedEncryptedPrivateKey) {
+            permitWrites.push(
+              buildPinPermitWrite(`w_ok_${newCredHash}`, oldCredHash, managerId, newCredHash, 'write', permitExpiresAt),
+              buildPinPermitWrite(`del_ok_${oldCredHash}`, oldCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
             );
           }
         }
@@ -506,6 +525,26 @@ export default async function handler(req, res) {
               { deletePath: `managerClientDirectories/${oldCredHash}` }
             );
           }
+          if (oldOrderKeyDoc && rotatedEncryptedPrivateKey) {
+            targetWrites.push(
+              {
+                path: `managerOrderKeys/${newCredHash}`,
+                data: {
+                  id: newCredHash,
+                  managerId,
+                  inboxId: String(oldOrderKeyDoc.inboxId),
+                  inboxPublicKey: String(oldOrderKeyDoc.inboxPublicKey),
+                  encryptedPrivateKey: rotatedEncryptedPrivateKey,
+                  statusOverrides:
+                    oldOrderKeyDoc.statusOverrides && typeof oldOrderKeyDoc.statusOverrides === 'object'
+                      ? oldOrderKeyDoc.statusOverrides
+                      : {},
+                },
+                serverTimeFields: ['updatedAt'],
+              },
+              { deletePath: `managerOrderKeys/${oldCredHash}` }
+            );
+          }
         }
 
         const commit2 = await firestoreRestCommit(targetWrites);
@@ -589,6 +628,7 @@ export default async function handler(req, res) {
                 ? nextPaymentFields.bankAccountHolder || undefined
                 : pubMgr?.bankAccountHolder || undefined,
             active: resolvedActive,
+            managerUid: pubMgr?.managerUid || caller.managerUid || undefined,
             createdAt: nowIso,
             updatedAt: nowIso,
           },
@@ -901,6 +941,23 @@ export default async function handler(req, res) {
               )
             : null;
 
+        let personalWrappedOrderKey = null;
+        let gerenteOrderKeyDoc = null;
+        if (targetRole === 'personal' && newCredHash) {
+          gerenteOrderKeyDoc = await firestoreRestGetDoc(`managerOrderKeys/${managerCredHash}`);
+          if (gerenteOrderKeyDoc?.encryptedPrivateKey) {
+            try {
+              const pem = unwrapPrivateKeyForCredHash(
+                gerenteOrderKeyDoc.encryptedPrivateKey,
+                managerCredHash
+              );
+              personalWrappedOrderKey = wrapPrivateKeyForCredHash(pem, newCredHash);
+            } catch {
+              personalWrappedOrderKey = null;
+            }
+          }
+        }
+
         const permitExpiresAt = new Date(Date.now() + 60_000);
         const permitWrites = [
           buildPinPermitWrite(`w_u_${clientId}`, managerCredHash, managerId, clientId, 'write', permitExpiresAt),
@@ -912,6 +969,11 @@ export default async function handler(req, res) {
           if (targetRole === 'cliente') {
             permitWrites.push(
               buildPinPermitWrite(`w_s_${newCredHash}`, managerCredHash, managerId, newCredHash, 'write', permitExpiresAt)
+            );
+          }
+          if (targetRole === 'personal' && personalWrappedOrderKey && gerenteOrderKeyDoc?.inboxId) {
+            permitWrites.push(
+              buildPinPermitWrite(`w_ok_${newCredHash}`, managerCredHash, managerId, newCredHash, 'write', permitExpiresAt)
             );
           }
         }
@@ -927,6 +989,10 @@ export default async function handler(req, res) {
           if (oldRole === 'cliente') {
             permitWrites.push(
               buildPinPermitWrite(`del_s_${oldCredHash}`, managerCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
+            );
+          } else if (oldRole === 'personal') {
+            permitWrites.push(
+              buildPinPermitWrite(`del_ok_${oldCredHash}`, managerCredHash, managerId, oldCredHash, 'delete', permitExpiresAt)
             );
           }
         }
@@ -1057,6 +1123,25 @@ export default async function handler(req, res) {
                 serverTimeFields: ['updatedAt'],
               });
             }
+
+            if (targetRole === 'personal' && personalWrappedOrderKey && gerenteOrderKeyDoc?.inboxId) {
+              writes.push({
+                path: `managerOrderKeys/${newCredHash}`,
+                data: {
+                  id: newCredHash,
+                  managerId,
+                  inboxId: String(gerenteOrderKeyDoc.inboxId),
+                  inboxPublicKey: String(gerenteOrderKeyDoc.inboxPublicKey),
+                  encryptedPrivateKey: personalWrappedOrderKey,
+                  statusOverrides:
+                    gerenteOrderKeyDoc.statusOverrides &&
+                    typeof gerenteOrderKeyDoc.statusOverrides === 'object'
+                      ? gerenteOrderKeyDoc.statusOverrides
+                      : {},
+                },
+                serverTimeFields: ['updatedAt'],
+              });
+            }
           }
 
           if (emailHash) {
@@ -1079,6 +1164,8 @@ export default async function handler(req, res) {
             writes.push({ deletePath: `pinAccess/${oldCredHash}` });
             if (oldRole === 'cliente') {
               writes.push({ deletePath: `clientPortalSnapshots/${oldCredHash}` });
+            } else if (oldRole === 'personal') {
+              writes.push({ deletePath: `managerOrderKeys/${oldCredHash}` });
             }
           }
           if (oldEmailHash && oldEmailHash !== emailHash) {
@@ -1133,6 +1220,10 @@ export default async function handler(req, res) {
             permitWrites.push(
               buildPinPermitWrite(`del_s_${credHash}`, managerCredHash, managerId, credHash, 'delete', permitExpiresAt)
             );
+          } else if (oldRole === 'personal') {
+            permitWrites.push(
+              buildPinPermitWrite(`del_ok_${credHash}`, managerCredHash, managerId, credHash, 'delete', permitExpiresAt)
+            );
           }
         }
         if (emailHash) {
@@ -1166,6 +1257,8 @@ export default async function handler(req, res) {
           deleteWrites.push({ deletePath: `pinAccess/${credHash}` });
           if (oldRole === 'cliente') {
             deleteWrites.push({ deletePath: `clientPortalSnapshots/${credHash}` });
+          } else if (oldRole === 'personal') {
+            deleteWrites.push({ deletePath: `managerOrderKeys/${credHash}` });
           }
         }
         if (emailHash) {

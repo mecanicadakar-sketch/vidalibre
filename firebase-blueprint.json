@@ -437,6 +437,15 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "inboxId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "inboxPublicKey": {
+          "type": "string",
+          "maxLength": 1024
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -869,6 +878,69 @@
         }
       },
       "required": ["id", "ip", "intentos", "updatedAt"]
+    },
+    "OrderInbox": {
+      "title": "OrderInbox",
+      "description": "Zero-knowledge hybrid-encrypted order inbox keyed by unguessable 64-hex inboxId (stores ciphertext envelopes only, zero PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "items": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "managerId", "items", "updatedAt"]
+    },
+    "ManagerOrderKey": {
+      "title": "ManagerOrderKey",
+      "description": "AES-256-GCM wrapped RSA private key and order status overrides keyed by staff credential SHA-256 hash.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "inboxId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "inboxPublicKey": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "encryptedPrivateKey": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "statusOverrides": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "managerId", "inboxId", "inboxPublicKey", "encryptedPrivateKey", "updatedAt"]
     }
   },
   "firestore": {
@@ -931,6 +1003,14 @@
     "/userProfiles/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profiles and channel-specific notification preferences."
+    },
+    "/orderInboxes/{inboxId}": {
+      "schema": { "$ref": "#/entities/OrderInbox" },
+      "description": "Encrypted order dropbox keyed by unguessable inboxId for zero-config PIN Gerente and Personal sessions."
+    },
+    "/managerOrderKeys/{credHash}": {
+      "schema": { "$ref": "#/entities/ManagerOrderKey" },
+      "description": "Encrypted RSA private key and order status overrides keyed by staff credential SHA-256 hash."
     }
   }
 }

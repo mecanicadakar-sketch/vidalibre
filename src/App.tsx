@@ -287,7 +287,14 @@ export default function App() {
     []
   );
 
-  const [staffManager, setStaffManager] = useState<Manager | null>(null);
+  const [staffManager, setStaffManager] = useState<Manager | null>(() => {
+    try {
+      const meta = readStoredClientSessionMeta();
+      return meta?.manager || null;
+    } catch {
+      return null;
+    }
+  });
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [adminManagers, setAdminManagers] = useState<Manager[]>([]);
   const [adminLogs, setAdminLogs] = useState<WhatsAppMessageLog[]>([]);
@@ -745,6 +752,92 @@ export default function App() {
     );
   }
 
+  const SEEN_ORDERS_STORAGE_KEY = 'vidalibre_seen_order_ids';
+
+  const readSeenOrderIds = useCallback((): Set<string> => {
+    try {
+      const raw = window.sessionStorage.getItem(SEEN_ORDERS_STORAGE_KEY);
+      if (!raw) return new Set();
+      const arr = JSON.parse(raw) as unknown;
+      return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  }, []);
+
+  const writeSeenOrderIds = useCallback((ids: Set<string>) => {
+    try {
+      window.sessionStorage.setItem(
+        SEEN_ORDERS_STORAGE_KEY,
+        JSON.stringify(Array.from(ids).slice(-200))
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const notifyForUnseenOrders = useCallback(
+    (ordersList: Order[], explicitAdded: Order[] = []) => {
+      const validOrders = (ordersList || []).filter((o): o is Order => Boolean(o?.id));
+      const seen = readSeenOrderIds();
+      const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
+      const toNotifyMap = new Map<string, Order>();
+
+      for (const ord of explicitAdded) {
+        if (ord?.id && !seen.has(ord.id)) {
+          toNotifyMap.set(ord.id, ord);
+        }
+      }
+      for (const ord of validOrders) {
+        if (!ord?.id || seen.has(ord.id)) continue;
+        const createdMs = Date.parse(ord.createdAt || '');
+        if (
+          ord.status === 'pending_payment' &&
+          (!Number.isFinite(createdMs) || createdMs >= cutoffMs)
+        ) {
+          toNotifyMap.set(ord.id, ord);
+        } else {
+          seen.add(ord.id);
+        }
+      }
+
+      for (const ord of toNotifyMap.values()) {
+        seen.add(ord.id);
+      }
+      writeSeenOrderIds(seen);
+
+      const notifyList = Array.from(toNotifyMap.values());
+      if (notifyList.length === 0) return;
+
+      const newNotifs: RealtimeNotification[] = notifyList.map((order) => ({
+        id: `fs_order_${order.id}`,
+        title: `Nuevo pedido · ${order.orderCode}`,
+        body: `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`,
+        orderId: order.id,
+        orderCode: order.orderCode,
+        managerId: order.managerId,
+        role: 'admin',
+        timestamp: order.createdAt || new Date().toISOString(),
+        read: false,
+      }));
+
+      setAdminNotifications((prev) => {
+        const existingIds = new Set(prev.filter((n) => Boolean(n?.id)).map((n) => n.id));
+        const uniqueNew = newNotifs.filter((n) => !existingIds.has(n.id));
+        return uniqueNew.length > 0 ? [...uniqueNew, ...prev].slice(0, 50) : prev;
+      });
+
+      for (const order of notifyList.slice(0, 3)) {
+        const title = `Nuevo pedido · ${order.orderCode}`;
+        const body = `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`;
+        pushToast(title, body);
+        showLocalBrowserNotification(title, body, '/?vista=admin', `order-${order.id}`);
+      }
+      playOrderNotificationSound();
+    },
+    [pushToast, readSeenOrderIds, writeSeenOrderIds]
+  );
+
   function handleOrderCreated(payload: {
     order: Order;
     accessToken: string;
@@ -762,21 +855,36 @@ export default function App() {
     setCustomerWhatsappUrl(payload.whatsappOrderUrl);
     setView('tracking');
 
+    const preservedManagerId = activeManagerId || staffManager?.id || clientSessionMeta?.manager?.id || payload.order.managerId;
     const urlParams = new URLSearchParams({
       pedido: payload.order.id,
       token: payload.accessToken,
     });
+    if (preservedManagerId) {
+      urlParams.set('gerente', preservedManagerId);
+    }
     if (clientPortalOnlyMode) {
       urlParams.set('vista', 'cliente');
       urlParams.set('solo', '1');
-      if (activeManagerId) urlParams.set('gerente', activeManagerId);
     } else if (catalogOnlyMode) {
       urlParams.set('catalogo', '1');
       urlParams.set('solo', '1');
-      if (activeManagerId) urlParams.set('gerente', activeManagerId);
     }
     const newUrl = `/?${urlParams.toString()}`;
     window.history.replaceState({}, '', newUrl);
+
+    if (user || managerToken) {
+      const sameManager =
+        !payload.order.managerId ||
+        !staffManager?.id ||
+        payload.order.managerId === staffManager.id;
+      if (sameManager) {
+        setAdminOrders((prev) =>
+          prev.some((o) => o?.id === payload.order.id) ? prev : [payload.order, ...prev]
+        );
+        notifyForUnseenOrders([payload.order], [payload.order]);
+      }
+    }
 
     void loadPublicCatalog();
 
@@ -880,6 +988,22 @@ export default function App() {
     }
   }
 
+  const handleResetAdminSession = useCallback(() => {
+    setAdminOrders([]);
+    setAdminManagers([]);
+    setAdminLogs([]);
+    setAdminNotifications([]);
+    try {
+      window.sessionStorage.removeItem(SEEN_ORDERS_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleMarkNotificationsRead = useCallback(() => {
+    setAdminNotifications((prev) => prev.map((n) => (n ? { ...n, read: true } : n)));
+  }, []);
+
   const handleSyncDashboardData = useCallback(
     (data: {
       orders: Order[];
@@ -889,15 +1013,17 @@ export default function App() {
       whatsappLogs: WhatsAppMessageLog[];
       notifications: RealtimeNotification[];
     }) => {
-      setAdminOrders((prev) => {
-        const incomingOrders = (data.orders || []).filter((o): o is Order => Boolean(o?.id));
-        if (incomingOrders.length === 0) return prev;
-        const incomingMap = new Map(incomingOrders.map((o) => [o.id, o]));
-        const preserved = prev.filter((o) => o?.id && !incomingMap.has(o.id));
-        return [...incomingOrders, ...preserved].sort((a, b) =>
-          b.createdAt.localeCompare(a.createdAt)
-        );
-      });
+      const incomingOrders = (data.orders || []).filter((o): o is Order => Boolean(o?.id));
+      if (incomingOrders.length > 0) {
+        setAdminOrders((prev) => {
+          const incomingMap = new Map(incomingOrders.map((o) => [o.id, o]));
+          const preserved = prev.filter((o) => o?.id && !incomingMap.has(o.id));
+          return [...incomingOrders, ...preserved].sort((a, b) =>
+            b.createdAt.localeCompare(a.createdAt)
+          );
+        });
+        notifyForUnseenOrders(incomingOrders, []);
+      }
       setProducts((data.products || []).filter((p): p is Product => Boolean(p?.id)));
       setConfig(data.config);
       if (data.managers) {
@@ -915,7 +1041,7 @@ export default function App() {
         });
       }
     },
-    []
+    [notifyForUnseenOrders]
   );
 
   const handleRealtimeFirestoreOrders = useCallback(
@@ -930,39 +1056,15 @@ export default function App() {
         );
       });
 
-      if (validAddedOrders.length > 0) {
-        const newNotifs: RealtimeNotification[] = validAddedOrders.map((order) => ({
-          id: `fs_order_${order.id}`,
-          title: `Nuevo pedido · ${order.orderCode}`,
-          body: `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`,
-          orderId: order.id,
-          orderCode: order.orderCode,
-          managerId: order.managerId,
-          role: 'admin',
-          timestamp: order.createdAt || new Date().toISOString(),
-          read: false,
-        }));
-
-        setAdminNotifications((prev) => {
-          const existingIds = new Set(prev.filter((n) => Boolean(n?.id)).map((n) => n.id));
-          const uniqueNew = newNotifs.filter((n) => !existingIds.has(n.id));
-          return uniqueNew.length > 0 ? [...uniqueNew, ...prev].slice(0, 50) : prev;
-        });
-
-        for (const order of validAddedOrders) {
-          const title = `Nuevo pedido · ${order.orderCode}`;
-          const body = `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`;
-          pushToast(title, body);
-          showLocalBrowserNotification(title, body, '/?vista=admin', `order-${order.id}`);
-        }
-        playOrderNotificationSound();
-      }
+      notifyForUnseenOrders(validFsOrders, validAddedOrders);
     },
-    [pushToast]
+    [notifyForUnseenOrders]
   );
 
-  const brandingManager: PublicManagerProfile | null = activeManager || staffManager;
-  const effectiveManagerId = activeManagerId || staffManager?.id || null;
+  const brandingManager: PublicManagerProfile | null =
+    activeManager || staffManager || clientSessionMeta?.manager || null;
+  const effectiveManagerId =
+    activeManagerId || staffManager?.id || clientSessionMeta?.manager?.id || null;
   const displayedStoreName = brandingManager?.companyName || config.storeName;
   const displayedWhatsapp = brandingManager?.whatsappNumber || config.whatsappNumber;
   const displayedLogoUrl =
@@ -1229,6 +1331,8 @@ export default function App() {
             onSyncDashboardData={handleSyncDashboardData}
             onMergeRealtimeOrders={handleRealtimeFirestoreOrders}
             onNotifyToast={pushToast}
+            onResetAdminSession={handleResetAdminSession}
+            onMarkNotificationsRead={handleMarkNotificationsRead}
           />
         )}
       </main>
