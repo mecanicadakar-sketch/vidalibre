@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Banknote,
   Check,
+  CheckCircle2,
   Copy,
   CreditCard,
   MessageCircle,
@@ -42,6 +43,7 @@ interface PosCashierTicketViewProps {
   effectiveManager?: Manager | PublicManagerProfile | null;
   managers: Manager[];
   selectedOrderForCaja: Order | null;
+  preloadNonce?: number;
   whatsappCloudConfigured: boolean;
   cashierName?: string;
   onSelectOrderForCaja: (order: Order) => void;
@@ -80,6 +82,7 @@ export function PosCashierTicketView({
   effectiveManager,
   managers,
   selectedOrderForCaja,
+  preloadNonce = 0,
   whatsappCloudConfigured,
   cashierName,
   onSelectOrderForCaja,
@@ -90,6 +93,9 @@ export function PosCashierTicketView({
 
   // Editable POS Register State for the currently loaded order
   const [loadedOrderId, setLoadedOrderId] = useState<string | null>(null);
+  const loadedNonceRef = useRef<number>(preloadNonce);
+  const registerFormRef = useRef<HTMLFormElement>(null);
+  const ticketPanelRef = useRef<HTMLDivElement>(null);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerRuc, setCustomerRuc] = useState('');
@@ -120,7 +126,7 @@ export function PosCashierTicketView({
     );
   }, [orders, selectedOrderForCaja]);
 
-  // Populate POS register whenever a different order is loaded
+  // Populate POS register whenever a different order is loaded or preloadNonce advances
   useEffect(() => {
     if (!activeOrder) {
       setLoadedOrderId(null);
@@ -128,8 +134,8 @@ export function PosCashierTicketView({
       setEmittedTicket(null);
       return;
     }
-    if (loadedOrderId === activeOrder.id) {
-      // Keep current ticket preview updated if order already has ticketNumber
+    const nonceChanged = loadedNonceRef.current !== preloadNonce;
+    if (loadedOrderId === activeOrder.id && !nonceChanged) {
       if (activeOrder.ticketNumber && !emittedTicket) {
         const orderMgr =
           (activeOrder.managerId && managers.find((m) => m?.id === activeOrder.managerId)) ||
@@ -147,6 +153,7 @@ export function PosCashierTicketView({
       return;
     }
 
+    loadedNonceRef.current = preloadNonce;
     const isZeroDecimal = activeOrder.currency === 'PYG';
     setLoadedOrderId(activeOrder.id);
     setCustomerName(activeOrder.customerName || '');
@@ -178,7 +185,22 @@ export function PosCashierTicketView({
     } else {
       setEmittedTicket(null);
     }
-  }, [activeOrder, loadedOrderId, products, managers, effectiveManager, config, cashierName, emittedTicket]);
+    if (nonceChanged && typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        registerFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    }
+  }, [
+    activeOrder,
+    loadedOrderId,
+    preloadNonce,
+    products,
+    managers,
+    effectiveManager,
+    config,
+    cashierName,
+    emittedTicket,
+  ]);
 
   const queueOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase();
@@ -233,7 +255,12 @@ export function PosCashierTicketView({
       emittedTicket.orderId === activeOrder.id &&
       emittedTicket.totalCents === totalCents &&
       emittedTicket.items.length === posItems.length &&
-      emittedTicket.paymentMethod === paymentMethod
+      emittedTicket.paymentMethod === paymentMethod &&
+      emittedTicket.customerName === (customerName.trim() || activeOrder.customerName) &&
+      emittedTicket.customerPhone === (customerPhone.trim() || activeOrder.customerPhone) &&
+      (emittedTicket.ruc || '') === customerRuc.trim() &&
+      (emittedTicket.shippingAddress || '') ===
+        (shippingAddress.trim() || activeOrder.shippingAddress)
     ) {
       return emittedTicket;
     }
@@ -378,17 +405,32 @@ export function PosCashierTicketView({
       });
       if (result) {
         setEmittedTicket(result.ticket);
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          window.setTimeout(() => {
+            ticketPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        }
       }
     } finally {
       setSubmitting(false);
     }
   }
 
+  const isNewOrder = (ord: Order | null | undefined) =>
+    Boolean(
+      ord &&
+        ord.status === 'pending_payment' &&
+        ord.paymentStatus === 'unpaid' &&
+        !ord.ticketNumber
+    );
+
   const activeCurrency = activeOrder?.currency || config.currency;
   const isZeroDecimal = activeCurrency === 'PYG';
   const waTicketUrl = previewTicket
     ? previewTicket.whatsappUrl || buildTicketWhatsappUrl(previewTicket)
     : '#';
+  const ticketLogoUrl =
+    previewTicket?.companyLogoUrl || effectiveManager?.logoUrl || config.logoUrl;
 
   return (
     <div className="space-y-6">
@@ -467,6 +509,11 @@ export function PosCashierTicketView({
                           <span className="font-mono-num font-semibold text-stone-900">
                             {ord.orderCode}
                           </span>
+                          {isNewOrder(ord) && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[10px] font-semibold">
+                              Pedido nuevo
+                            </span>
+                          )}
                           {ord.ticketNumber && (
                             <span className="font-mono-num text-[11px] font-medium text-emerald-900 bg-emerald-100/80 px-1.5 py-0.5 rounded">
                               {ord.ticketNumber}
@@ -509,14 +556,33 @@ export function PosCashierTicketView({
                 No hay pedidos recibidos cargados en Caja
               </p>
               <p className="text-xs text-stone-500">
-                Cuando recibas un pedido desde el catálogo, aparecerá arriba o podrás enviarlo directo con el botón «Cargar en Caja».
+                Cuando recibas un pedido desde el catálogo, aparecerá arriba o podrás enviarlo directo con el botón «Facturar y generar ticket».
               </p>
             </div>
           ) : (
             <form
+              ref={registerFormRef}
               onSubmit={handleCheckoutAndEmitTicket}
-              className="bg-white border border-stone-200 rounded-2xl p-5 sm:p-6 space-y-5"
+              className="bg-white border border-stone-200 rounded-2xl p-5 sm:p-6 space-y-5 scroll-mt-20"
             >
+              {/* Preloaded summary banner */}
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-950">
+                <span>
+                  Datos del cliente y {posItems.length}{' '}
+                  {posItems.length === 1 ? 'producto precargado' : 'productos precargados'} listos
+                  para facturar y reenviar por WhatsApp.
+                </span>
+                {isNewOrder(activeOrder) ? (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[11px] font-semibold">
+                    Pedido nuevo
+                  </span>
+                ) : activeOrder.ticketNumber ? (
+                  <span className="font-mono-num inline-flex items-center px-2 py-0.5 rounded bg-white text-emerald-900 border border-emerald-300 text-[11px] font-semibold">
+                    {activeOrder.ticketNumber} · PAGADO
+                  </span>
+                ) : null}
+              </div>
+
               {/* Customer Header Block */}
               <div className="pb-4 border-b border-stone-200 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -877,10 +943,10 @@ export function PosCashierTicketView({
                   <Receipt className="w-4 h-4" />
                   <span>
                     {submitting
-                      ? 'Procesando cobro...'
+                      ? 'Generando factura y ticket...'
                       : activeOrder.paymentStatus === 'paid' && activeOrder.ticketNumber
-                        ? 'Actualizar cobro y reemitir Ticket'
-                        : 'Cobrar y Emitir Ticket'}
+                        ? 'Actualizar factura y reemitir ticket'
+                        : 'Facturar y generar ticket'}
                   </span>
                 </button>
               </div>
@@ -889,7 +955,7 @@ export function PosCashierTicketView({
         </div>
 
         {/* RIGHT COLUMN: Printable Sale Ticket + WhatsApp Client Dispatch */}
-        <div className="lg:col-span-5 space-y-4">
+        <div ref={ticketPanelRef} className="lg:col-span-5 space-y-4 scroll-mt-20">
           {!previewTicket ? (
             <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center space-y-2 no-print">
               <Receipt className="w-8 h-8 text-stone-400 mx-auto" />
@@ -907,9 +973,9 @@ export function PosCashierTicketView({
               >
                 {/* Ticket Brand Header */}
                 <div className="text-center border-b border-dashed border-stone-300 pb-4 space-y-1.5">
-                  {previewTicket.companyLogoUrl && (
+                  {ticketLogoUrl && (
                     <img
-                      src={resolveAssetUrl(previewTicket.companyLogoUrl)}
+                      src={resolveAssetUrl(ticketLogoUrl)}
                       alt={previewTicket.companyName}
                       referrerPolicy="no-referrer"
                       onError={(e) => {
@@ -1049,6 +1115,16 @@ export function PosCashierTicketView({
 
               {/* Ticket Dispatch & Print Actions */}
               <div className="bg-white border border-stone-200 rounded-2xl p-4 space-y-2.5 no-print">
+                {previewTicket.paymentStatus === 'paid' && (
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-[11px] font-medium text-emerald-950 flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                    <span>
+                      Ticket <strong>{previewTicket.ticketNumber}</strong> generado con cliente y
+                      productos precargados. Listo para reenviar por WhatsApp.
+                    </span>
+                  </div>
+                )}
+
                 <a
                   href={waTicketUrl}
                   target="_blank"
@@ -1056,7 +1132,11 @@ export function PosCashierTicketView({
                   className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
                 >
                   <MessageCircle className="w-4 h-4 shrink-0" />
-                  <span>Reenviar ticket al cliente por WhatsApp</span>
+                  <span>
+                    {previewTicket.customerPhone
+                      ? `Reenviar ticket por WhatsApp (${previewTicket.customerPhone})`
+                      : 'Reenviar ticket por WhatsApp'}
+                  </span>
                 </a>
 
                 <div className="grid grid-cols-2 gap-2.5">

@@ -245,6 +245,17 @@ function applyOverrideToOrder(order, override) {
     ...order,
     status: nextStatus,
     paymentStatus: nextPaymentStatus,
+    ...(override.customerName ? { customerName: String(override.customerName) } : {}),
+    ...(override.customerPhone ? { customerPhone: String(override.customerPhone) } : {}),
+    ...(override.ruc ? { ruc: String(override.ruc) } : {}),
+    ...(override.shippingAddress ? { shippingAddress: String(override.shippingAddress) } : {}),
+    ...(VALID_PAYMENT_METHODS.has(String(override.paymentMethod))
+      ? { paymentMethod: String(override.paymentMethod) }
+      : {}),
+    ...(typeof override.totalCents === 'number' ? { totalCents: override.totalCents } : {}),
+    ...(Array.isArray(override.saleTicket?.items) && override.saleTicket.items.length > 0
+      ? { items: override.saleTicket.items }
+      : {}),
     ...(override.ticketNumber ? { ticketNumber: String(override.ticketNumber) } : {}),
     ...(typeof override.discountCents === 'number'
       ? { discountCents: override.discountCents }
@@ -1047,6 +1058,24 @@ export default async function handler(req, res) {
         const nextOverride = {
           status: nextStatus,
           paymentStatus: nextPaymentStatus,
+          ...(mode === 'pos-checkout' && body.customerName
+            ? { customerName: String(body.customerName).trim().slice(0, 120) }
+            : {}),
+          ...(mode === 'pos-checkout' && body.customerPhone
+            ? { customerPhone: String(body.customerPhone).trim().slice(0, 24) }
+            : {}),
+          ...(mode === 'pos-checkout' && body.ruc
+            ? { ruc: String(body.ruc).trim().slice(0, 32) }
+            : {}),
+          ...(mode === 'pos-checkout' && body.shippingAddress
+            ? { shippingAddress: String(body.shippingAddress).trim().slice(0, 300) }
+            : {}),
+          ...(mode === 'pos-checkout' && VALID_PAYMENT_METHODS.has(String(body.paymentMethod))
+            ? { paymentMethod: String(body.paymentMethod) }
+            : {}),
+          ...(mode === 'pos-checkout' && typeof body.totalCents === 'number'
+            ? { totalCents: Math.max(0, Math.round(body.totalCents)) }
+            : {}),
           ...(body.note ? { note: String(body.note).slice(0, 240) } : {}),
           ...(body.ticketNumber ? { ticketNumber: String(body.ticketNumber).slice(0, 32) } : {}),
           ...(typeof body.discountCents === 'number'
