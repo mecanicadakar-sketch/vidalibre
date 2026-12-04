@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { signInWithPopup, signOut, type User } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Check, Copy, ExternalLink, Eye, EyeOff, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type {
   AdminRoleInfo,
   IpCheckStatus,
@@ -13,8 +13,11 @@ import { apiFetch } from '../lib/api.ts';
 import {
   auth,
   db,
+  FIREBASE_AUTH_SETTINGS_URL,
+  formatFirebaseGoogleAuthError,
   googleProvider,
   handleFirestoreError,
+  isUnauthorizedDomainError,
   OperationType,
   setAuthPersistenceMode,
   signInWithServerCustomToken,
@@ -112,6 +115,8 @@ export function LoginForm({
   const [submittingPin, setSubmittingPin] = useState(false);
   const [submittingGoogle, setSubmittingGoogle] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [localDenied, setLocalDenied] = useState<{
     email: string;
     reason: ManagerLookupResult['status'] | null;
@@ -143,6 +148,7 @@ export function LoginForm({
 
   async function handleGoogleLogin() {
     setAuthError(null);
+    setUnauthorizedDomain(null);
     setLocalDenied(null);
     setSubmittingGoogle(true);
     try {
@@ -221,9 +227,11 @@ export function LoginForm({
 
       onGoogleAuthenticated?.(fbUser, resolution.roleInfo);
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.'
-      );
+      if (isUnauthorizedDomainError(err)) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedDomain(host || 'este dominio');
+      }
+      setAuthError(formatFirebaseGoogleAuthError(err));
     } finally {
       setSubmittingGoogle(false);
     }
@@ -232,6 +240,7 @@ export function LoginForm({
   async function handlePinSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
+    setUnauthorizedDomain(null);
     setLocalDenied(null);
 
     if (ipStatus?.bloqueado) {
@@ -446,6 +455,10 @@ export function LoginForm({
                   onClick={() => {
                     setLoginTabRole(tabKey);
                     setAuthError(null);
+                    setUnauthorizedDomain(null);
+                    setLocalDenied(null);
+                    setUsername('');
+                    setPin('');
                   }}
                   className={`min-h-[42px] px-2 py-2 text-xs font-semibold rounded-lg transition-colors ${
                     selected
@@ -518,10 +531,57 @@ export function LoginForm({
           </div>
         )}
 
-        {displayedError && (
-          <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
-            {displayedError}
-          </p>
+        {unauthorizedDomain ? (
+          <div className="text-xs bg-amber-50 border border-amber-300 text-amber-950 rounded-xl p-4 space-y-2.5">
+            <p className="font-semibold text-rose-900">
+              Dominio aún no autorizado en Firebase Auth ({unauthorizedDomain})
+            </p>
+            <p className="leading-relaxed text-amber-950">
+              Para usar <strong>Continuar con Google</strong> en{' '}
+              <span className="font-mono-num font-semibold">{unauthorizedDomain}</span>, autoriza este dominio una sola vez en tu proyecto Firebase:
+            </p>
+            <ol className="list-decimal list-inside space-y-1 text-[11px] text-amber-950 leading-relaxed">
+              <li>Copia el dominio exacto de abajo.</li>
+              <li>Abre <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>.</li>
+              <li>Toca <strong>Add domain</strong>, pega el dominio y luego recarga esta página.</li>
+            </ol>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(unauthorizedDomain);
+                  setCopiedDomain(true);
+                  setTimeout(() => setCopiedDomain(false), 2000);
+                }}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-stone-900 bg-white border border-amber-300 rounded-lg hover:bg-amber-100/60"
+              >
+                {copiedDomain ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-700" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                {copiedDomain ? 'Dominio copiado' : `Copiar "${unauthorizedDomain}"`}
+              </button>
+              <a
+                href={FIREBASE_AUTH_SETTINGS_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Abrir Firebase Console
+              </a>
+            </div>
+            <p className="text-[11px] text-amber-900 pt-0.5 leading-relaxed">
+              También puedes iniciar sesión con Google desde el enlace de vista previa de AI Studio o usar <strong>Opción B (Usuario y PIN)</strong> abajo si configuraste <span className="font-mono-num">ADMIN_USER</span> y <span className="font-mono-num">ADMIN_PIN</span> en Vercel.
+            </p>
+          </div>
+        ) : (
+          displayedError && (
+            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3 leading-relaxed">
+              {displayedError}
+            </p>
+          )
         )}
 
         {/* Option A: Google Auth */}
@@ -583,9 +643,11 @@ export function LoginForm({
               {currentRoleMeta.userLabel}
             </label>
             <input
+              id={`login-${loginTabRole}-user`}
+              name={`login_${loginTabRole}_user`}
               type="text"
               required
-              autoComplete="username"
+              autoComplete={loginTabRole === 'admin' ? 'off' : 'username'}
               disabled={isIpBlocked}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -600,9 +662,11 @@ export function LoginForm({
             </label>
             <div className="relative">
               <input
+                id={`login-${loginTabRole}-pin`}
+                name={`login_${loginTabRole}_pin`}
                 type={showPin ? 'text' : 'password'}
                 required
-                autoComplete="current-password"
+                autoComplete={loginTabRole === 'admin' ? 'off' : 'current-password'}
                 disabled={isIpBlocked}
                 value={pin}
                 onChange={(e) => setPin(e.target.value)}

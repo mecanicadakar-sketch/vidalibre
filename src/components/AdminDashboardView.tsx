@@ -61,6 +61,7 @@ import { apiFetch, apiUrl, getApiBaseUrl, resolveAssetUrl } from '../lib/api.ts'
 import {
   auth,
   db,
+  formatFirebaseGoogleAuthError,
   googleProvider,
 } from '../lib/firebase.ts';
 import {
@@ -1672,12 +1673,7 @@ export function AdminDashboardView({
         setActionBanner(readyMsg);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      const errText = msg.includes('popup-closed-by-user')
-        ? 'Se cerró la ventana de Google antes de completar la conexión.'
-        : msg.includes('unauthorized-domain')
-          ? 'Este dominio aún no está autorizado en Firebase Auth para Google Sign-In.'
-          : 'No se pudo conectar la cuenta Google. Verifica que los popups estén permitidos.';
+      const errText = formatFirebaseGoogleAuthError(err);
       setClientFormFeedback({
         type: 'error',
         text: errText,

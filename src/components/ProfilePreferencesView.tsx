@@ -5,6 +5,7 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  ExternalLink,
   LogOut,
   Mail,
   MessageCircle,
@@ -24,8 +25,11 @@ import { apiFetch } from '../lib/api.ts';
 import {
   auth,
   db,
+  FIREBASE_AUTH_SETTINGS_URL,
+  formatFirebaseGoogleAuthError,
   googleProvider,
   handleFirestoreError,
+  isUnauthorizedDomainError,
   OperationType,
   setAuthPersistenceMode,
 } from '../lib/firebase.ts';
@@ -103,6 +107,7 @@ export function ProfilePreferencesView({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   const [roleLabel, setRoleLabel] = useState<string>('Usuario verificado');
@@ -186,6 +191,7 @@ export function ProfilePreferencesView({
 
   async function handleGoogleLogin() {
     setAuthError(null);
+    setUnauthorizedDomain(false);
     try {
       try {
         window.sessionStorage.setItem('vidalibre_tab_session_ok', '1');
@@ -195,9 +201,8 @@ export function ProfilePreferencesView({
       await setAuthPersistenceMode('session').catch(() => {});
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'No se pudo completar el inicio de sesión.'
-      );
+      setUnauthorizedDomain(isUnauthorizedDomainError(err));
+      setAuthError(formatFirebaseGoogleAuthError(err));
     }
   }
 
@@ -415,9 +420,20 @@ export function ProfilePreferencesView({
             actualizaciones en tiempo real.
           </p>
           {authError && (
-            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-3">
-              {authError}
-            </p>
+            <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-3.5 space-y-2">
+              <p className="leading-relaxed">{authError}</p>
+              {unauthorizedDomain && (
+                <a
+                  href={FIREBASE_AUTH_SETTINGS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Autorizar dominio en Firebase Console
+                </a>
+              )}
+            </div>
           )}
           <button
             type="button"

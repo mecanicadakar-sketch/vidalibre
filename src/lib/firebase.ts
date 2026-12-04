@@ -26,6 +26,42 @@ export async function setAuthPersistenceMode(mode: 'local' | 'session' = 'sessio
   );
 }
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_AUTH_SETTINGS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
+export function getFirebaseErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  return '';
+}
+
+export function isUnauthorizedDomainError(err: unknown): boolean {
+  const code = getFirebaseErrorCode(err);
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain');
+}
+
+export function formatFirebaseGoogleAuthError(err: unknown): string {
+  const code = getFirebaseErrorCode(err);
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  if (isUnauthorizedDomainError(err)) {
+    return `El dominio actual (${host || 'actual'}) aún no está autorizado en Firebase Authentication (auth/unauthorized-domain). Agrégalo en Firebase Console → Authentication → Settings → Authorized domains y recarga esta página.`;
+  }
+  if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+    return 'El navegador bloqueó la ventana emergente de Google. Permite los popups para este sitio e intenta nuevamente.';
+  }
+  if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed-by-user')) {
+    return 'Se cerró la ventana de Google antes de completar el inicio de sesión.';
+  }
+  if (code === 'auth/cancelled-popup-request' || msg.includes('cancelled-popup-request')) {
+    return 'Se canceló la solicitud anterior de Google. Vuelve a tocar «Continuar con Google».';
+  }
+  return msg || 'No se pudo iniciar sesión con Google.';
+}
+
 export async function signInWithServerCustomToken(customToken: string): Promise<void> {
   if (!customToken) return;
   await signInWithCustomToken(auth, customToken);
