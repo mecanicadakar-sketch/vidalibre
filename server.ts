@@ -16,7 +16,9 @@ import authPinHandler from './api/auth-pin.js';
 import clientsHandler from './api/clients.js';
 import ordersHandler from './api/orders.js';
 import {
+  computeClientCodeOrdersHash,
   computeClientCodeProfileHash,
+  computeOrderTrackingHash,
   computePinAccessId,
   firestoreRestCommit,
   firestoreRestGetDoc,
@@ -25,6 +27,7 @@ import {
   verifyAnySessionCaller,
   verifySessionToken,
 } from './api/_firebase.js';
+import { toOrderSummaryForPortal } from './api/orders.js';
 import type {
   ChannelToggles,
   CurrencyCode,
@@ -2576,6 +2579,37 @@ async function startServer() {
     }
 
     if (!customer) {
+      const restCodeOrders = (await firestoreRestGetDoc(
+        `clientCodeOrders/${computeClientCodeOrdersHash(code)}`
+      ).catch(() => null)) as { orders?: CustomerOrderSummary[] } | null;
+      const fsOrders = Array.isArray(restCodeOrders?.orders) ? restCodeOrders.orders : [];
+      if (fsOrders.length > 0) {
+        const latest = fsOrders[0];
+        const fallbackCustomer: CustomerProfile = {
+          clientCode: code,
+          customerName: latest.customerName || 'Cliente',
+          customerPhone: latest.customerPhone || '',
+          ruc: latest.ruc || '',
+          shippingAddress: latest.shippingAddress,
+          customerEmail: latest.customerEmail,
+          createdAt: latest.createdAt,
+          updatedAt: latest.updatedAt,
+        };
+        const totalSpentFs = fsOrders
+          .filter((o) => o.status !== 'cancelled')
+          .reduce((sum, o) => sum + Number(o.totalCents || 0), 0);
+        res.json({
+          customer: fallbackCustomer,
+          orders: fsOrders,
+          summary: {
+            orderCount: fsOrders.length,
+            totalSpentCents: totalSpentFs,
+            currency: fsOrders[0]?.currency || store.config.currency,
+            lastOrderAt: fsOrders[0]?.createdAt || null,
+          },
+        });
+        return;
+      }
       res.status(404).json({
         error: 'No encontramos un cliente registrado con ese número único.',
       });
@@ -2587,11 +2621,23 @@ async function startServer() {
       .filter((o) => o.clientCode === customer.clientCode)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-    const orders: CustomerOrderSummary[] = matchingOrders.map((o) => ({
+    let orders: CustomerOrderSummary[] = matchingOrders.map((o) => ({
       ...sanitizeOrderForClient(o),
       trackingToken: o.accessToken,
       trackingUrl: `${baseUrl}/?pedido=${encodeURIComponent(o.id)}&token=${encodeURIComponent(o.accessToken)}`,
     }));
+
+    if (orders.length === 0) {
+      const restCodeOrders = (await firestoreRestGetDoc(
+        `clientCodeOrders/${computeClientCodeOrdersHash(code)}`
+      ).catch(() => null)) as { orders?: CustomerOrderSummary[] } | null;
+      if (Array.isArray(restCodeOrders?.orders) && restCodeOrders.orders.length > 0) {
+        orders = restCodeOrders.orders.map((ord) => ({
+          ...ord,
+          trackingToken: ord.trackingToken || `tok_${ord.id}`,
+        }));
+      }
+    }
 
     const totalSpentCents = orders
       .filter((o) => o.status !== 'cancelled')
@@ -2603,7 +2649,7 @@ async function startServer() {
       summary: {
         orderCount: orders.length,
         totalSpentCents,
-        currency: store.config.currency,
+        currency: orders[0]?.currency || store.config.currency,
         lastOrderAt: orders[0]?.createdAt || null,
       },
     });
@@ -3008,13 +3054,70 @@ async function startServer() {
         paymentMethod,
         paymentStatus: 'unpaid',
       };
-      const fsCommit = await firestoreRestCommit([
+      const fsWrites: Array<Record<string, unknown>> = [
         {
           path: `orders/${orderId}`,
           data: fsOrderPayload,
           serverTimeFields: ['createdAt', 'updatedAt'],
         },
-      ]).catch(() => ({ ok: false }));
+        {
+          path: `orderTracking/${computeOrderTrackingHash(orderId, accessToken)}`,
+          data: {
+            id: computeOrderTrackingHash(orderId, accessToken),
+            orderId,
+            orderCode,
+            ...(resolvedClientCode ? { clientCode: resolvedClientCode } : {}),
+            customerName,
+            totalCents: Math.max(0, Math.round(totalCents)),
+            currency: newOrder.currency,
+            status: 'pending_payment',
+            paymentMethod,
+            paymentStatus: 'unpaid',
+            items: verifiedItems,
+            ...(assignedManager?.id ? { managerId: assignedManager.id } : {}),
+            ...(assignedManager?.companyName ? { managerCompany: assignedManager.companyName } : {}),
+            ...(targetWhatsapp ? { managerWhatsapp: targetWhatsapp } : {}),
+            timeline: newOrder.timeline,
+          },
+          serverTimeFields: ['createdAt', 'updatedAt'],
+        },
+      ];
+      if (resolvedClientCode) {
+        const codeOrdersHash = computeClientCodeOrdersHash(resolvedClientCode);
+        const existingCodeOrders = (await firestoreRestGetDoc(
+          `clientCodeOrders/${codeOrdersHash}`
+        ).catch(() => null)) as { orders?: unknown[]; managerId?: string } | null;
+        const prevList = Array.isArray(existingCodeOrders?.orders) ? existingCodeOrders.orders : [];
+        const portalSummary = {
+          ...toOrderSummaryForPortal(publicOrder),
+          trackingToken: accessToken,
+        };
+        const nextList = [
+          portalSummary,
+          ...prevList.filter((o) => o && typeof o === 'object' && (o as { id?: string }).id !== orderId),
+        ].slice(0, 50);
+        fsWrites.push({
+          path: `clientCodeOrders/${codeOrdersHash}`,
+          data: {
+            id: codeOrdersHash,
+            clientCode: resolvedClientCode,
+            ...(!existingCodeOrders?.managerId && assignedManager?.id
+              ? { managerId: assignedManager.id }
+              : {}),
+            orders: nextList,
+          },
+          ...(existingCodeOrders
+            ? {
+                updateMaskFields: [
+                  ...(!existingCodeOrders.managerId && assignedManager?.id ? ['managerId'] : []),
+                  'orders',
+                ],
+              }
+            : {}),
+          serverTimeFields: ['updatedAt'],
+        });
+      }
+      const fsCommit = await firestoreRestCommit(fsWrites).catch(() => ({ ok: false }));
       persistedToFirestore = Boolean(fsCommit.ok);
 
       if (managerInboxId && managerInboxPublicKey) {
@@ -3068,13 +3171,54 @@ async function startServer() {
 
   // Get specific customer order with access token (or authorized staff token)
   app.get('/api/orders/:id', async (req: Request, res: Response) => {
-    const order = store.orders.find((o) => o.id === req.params.id);
+    const orderId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const tokenParam = typeof req.query.token === 'string' ? req.query.token : '';
+    const order = store.orders.find((o) => o.id === orderId);
     if (!order) {
+      if (tokenParam.trim()) {
+        const trackDoc = (await firestoreRestGetDoc(
+          `orderTracking/${computeOrderTrackingHash(orderId, tokenParam.trim())}`
+        ).catch(() => null)) as Record<string, unknown> | null;
+        if (trackDoc && trackDoc.orderId) {
+          res.json({
+            order: {
+              id: String(trackDoc.orderId || orderId),
+              orderCode: String(trackDoc.orderCode || orderId),
+              clientCode: trackDoc.clientCode || undefined,
+              customerName: String(trackDoc.customerName || 'Cliente'),
+              customerPhone: '',
+              shippingAddress: 'A coordinar por WhatsApp',
+              items: Array.isArray(trackDoc.items) ? trackDoc.items : [],
+              totalCents: Number(trackDoc.totalCents || 0),
+              discountCents:
+                typeof trackDoc.discountCents === 'number' ? trackDoc.discountCents : undefined,
+              cashReceivedCents:
+                typeof trackDoc.cashReceivedCents === 'number'
+                  ? trackDoc.cashReceivedCents
+                  : undefined,
+              changeCents:
+                typeof trackDoc.changeCents === 'number' ? trackDoc.changeCents : undefined,
+              currency: trackDoc.currency || store.config.currency,
+              status: trackDoc.status || 'pending_payment',
+              paymentMethod: trackDoc.paymentMethod || 'whatsapp_transfer',
+              paymentStatus: trackDoc.paymentStatus || 'unpaid',
+              ticketNumber: trackDoc.ticketNumber || undefined,
+              managerId: trackDoc.managerId || undefined,
+              managerCompany: trackDoc.managerCompany || undefined,
+              managerWhatsapp: trackDoc.managerWhatsapp || undefined,
+              whatsappDispatched: false,
+              timeline: Array.isArray(trackDoc.timeline) ? trackDoc.timeline : [],
+              createdAt: String(trackDoc.createdAt || new Date().toISOString()),
+              updatedAt: String(trackDoc.updatedAt || trackDoc.createdAt || new Date().toISOString()),
+            },
+          });
+          return;
+        }
+      }
       res.status(404).json({ error: 'Pedido no encontrado.' });
       return;
     }
 
-    const tokenParam = typeof req.query.token === 'string' ? req.query.token : '';
     const staff = await verifyStaffBearer(req.headers.authorization);
     const isStaffAllowed =
       Boolean(staff) &&
@@ -3597,6 +3741,76 @@ async function startServer() {
       return;
     }
 
+    if (req.method === 'GET' && action === 'lookup-orders') {
+      const code = normalizeClientCode(urlObj.searchParams.get('code') || '');
+      if (!isValidClientCode(code)) {
+        res.status(400).json({ error: 'Ingresa un código de cliente válido (formato CLI-XXXXXX).' });
+        return;
+      }
+
+      let localCustomer: CustomerProfile | undefined = store.customers.find(
+        (c) => c.clientCode === code
+      );
+      if (!localCustomer) {
+        const matchedUser = store.usuarios.find(
+          (u) => u.role === 'cliente' && normalizeClientCode(u.clientCode || '') === code
+        );
+        if (matchedUser) {
+          localCustomer = {
+            clientCode: code,
+            customerName: matchedUser.nombre,
+            customerPhone: matchedUser.whatsappNumber || '',
+            ruc: matchedUser.ruc || '',
+            customerEmail: matchedUser.email || undefined,
+            createdAt: matchedUser.createdAt,
+            updatedAt: matchedUser.updatedAt,
+          };
+        }
+      }
+
+      const baseUrl = getBaseUrl(req);
+      const localOrders: CustomerOrderSummary[] = store.orders
+        .filter((o) => normalizeClientCode(o.clientCode || '') === code)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .map((o) => ({
+          ...sanitizeOrderForClient(o),
+          trackingToken: o.accessToken,
+          trackingUrl: `${baseUrl}/?pedido=${encodeURIComponent(o.id)}&token=${encodeURIComponent(o.accessToken)}`,
+        }));
+
+      if (localCustomer || localOrders.length > 0) {
+        const customerPayload: CustomerProfile = localCustomer || {
+          clientCode: code,
+          customerName: localOrders[0].customerName,
+          customerPhone: localOrders[0].customerPhone || '',
+          ruc: localOrders[0].ruc || '',
+          shippingAddress: localOrders[0].shippingAddress || undefined,
+          customerEmail: localOrders[0].customerEmail || undefined,
+          createdAt: localOrders[0].createdAt,
+          updatedAt: localOrders[0].updatedAt,
+        };
+        const totalSpentCents = localOrders
+          .filter((o) => o.status !== 'cancelled')
+          .reduce((sum, o) => sum + o.totalCents, 0);
+        res.json({
+          ok: true,
+          customer: customerPayload,
+          orders: localOrders,
+          summary: {
+            orderCount: localOrders.length,
+            totalSpentCents,
+            currency: localOrders[0]?.currency || store.config.currency,
+            lastOrderAt: localOrders[0]?.createdAt || null,
+          },
+          source: 'express_store',
+        });
+        return;
+      }
+
+      void clientsHandler(req, res);
+      return;
+    }
+
     if (req.method === 'POST' && action === 'register-code') {
       const body = (req.body || {}) as {
         clientCode?: string;
@@ -3746,10 +3960,14 @@ async function startServer() {
           shippingAddress: o.shippingAddress,
           billingDate: o.billingDate,
           totalCents: o.totalCents,
+          discountCents: o.discountCents,
+          cashReceivedCents: o.cashReceivedCents,
+          changeCents: o.changeCents,
           currency: o.currency,
           status: o.status,
           paymentStatus: o.paymentStatus,
           paymentMethod: o.paymentMethod,
+          ticketNumber: o.ticketNumber,
           itemsSummary:
             o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
           items: o.items,

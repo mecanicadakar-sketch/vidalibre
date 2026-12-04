@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
 import {
+  computeClientCodeOrdersHash,
+  computeOrderTrackingHash,
+  computePinAccessId,
   firestoreRestCommit,
   firestoreRestGetDoc,
   firestoreRestRunQuery,
@@ -292,6 +295,452 @@ function capStatusOverrides(mapObj) {
     out[k] = v;
   }
   return out;
+}
+
+function normalizeClientCodeClean(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  return /^CLI-[A-Z0-9]{4,12}$/.test(s) ? s : '';
+}
+
+function normalizePhoneDigits(raw) {
+  return String(raw || '').replace(/[^\d]/g, '');
+}
+
+function matchesClientRecordForPortal(orderData, clientData) {
+  if (clientData.managerId && orderData.managerId && clientData.managerId !== orderData.managerId) {
+    return false;
+  }
+  const cCode = normalizeClientCodeClean(clientData.clientCode);
+  if (cCode && normalizeClientCodeClean(orderData.clientCode) === cCode) {
+    return true;
+  }
+  const cEmail = String(clientData.email || '').trim().toLowerCase();
+  if (cEmail && cEmail.includes('@') && String(orderData.customerEmail || '').trim().toLowerCase() === cEmail) {
+    return true;
+  }
+  const cDigits = normalizePhoneDigits(clientData.whatsappNumber);
+  const oDigits = normalizePhoneDigits(orderData.customerPhone);
+  if (cDigits.length >= 7 && oDigits.length >= 7 && oDigits.slice(-7) === cDigits.slice(-7)) {
+    return true;
+  }
+  const cRuc = String(clientData.ruc || '').trim().toUpperCase();
+  if (cRuc.length >= 4 && String(orderData.ruc || '').trim().toUpperCase() === cRuc) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeSummaryItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, 30).map((it) => {
+    const rawImg = String(it?.imageUrl || '');
+    const safeImg =
+      rawImg && rawImg.length <= 512 && !rawImg.startsWith('data:')
+        ? rawImg
+        : '/src/assets/images/product_espresso_set_1795709295047.jpg';
+    return {
+      productId: sanitizeId(it?.productId || 'prod'),
+      name: String(it?.name || 'Producto').slice(0, 120),
+      quantity: Math.max(1, Math.round(Number(it?.quantity || 1))),
+      unitPriceCents: Math.max(0, Math.round(Number(it?.unitPriceCents || 0))),
+      lineTotalCents: Math.max(0, Math.round(Number(it?.lineTotalCents || 0))),
+      imageUrl: safeImg,
+    };
+  });
+}
+
+export function toOrderSummaryForPortal(order) {
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const compactItems = sanitizeSummaryItems(order.items);
+  const summaryText =
+    compactItems.map((i) => `${i.quantity}× ${i.name}`).join(', ').slice(0, 240) ||
+    String(order.itemsSummary || 'Pedido del catálogo').slice(0, 240);
+  const summary = {
+    id: String(order.id),
+    orderCode: String(order.orderCode || order.id || 'PED').slice(0, 32),
+    ...(cleanCode ? { clientCode: cleanCode } : {}),
+    ...(order.billingDate ? { billingDate: String(order.billingDate).slice(0, 40) } : {}),
+    customerName: String(order.customerName || 'Cliente').slice(0, 120),
+    ...(order.customerPhone ? { customerPhone: String(order.customerPhone).slice(0, 24) } : {}),
+    ...(order.ruc ? { ruc: String(order.ruc).slice(0, 32) } : {}),
+    ...(order.customerEmail ? { customerEmail: String(order.customerEmail).slice(0, 254) } : {}),
+    ...(order.shippingAddress ? { shippingAddress: String(order.shippingAddress).slice(0, 300) } : {}),
+    totalCents: Math.max(0, Math.round(Number(order.totalCents || 0))),
+    ...(typeof order.discountCents === 'number'
+      ? { discountCents: Math.max(0, Math.round(order.discountCents)) }
+      : {}),
+    ...(typeof order.cashReceivedCents === 'number'
+      ? { cashReceivedCents: Math.max(0, Math.round(order.cashReceivedCents)) }
+      : {}),
+    ...(typeof order.changeCents === 'number'
+      ? { changeCents: Math.max(0, Math.round(order.changeCents)) }
+      : {}),
+    currency: VALID_CURRENCIES.has(String(order.currency)) ? String(order.currency) : 'USD',
+    status: VALID_STATUSES.has(String(order.status)) ? String(order.status) : 'pending_payment',
+    paymentStatus:
+      order.paymentStatus === 'paid' || order.paymentStatus === 'refunded'
+        ? order.paymentStatus
+        : 'unpaid',
+    paymentMethod: VALID_PAYMENT_METHODS.has(String(order.paymentMethod))
+      ? String(order.paymentMethod)
+      : 'whatsapp_transfer',
+    ...(order.ticketNumber ? { ticketNumber: String(order.ticketNumber).slice(0, 32) } : {}),
+    itemsSummary: summaryText,
+    items: compactItems,
+    ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+    ...(order.managerCompany ? { managerCompany: String(order.managerCompany).slice(0, 120) } : {}),
+    ...(order.managerWhatsapp ? { managerWhatsapp: String(order.managerWhatsapp).slice(0, 24) } : {}),
+    trackingToken: `tok_${String(order.id)}`,
+    createdAt: toIsoString(order.createdAt),
+    updatedAt: toIsoString(order.updatedAt || order.createdAt),
+  };
+  return summary;
+}
+
+function mergeOrderSummaryList(prevList, nextSummary) {
+  const safePrev = Array.isArray(prevList) ? prevList.filter((o) => o && o.id) : [];
+  const next = [nextSummary, ...safePrev.filter((o) => String(o.id) !== String(nextSummary.id))];
+  next.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  return next.slice(0, 50);
+}
+
+function buildOrderTrackingPayload(order, trackHash) {
+  const cleanId = sanitizeId(order.id);
+  const rawName = String(order.customerName || 'Cliente').trim();
+  const cleanName = (rawName.length >= 2 ? rawName : 'Cliente').slice(0, 120);
+  const cleanOrderCode = String(order.orderCode || cleanId || 'PED').trim();
+  const safeOrderCode = (cleanOrderCode.length >= 3 ? cleanOrderCode : `PED-${cleanId}`).slice(0, 32);
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const status = VALID_STATUSES.has(String(order.status)) ? String(order.status) : 'pending_payment';
+  const paymentMethod = VALID_PAYMENT_METHODS.has(String(order.paymentMethod))
+    ? String(order.paymentMethod)
+    : 'whatsapp_transfer';
+  const paymentStatus =
+    order.paymentStatus === 'paid' || order.paymentStatus === 'refunded'
+      ? order.paymentStatus
+      : 'unpaid';
+  const timeline =
+    Array.isArray(order.timeline) && order.timeline.length > 0
+      ? order.timeline.slice(-20).map((t) => ({
+          status: VALID_STATUSES.has(String(t?.status)) ? String(t.status) : status,
+          label: String(t?.label || ORDER_STATUS_LABELS[status] || status).slice(0, 120),
+          timestamp: toIsoString(t?.timestamp || order.updatedAt),
+          ...(t?.note ? { note: String(t.note).slice(0, 240) } : {}),
+        }))
+      : [
+          {
+            status,
+            label: ORDER_STATUS_LABELS[status] || status,
+            timestamp: toIsoString(order.updatedAt || order.createdAt),
+            note: 'Actualizado',
+          },
+        ];
+
+  return {
+    id: trackHash,
+    orderId: cleanId,
+    orderCode: safeOrderCode,
+    ...(cleanCode ? { clientCode: cleanCode } : {}),
+    customerName: cleanName,
+    totalCents: Math.max(0, Math.min(1000000000, Math.round(Number(order.totalCents || 0)))),
+    ...(typeof order.discountCents === 'number'
+      ? { discountCents: Math.max(0, Math.min(1000000000, Math.round(order.discountCents))) }
+      : {}),
+    ...(typeof order.cashReceivedCents === 'number'
+      ? { cashReceivedCents: Math.max(0, Math.min(1000000000, Math.round(order.cashReceivedCents))) }
+      : {}),
+    ...(typeof order.changeCents === 'number'
+      ? { changeCents: Math.max(0, Math.min(1000000000, Math.round(order.changeCents))) }
+      : {}),
+    currency: VALID_CURRENCIES.has(String(order.currency)) ? String(order.currency) : 'USD',
+    status,
+    paymentMethod,
+    paymentStatus,
+    ...(order.ticketNumber ? { ticketNumber: String(order.ticketNumber).trim().slice(0, 32) } : {}),
+    items: sanitizeSummaryItems(order.items),
+    ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+    ...(order.managerCompany ? { managerCompany: String(order.managerCompany).trim().slice(0, 120) } : {}),
+    ...(order.managerWhatsapp ? { managerWhatsapp: String(order.managerWhatsapp).trim().slice(0, 24) } : {}),
+    timeline,
+  };
+}
+
+export async function listDecryptedOrdersForStaff(credHash) {
+  if (!credHash || !/^[a-f0-9]{64}$/.test(String(credHash))) return [];
+  const keyDoc = await firestoreRestGetDoc(`managerOrderKeys/${credHash}`);
+  if (!keyDoc || !keyDoc.inboxId || !keyDoc.encryptedPrivateKey) return [];
+  let privateKeyPem = '';
+  try {
+    privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, credHash);
+  } catch {
+    return [];
+  }
+  const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${keyDoc.inboxId}`);
+  const envelopes = Array.isArray(inboxDoc?.items) ? inboxDoc.items : [];
+  const overrides =
+    keyDoc.statusOverrides && typeof keyDoc.statusOverrides === 'object'
+      ? keyDoc.statusOverrides
+      : {};
+
+  const orders = [];
+  const seenIds = new Set();
+  for (const env of envelopes) {
+    const decrypted = decryptOrderEnvelope(env, privateKeyPem);
+    if (!decrypted || !decrypted.id || seenIds.has(decrypted.id)) continue;
+    seenIds.add(decrypted.id);
+    orders.push(applyOverrideToOrder(decrypted, overrides[decrypted.id]));
+  }
+  orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return orders;
+}
+
+async function syncOrderToCustomerDocsAdmin(adminFull, order) {
+  if (!adminFull || !order?.id) return;
+  const orderId = sanitizeId(order.id);
+  const trackToken = `tok_${orderId}`;
+  const trackHash = computeOrderTrackingHash(orderId, trackToken);
+  const trackingPayload = buildOrderTrackingPayload(order, trackHash);
+  const now = new Date();
+  const createdDate = order.createdAt ? new Date(order.createdAt) : now;
+  const safeCreatedDate = Number.isNaN(createdDate.getTime()) ? now : createdDate;
+
+  try {
+    const trackRef = adminFull.db.collection('orderTracking').doc(trackHash);
+    const trackSnap = await trackRef.get().catch(() => null);
+    await trackRef.set(
+      {
+        ...trackingPayload,
+        createdAt: trackSnap?.exists ? trackSnap.data()?.createdAt || safeCreatedDate : safeCreatedDate,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non-fatal
+  }
+
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const summary = toOrderSummaryForPortal(order);
+  if (cleanCode) {
+    try {
+      const codeHash = computeClientCodeOrdersHash(cleanCode);
+      const coRef = adminFull.db.collection('clientCodeOrders').doc(codeHash);
+      const coSnap = await coRef.get().catch(() => null);
+      const prevOrders = coSnap?.exists && Array.isArray(coSnap.data()?.orders) ? coSnap.data().orders : [];
+      const nextOrders = mergeOrderSummaryList(prevOrders, summary);
+      await coRef.set(
+        {
+          id: codeHash,
+          clientCode: cleanCode,
+          ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+          orders: nextOrders,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  try {
+    const usersSnap = order.managerId
+      ? await adminFull.db
+          .collection('usuarios')
+          .where('managerId', '==', sanitizeId(order.managerId))
+          .get()
+      : await adminFull.db.collection('usuarios').where('role', '==', 'cliente').get();
+    for (const docSnap of usersSnap.docs) {
+      const u = docSnap.data();
+      if (!u || u.role !== 'cliente' || !u.username || !u.accessPin || String(u.accessPin).length < 4) {
+        continue;
+      }
+      if (!matchesClientRecordForPortal(order, u)) continue;
+      const cHash = computePinAccessId('cliente', String(u.username), String(u.accessPin));
+      const snapRef = adminFull.db.collection('clientPortalSnapshots').doc(cHash);
+      const snapDoc = await snapRef.get().catch(() => null);
+      const prevOrders = snapDoc?.exists && Array.isArray(snapDoc.data()?.orders) ? snapDoc.data().orders : [];
+      await snapRef.set(
+        {
+          id: cHash,
+          ...(u.managerId ? { managerId: sanitizeId(u.managerId) } : {}),
+          ...(u.managerUid ? { managerUid: String(u.managerUid) } : {}),
+          ...(u.managerOwnerEmail ? { managerOwnerEmail: String(u.managerOwnerEmail) } : {}),
+          clientName: String(u.nombre || order.customerName || 'Cliente').slice(0, 120),
+          ...(u.clientCode ? { clientCode: String(u.clientCode).slice(0, 24) } : {}),
+          orders: mergeOrderSummaryList(prevOrders, summary),
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields }) {
+  if (!caller?.credHash || !caller?.managerId || !order?.id) return;
+  const managerCredHash = String(caller.credHash);
+  const managerId = sanitizeId(caller.managerId);
+  const orderId = sanitizeId(order.id);
+  const trackToken = `tok_${orderId}`;
+  const trackHash = computeOrderTrackingHash(orderId, trackToken);
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const codeHash = cleanCode ? computeClientCodeOrdersHash(cleanCode) : null;
+  const summary = toOrderSummaryForPortal({ ...order, managerId });
+
+  const [existingTrack, existingCodeOrders, dirDoc] = await Promise.all([
+    firestoreRestGetDoc(`orderTracking/${trackHash}`),
+    codeHash ? firestoreRestGetDoc(`clientCodeOrders/${codeHash}`) : Promise.resolve(null),
+    caller.role === 'manager'
+      ? firestoreRestGetDoc(`managerClientDirectories/${managerCredHash}`)
+      : Promise.resolve(null),
+  ]);
+
+  const canWriteCodeOrders =
+    Boolean(codeHash) &&
+    (!existingCodeOrders?.managerId || String(existingCodeOrders.managerId) === managerId);
+  const canWriteTracking =
+    !existingTrack?.managerId || String(existingTrack.managerId) === managerId;
+
+  const matchingClientSnapshots = [];
+  if (dirDoc && Array.isArray(dirDoc.clients)) {
+    const matchedCredHashes = new Map();
+    for (const c of dirDoc.clients) {
+      if (!c || c.role !== 'cliente' || !c.username || !c.accessPin || String(c.accessPin).length < 4) {
+        continue;
+      }
+      if (!matchesClientRecordForPortal({ ...order, managerId }, c)) continue;
+      const cHash = computePinAccessId('cliente', String(c.username), String(c.accessPin));
+      if (!matchedCredHashes.has(cHash)) {
+        matchedCredHashes.set(cHash, c);
+      }
+    }
+    await Promise.all(
+      Array.from(matchedCredHashes.entries()).map(async ([cHash, c]) => {
+        const snapDoc = await firestoreRestGetDoc(`clientPortalSnapshots/${cHash}`);
+        if (snapDoc?.managerId && String(snapDoc.managerId) !== managerId) return;
+        matchingClientSnapshots.push({ cHash, client: c, existingSnap: snapDoc });
+      })
+    );
+  }
+
+  const permitExp = new Date(Date.now() + 90_000);
+  const permitWrites = [];
+  if (orderPatchFields && Object.keys(orderPatchFields).length > 0) {
+    permitWrites.push(buildPinPermitWrite(`w_o_${orderId}`, managerCredHash, managerId, orderId, 'write', permitExp));
+  }
+  if (canWriteTracking) {
+    permitWrites.push(buildPinPermitWrite(`w_ot_${trackHash}`, managerCredHash, managerId, trackHash, 'write', permitExp));
+  }
+  if (canWriteCodeOrders && codeHash) {
+    permitWrites.push(buildPinPermitWrite(`w_co_${codeHash}`, managerCredHash, managerId, codeHash, 'write', permitExp));
+  }
+  for (const m of matchingClientSnapshots) {
+    permitWrites.push(buildPinPermitWrite(`w_s_${m.cHash}`, managerCredHash, managerId, m.cHash, 'write', permitExp));
+  }
+
+  if (permitWrites.length === 0) return;
+  const pRes = await firestoreRestCommit(permitWrites);
+  if (!pRes.ok) return;
+
+  const customerWrites = [];
+  if (canWriteTracking) {
+    const trackData = buildOrderTrackingPayload({ ...order, managerId }, trackHash);
+    if (existingTrack) {
+      const { id: _id, orderId: _oid, currency: _cur, ...updatableTrack } = trackData;
+      const mask = Object.keys(updatableTrack);
+      customerWrites.push({
+        path: `orderTracking/${trackHash}`,
+        data: updatableTrack,
+        updateMaskFields: mask,
+        serverTimeFields: ['updatedAt'],
+      });
+    } else {
+      customerWrites.push({
+        path: `orderTracking/${trackHash}`,
+        data: trackData,
+        serverTimeFields: ['createdAt', 'updatedAt'],
+      });
+    }
+  }
+
+  if (canWriteCodeOrders && codeHash && cleanCode) {
+    const prevOrders = Array.isArray(existingCodeOrders?.orders) ? existingCodeOrders.orders : [];
+    const nextOrders = mergeOrderSummaryList(prevOrders, summary);
+    if (existingCodeOrders) {
+      const mask = existingCodeOrders.managerId ? ['orders'] : ['managerId', 'orders'];
+      customerWrites.push({
+        path: `clientCodeOrders/${codeHash}`,
+        data: {
+          ...(existingCodeOrders.managerId ? {} : { managerId }),
+          orders: nextOrders,
+        },
+        updateMaskFields: mask,
+        serverTimeFields: ['updatedAt'],
+      });
+    } else {
+      customerWrites.push({
+        path: `clientCodeOrders/${codeHash}`,
+        data: {
+          id: codeHash,
+          clientCode: cleanCode,
+          managerId,
+          orders: nextOrders,
+        },
+        serverTimeFields: ['updatedAt'],
+      });
+    }
+  }
+
+  for (const m of matchingClientSnapshots) {
+    const prevOrders = Array.isArray(m.existingSnap?.orders) ? m.existingSnap.orders : [];
+    const nextOrders = mergeOrderSummaryList(prevOrders, summary);
+    const cName = String(m.client.nombre || order.customerName || 'Cliente').trim();
+    const safeName = (cName.length >= 2 ? cName : 'Cliente').slice(0, 120);
+    const cCode = normalizeClientCodeClean(m.client.clientCode) || cleanCode;
+    if (m.existingSnap) {
+      customerWrites.push({
+        path: `clientPortalSnapshots/${m.cHash}`,
+        data: {
+          managerId,
+          clientName: safeName,
+          ...(cCode ? { clientCode: cCode } : {}),
+          orders: nextOrders,
+        },
+        updateMaskFields: ['managerId', 'clientName', ...(cCode ? ['clientCode'] : []), 'orders'],
+        serverTimeFields: ['updatedAt'],
+      });
+    } else {
+      customerWrites.push({
+        path: `clientPortalSnapshots/${m.cHash}`,
+        data: {
+          id: m.cHash,
+          managerId,
+          clientName: safeName,
+          ...(cCode ? { clientCode: cCode } : {}),
+          orders: nextOrders,
+        },
+        serverTimeFields: ['updatedAt'],
+      });
+    }
+  }
+
+  if (customerWrites.length > 0) {
+    await firestoreRestCommit(customerWrites).catch(() => {});
+  }
+
+  if (orderPatchFields && Object.keys(orderPatchFields).length > 0) {
+    await firestoreRestCommit([
+      {
+        path: `orders/${orderId}`,
+        data: orderPatchFields,
+        updateMaskFields: Object.keys(orderPatchFields),
+        serverTimeFields: ['updatedAt'],
+      },
+    ]).catch(() => {});
+  }
 }
 
 export default async function handler(req, res) {
@@ -739,18 +1188,68 @@ export default async function handler(req, res) {
             createdAt: now,
             updatedAt: now,
           });
+        await syncOrderToCustomerDocsAdmin(adminFull, orderObj).catch(() => {});
       } else {
-        const commitRes = await firestoreRestCommit([
+        const trackHash = computeOrderTrackingHash(orderId, `tok_${orderId}`);
+        const codeHash = computeClientCodeOrdersHash(clientCode);
+        const existingCodeOrders = await firestoreRestGetDoc(`clientCodeOrders/${codeHash}`);
+        const orderSummary = toOrderSummaryForPortal(orderObj);
+        const prevCodeOrders = Array.isArray(existingCodeOrders?.orders)
+          ? existingCodeOrders.orders
+          : [];
+        const nextCodeOrders = mergeOrderSummaryList(prevCodeOrders, orderSummary);
+
+        const batchWrites = [
           {
             path: `orders/${orderId}`,
             data: fsOrderPayload,
             serverTimeFields: ['createdAt', 'updatedAt'],
           },
-        ]);
+          {
+            path: `orderTracking/${trackHash}`,
+            data: buildOrderTrackingPayload(orderObj, trackHash),
+            serverTimeFields: ['createdAt', 'updatedAt'],
+          },
+          existingCodeOrders
+            ? {
+                path: `clientCodeOrders/${codeHash}`,
+                data: {
+                  orders: nextCodeOrders,
+                  ...(!existingCodeOrders.managerId && managerId ? { managerId } : {}),
+                },
+                updateMaskFields: [
+                  ...(!existingCodeOrders.managerId && managerId ? ['managerId'] : []),
+                  'orders',
+                ],
+                serverTimeFields: ['updatedAt'],
+              }
+            : {
+                path: `clientCodeOrders/${codeHash}`,
+                data: {
+                  id: codeHash,
+                  clientCode,
+                  ...(managerId ? { managerId } : {}),
+                  orders: nextCodeOrders,
+                },
+                serverTimeFields: ['updatedAt'],
+              },
+        ];
+
+        const commitRes = await firestoreRestCommit(batchWrites);
         if (!commitRes.ok) {
-          return sendJson(res, 502, {
-            error: `No se pudo registrar el pedido en Firestore (${commitRes.error || 'error al guardar'}).`,
-          });
+          // Fallback to creating just the order if clientCodeOrders/orderTracking collided concurrently
+          const fallbackCommit = await firestoreRestCommit([
+            {
+              path: `orders/${orderId}`,
+              data: fsOrderPayload,
+              serverTimeFields: ['createdAt', 'updatedAt'],
+            },
+          ]);
+          if (!fallbackCommit.ok) {
+            return sendJson(res, 502, {
+              error: `No se pudo registrar el pedido en Firestore (${fallbackCommit.error || commitRes.error || 'error al guardar'}).`,
+            });
+          }
         }
 
         // Also deliver encrypted envelope to Zero-Config Gerente & Personal inbox if configured
@@ -811,7 +1310,113 @@ export default async function handler(req, res) {
       });
     }
 
-    // 3. Authenticated Staff Orders Feed (Admin / Gerente / Personal)
+    // 3a. Public Live Order Tracking Lookup (with tracking token)
+    if (req.method === 'GET' && action === 'track') {
+      const orderId = sanitizeId(urlObj.searchParams.get('id'));
+      const token = String(urlObj.searchParams.get('token') || '').trim();
+      if (!orderId || orderId === 'id_item' || !token) {
+        return sendJson(res, 400, {
+          error: 'Se requiere el identificador del pedido y su token de seguimiento.',
+        });
+      }
+      const expectedTok = `tok_${orderId}`;
+      const trackHash = computeOrderTrackingHash(orderId, token);
+
+      if (adminFull) {
+        const [orderSnap, trackSnap] = await Promise.all([
+          adminFull.db.collection('orders').doc(orderId).get().catch(() => null),
+          adminFull.db.collection('orderTracking').doc(trackHash).get().catch(() => null),
+        ]);
+        if (orderSnap?.exists) {
+          const d = orderSnap.data();
+          const storedTok = d?.accessToken ? String(d.accessToken) : expectedTok;
+          if (token !== expectedTok && token !== storedTok) {
+            return sendJson(res, 403, { error: 'Token de seguimiento inválido.' });
+          }
+          const [prodSnap, mgrSnap] = await Promise.all([
+            adminFull.db.collection('products').get().catch(() => null),
+            d?.managerId
+              ? adminFull.db.collection('publicManagers').doc(sanitizeId(d.managerId)).get().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const productLookup = new Map();
+          if (prodSnap) {
+            for (const pDoc of prodSnap.docs) {
+              const p = pDoc.data();
+              if (p) productLookup.set(String(p.id || pDoc.id), p);
+            }
+          }
+          const managerLookup = new Map();
+          if (mgrSnap?.exists && d?.managerId) {
+            managerLookup.set(String(d.managerId), mgrSnap.data());
+          }
+          const mapped = mapDocToOrder(d, productLookup, String(d?.currency || 'USD'), managerLookup);
+          const trackData = trackSnap?.exists ? trackSnap.data() : null;
+          if (trackData && Array.isArray(trackData.timeline) && trackData.timeline.length > 0) {
+            mapped.timeline = trackData.timeline;
+          }
+          if (trackData && Array.isArray(trackData.items) && trackData.items.length > 0) {
+            mapped.items = trackData.items;
+          }
+          return sendJson(res, 200, { ok: true, order: mapped, source: 'firestore_admin' });
+        }
+        if (trackSnap?.exists) {
+          const t = trackSnap.data();
+          return sendJson(res, 200, {
+            ok: true,
+            order: {
+              ...t,
+              id: String(t.orderId || orderId),
+              createdAt: toIsoString(t.createdAt),
+              updatedAt: toIsoString(t.updatedAt),
+            },
+            source: 'firestore_admin_tracking',
+          });
+        }
+        return sendJson(res, 404, { error: 'Pedido no encontrado.' });
+      }
+
+      if (token !== expectedTok) {
+        // Only hash matching exact tracking token can resolve
+        const tDoc = await firestoreRestGetDoc(`orderTracking/${trackHash}`);
+        if (!tDoc) {
+          return sendJson(res, 403, { error: 'Token de seguimiento inválido.' });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          order: {
+            ...tDoc,
+            id: String(tDoc.orderId || orderId),
+            customerPhone: '',
+            shippingAddress: 'A coordinar por WhatsApp',
+            whatsappDispatched: false,
+            createdAt: toIsoString(tDoc.createdAt),
+            updatedAt: toIsoString(tDoc.updatedAt),
+          },
+          source: 'firestore_tracking',
+        });
+      }
+
+      const trackDoc = await firestoreRestGetDoc(`orderTracking/${trackHash}`);
+      if (!trackDoc) {
+        return sendJson(res, 404, { error: 'Pedido no encontrado.' });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        order: {
+          ...trackDoc,
+          id: String(trackDoc.orderId || orderId),
+          customerPhone: '',
+          shippingAddress: 'A coordinar por WhatsApp',
+          whatsappDispatched: false,
+          createdAt: toIsoString(trackDoc.createdAt),
+          updatedAt: toIsoString(trackDoc.updatedAt),
+        },
+        source: 'firestore_tracking',
+      });
+    }
+
+    // 3b. Authenticated Staff Orders Feed (Admin / Gerente / Personal)
     if (req.method === 'GET') {
       const caller = await verifyAnySessionCaller(req.headers?.authorization);
       if (!caller) {
@@ -929,6 +1534,58 @@ export default async function handler(req, res) {
           orders.push(applyOverrideToOrder(decrypted, overrides[decrypted.id]));
         }
         orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+
+        // Self-healing backfill: propagate any paid / updated overrides (or recent orders) into customer-readable docs
+        const backfillCandidates = orders
+          .filter((o) => Boolean(overrides[o.id]) || o.paymentStatus === 'paid' || Boolean(o.ticketNumber))
+          .slice(0, 10);
+        if (backfillCandidates.length > 0) {
+          try {
+            const staleOrders = [];
+            await Promise.all(
+              backfillCandidates.map(async (ord) => {
+                const trackHash = computeOrderTrackingHash(ord.id, `tok_${ord.id}`);
+                const existingTrack = await firestoreRestGetDoc(`orderTracking/${trackHash}`);
+                const trackTime = existingTrack?.updatedAt ? toIsoString(existingTrack.updatedAt) : '';
+                const needsSync =
+                  !existingTrack ||
+                  existingTrack.status !== ord.status ||
+                  existingTrack.paymentStatus !== ord.paymentStatus ||
+                  String(existingTrack.ticketNumber || '') !== String(ord.ticketNumber || '') ||
+                  (ord.updatedAt && trackTime && trackTime < ord.updatedAt);
+                if (needsSync) {
+                  staleOrders.push(ord);
+                }
+              })
+            );
+            for (const staleOrd of staleOrders.slice(0, 6)) {
+              const patchFields = {
+                status: staleOrd.status,
+                paymentStatus: staleOrd.paymentStatus,
+                paymentMethod: staleOrd.paymentMethod,
+                totalCents: Math.max(0, Math.round(Number(staleOrd.totalCents || 0))),
+                ...(staleOrd.ticketNumber ? { ticketNumber: String(staleOrd.ticketNumber).slice(0, 32) } : {}),
+                ...(typeof staleOrd.discountCents === 'number'
+                  ? { discountCents: Math.max(0, Math.round(staleOrd.discountCents)) }
+                  : {}),
+                ...(typeof staleOrd.cashReceivedCents === 'number'
+                  ? { cashReceivedCents: Math.max(0, Math.round(staleOrd.cashReceivedCents)) }
+                  : {}),
+                ...(typeof staleOrd.changeCents === 'number'
+                  ? { changeCents: Math.max(0, Math.round(staleOrd.changeCents)) }
+                  : {}),
+              };
+              await syncPinStaffOrderToCustomerDocs({
+                caller,
+                order: staleOrd,
+                orderPatchFields: patchFields,
+              }).catch(() => {});
+            }
+          } catch {
+            // Non-fatal self-heal
+          }
+        }
+
         return sendJson(res, 200, {
           ok: true,
           orders,
@@ -1017,16 +1674,51 @@ export default async function handler(req, res) {
               };
 
         await orderRef.set(updates, { merge: true });
+
+        try {
+          const [prodSnap, mgrSnap] = await Promise.all([
+            adminFull.db.collection('products').get().catch(() => null),
+            existing.managerId
+              ? adminFull.db.collection('publicManagers').doc(sanitizeId(existing.managerId)).get().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const productLookup = new Map();
+          if (prodSnap) {
+            for (const pDoc of prodSnap.docs) {
+              const p = pDoc.data();
+              if (p) productLookup.set(String(p.id || pDoc.id), p);
+            }
+          }
+          const managerLookup = new Map();
+          if (mgrSnap?.exists && existing.managerId) {
+            managerLookup.set(String(existing.managerId), mgrSnap.data());
+          }
+          const mergedDoc = { ...existing, ...updates, updatedAt: nowIso };
+          const mappedOrder = mapDocToOrder(
+            mergedDoc,
+            productLookup,
+            String(mergedDoc.currency || 'USD'),
+            managerLookup
+          );
+          if (Array.isArray(body.saleTicket?.items) && body.saleTicket.items.length > 0) {
+            mappedOrder.items = body.saleTicket.items;
+          }
+          await syncOrderToCustomerDocsAdmin(adminFull, mappedOrder);
+        } catch {
+          // Non-fatal customer sync
+        }
+
         return sendJson(res, 200, {
           ok: true,
           id: orderId,
           status: updates.status,
           paymentStatus: updates.paymentStatus,
+          ...(updates.ticketNumber ? { ticketNumber: updates.ticketNumber } : {}),
           updatedAt: nowIso,
         });
       }
 
-      // Zero-config PIN Gerente / Personal override persistence
+      // Zero-config PIN Gerente / Personal override persistence + customer-facing docs sync
       if (
         caller.kind === 'session_token' &&
         (caller.role === 'manager' || caller.role === 'personal') &&
@@ -1109,11 +1801,109 @@ export default async function handler(req, res) {
             error: `No se pudo actualizar el estado del pedido (${commitRes.error || 'error'}).`,
           });
         }
+
+        // Reconstruct updated order from encrypted inbox (plus pubMgr fallback) and sync to customer-facing Firestore collections
+        try {
+          let baseOrder = null;
+          if (keyDoc.inboxId && keyDoc.encryptedPrivateKey) {
+            const privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, caller.credHash);
+            const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${keyDoc.inboxId}`);
+            const envelopes = Array.isArray(inboxDoc?.items) ? inboxDoc.items : [];
+            const matchedEnv = envelopes.find((e) => e && String(e.id) === orderId);
+            if (matchedEnv) {
+              baseOrder = decryptOrderEnvelope(matchedEnv, privateKeyPem);
+            }
+          }
+          if (!baseOrder) {
+            baseOrder = {
+              id: orderId,
+              orderCode: String(body.orderCode || orderId).slice(0, 32),
+              clientCode: normalizeClientCodeClean(body.clientCode) || undefined,
+              customerName: String(body.customerName || 'Cliente').trim().slice(0, 120),
+              customerPhone: String(body.customerPhone || '').trim().slice(0, 24),
+              ruc: body.ruc ? String(body.ruc).trim().slice(0, 32) : undefined,
+              shippingAddress: String(body.shippingAddress || 'A coordinar por WhatsApp').slice(0, 300),
+              items: Array.isArray(body.saleTicket?.items) ? body.saleTicket.items : [],
+              totalCents: typeof body.totalCents === 'number' ? Math.max(0, Math.round(body.totalCents)) : 0,
+              currency: VALID_CURRENCIES.has(String(body.currency)) ? String(body.currency) : 'USD',
+              status: nextStatus,
+              paymentMethod: VALID_PAYMENT_METHODS.has(String(body.paymentMethod))
+                ? String(body.paymentMethod)
+                : 'whatsapp_transfer',
+              paymentStatus: nextPaymentStatus,
+              managerId: caller.managerId,
+              timeline: [],
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+          }
+          if (!baseOrder.clientCode && body.clientCode) {
+            const cleanBodyCode = normalizeClientCodeClean(body.clientCode);
+            if (cleanBodyCode) baseOrder.clientCode = cleanBodyCode;
+          }
+          const updatedOrder = applyOverrideToOrder(baseOrder, nextOverride);
+          if (!updatedOrder.managerCompany || !updatedOrder.managerWhatsapp) {
+            const pubMgr = await firestoreRestGetDoc(`publicManagers/${sanitizeId(caller.managerId)}`);
+            if (pubMgr) {
+              updatedOrder.managerCompany = updatedOrder.managerCompany || pubMgr.companyName;
+              updatedOrder.managerWhatsapp = updatedOrder.managerWhatsapp || pubMgr.whatsappNumber;
+            }
+          }
+
+          const cleanPhone = String(updatedOrder.customerPhone || '').trim();
+          const cleanRuc = String(updatedOrder.ruc || '').trim();
+          const cleanAddr = String(updatedOrder.shippingAddress || '').trim();
+          const cleanCustName = String(updatedOrder.customerName || '').trim();
+          const orderPatchFields = {
+            status: nextStatus,
+            paymentStatus: nextPaymentStatus,
+            ...(mode === 'pos-checkout' && cleanCustName.length >= 2
+              ? { customerName: cleanCustName.slice(0, 120) }
+              : {}),
+            ...(mode === 'pos-checkout' && cleanPhone.length >= 7
+              ? { customerPhone: cleanPhone.slice(0, 24) }
+              : {}),
+            ...(mode === 'pos-checkout' && cleanRuc.length >= 4
+              ? { ruc: cleanRuc.slice(0, 32) }
+              : {}),
+            ...(mode === 'pos-checkout' && cleanAddr.length >= 4
+              ? { shippingAddress: cleanAddr.slice(0, 300) }
+              : {}),
+            ...(mode === 'pos-checkout' && VALID_PAYMENT_METHODS.has(String(updatedOrder.paymentMethod))
+              ? { paymentMethod: String(updatedOrder.paymentMethod) }
+              : {}),
+            ...(mode === 'pos-checkout' && typeof updatedOrder.totalCents === 'number'
+              ? { totalCents: Math.max(0, Math.round(updatedOrder.totalCents)) }
+              : {}),
+            ...(nextOverride.ticketNumber
+              ? { ticketNumber: String(nextOverride.ticketNumber).slice(0, 32) }
+              : {}),
+            ...(typeof nextOverride.discountCents === 'number'
+              ? { discountCents: Math.max(0, Math.round(nextOverride.discountCents)) }
+              : {}),
+            ...(typeof nextOverride.cashReceivedCents === 'number'
+              ? { cashReceivedCents: Math.max(0, Math.round(nextOverride.cashReceivedCents)) }
+              : {}),
+            ...(typeof nextOverride.changeCents === 'number'
+              ? { changeCents: Math.max(0, Math.round(nextOverride.changeCents)) }
+              : {}),
+          };
+
+          await syncPinStaffOrderToCustomerDocs({
+            caller,
+            order: updatedOrder,
+            orderPatchFields,
+          });
+        } catch {
+          // Non-fatal customer sync
+        }
+
         return sendJson(res, 200, {
           ok: true,
           id: orderId,
           status: nextStatus,
           paymentStatus: nextPaymentStatus,
+          ...(nextOverride.ticketNumber ? { ticketNumber: nextOverride.ticketNumber } : {}),
           updatedAt: nowIso,
         });
       }
@@ -1190,11 +1980,96 @@ export default async function handler(req, res) {
             error: `Firestore rechazó la actualización del pedido (${commitRes.error || 'permiso'}).`,
           });
         }
+
+        // Best-effort sync to clientCodeOrders and orderTracking with caller's Firebase ID token
+        try {
+          const [prodDocs, pubMgr] = await Promise.all([
+            firestoreRestRunQuery('products', [{ field: 'active', op: 'EQUAL', value: true }], caller.rawToken, 200),
+            existing.managerId
+              ? firestoreRestGetDoc(`publicManagers/${sanitizeId(existing.managerId)}`)
+              : Promise.resolve(null),
+          ]);
+          const productLookup = new Map(prodDocs.map((p) => [String(p.id), p]));
+          const managerLookup = new Map();
+          if (pubMgr && existing.managerId) {
+            managerLookup.set(String(existing.managerId), pubMgr);
+          }
+          const mergedDoc = { ...existing, ...patchFields, updatedAt: nowIso };
+          const mapped = mapDocToOrder(
+            mergedDoc,
+            productLookup,
+            String(mergedDoc.currency || 'USD'),
+            managerLookup
+          );
+          if (Array.isArray(body.saleTicket?.items) && body.saleTicket.items.length > 0) {
+            mapped.items = body.saleTicket.items;
+          }
+          const trackHash = computeOrderTrackingHash(orderId, `tok_${orderId}`);
+          const [existingTrack, existingCodeOrders] = await Promise.all([
+            firestoreRestGetDoc(`orderTracking/${trackHash}`),
+            normalizeClientCodeClean(mapped.clientCode)
+              ? firestoreRestGetDoc(
+                  `clientCodeOrders/${computeClientCodeOrdersHash(mapped.clientCode)}`
+                )
+              : Promise.resolve(null),
+          ]);
+          const extraWrites = [];
+          const trackData = buildOrderTrackingPayload(mapped, trackHash);
+          if (existingTrack) {
+            const { id: _id, orderId: _oid, currency: _cur, ...updatableTrack } = trackData;
+            extraWrites.push({
+              path: `orderTracking/${trackHash}`,
+              data: updatableTrack,
+              updateMaskFields: Object.keys(updatableTrack),
+              serverTimeFields: ['updatedAt'],
+            });
+          } else {
+            extraWrites.push({
+              path: `orderTracking/${trackHash}`,
+              data: trackData,
+              serverTimeFields: ['createdAt', 'updatedAt'],
+            });
+          }
+          const cleanCode = normalizeClientCodeClean(mapped.clientCode);
+          if (cleanCode) {
+            const cHash = computeClientCodeOrdersHash(cleanCode);
+            const prevOrders = Array.isArray(existingCodeOrders?.orders)
+              ? existingCodeOrders.orders
+              : [];
+            const nextOrders = mergeOrderSummaryList(prevOrders, toOrderSummaryForPortal(mapped));
+            if (existingCodeOrders) {
+              extraWrites.push({
+                path: `clientCodeOrders/${cHash}`,
+                data: { orders: nextOrders },
+                updateMaskFields: ['orders'],
+                serverTimeFields: ['updatedAt'],
+              });
+            } else {
+              extraWrites.push({
+                path: `clientCodeOrders/${cHash}`,
+                data: {
+                  id: cHash,
+                  clientCode: cleanCode,
+                  ...(mapped.managerId ? { managerId: sanitizeId(mapped.managerId) } : {}),
+                  orders: nextOrders,
+                },
+                serverTimeFields: ['updatedAt'],
+              });
+            }
+          }
+          if (extraWrites.length > 0) {
+            await firestoreRestCommit(extraWrites, caller.rawToken).catch(() => {});
+          }
+        } catch {
+          // Non-fatal
+        }
+
         return sendJson(res, 200, {
           ok: true,
           id: orderId,
           status: nextStatus,
           paymentStatus: nextPaymentStatus,
+          ...(patchFields.ticketNumber ? { ticketNumber: patchFields.ticketNumber } : {}),
           updatedAt: nowIso,
         });
       }

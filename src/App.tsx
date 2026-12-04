@@ -32,7 +32,10 @@ import type {
 import { apiFetch, getWebSocketUrl, resolveAssetUrl } from './lib/api.ts';
 import { auth, setAuthPersistenceMode } from './lib/firebase.ts';
 import { formatMoney } from './lib/format.ts';
-import { loadPublicCatalogFromFirestore } from './lib/firestoreSync.ts';
+import {
+  loadPublicCatalogFromFirestore,
+  lookupOrderTrackingFromFirestore,
+} from './lib/firestoreSync.ts';
 import {
   playOrderNotificationSound,
   registerServiceWorker,
@@ -507,13 +510,33 @@ export default function App() {
           }
         }
 
+        const trackRes = await apiFetch(
+          `/api/orders?action=track&id=${encodeURIComponent(orderId)}&token=${encodeURIComponent(trackingToken)}`
+        );
+        const trackType = trackRes.headers.get('content-type') || '';
+        if (trackRes.ok && trackType.includes('application/json')) {
+          const data = (await trackRes.json()) as { order?: Order };
+          if (data.order) {
+            setCustomerOrder(data.order);
+            return;
+          }
+        }
+
         const res = await apiFetch(
           `/api/orders/${encodeURIComponent(orderId)}?token=${encodeURIComponent(trackingToken)}`
         );
         const orderType = res.headers.get('content-type') || '';
         if (res.ok && orderType.includes('application/json')) {
-          const data = (await res.json()) as { order: Order };
-          setCustomerOrder(data.order);
+          const data = (await res.json()) as { order?: Order };
+          if (data.order) {
+            setCustomerOrder(data.order);
+            return;
+          }
+        }
+
+        const fsOrder = await lookupOrderTrackingFromFirestore(orderId, trackingToken);
+        if (fsOrder) {
+          setCustomerOrder(fsOrder);
         }
       } catch {
         // Ignore tracking fetch error on offline/static host
@@ -1000,8 +1023,9 @@ export default function App() {
   }
 
   function handleOpenOrderFromPortal(order: CustomerOrderSummary, openPayment = false) {
+    const token = order.trackingToken || `tok_${order.id}`;
     setCustomerOrder(order);
-    setCustomerOrderToken(order.trackingToken);
+    setCustomerOrderToken(token);
     if (order.clientCode) {
       setActiveClientCode(order.clientCode);
     }
@@ -1010,6 +1034,31 @@ export default function App() {
     if (openPayment) {
       setPaymentModalOpen(true);
     }
+    void (async () => {
+      try {
+        const res = await apiFetch(
+          `/api/orders?action=track&id=${encodeURIComponent(order.id)}&token=${encodeURIComponent(token)}`
+        );
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = (await res.json()) as { order?: Order };
+          if (data.order) {
+            setCustomerOrder((prev) =>
+              prev && prev.id === data.order!.id ? { ...prev, ...data.order! } : data.order!
+            );
+            return;
+          }
+        }
+        const fsOrder = await lookupOrderTrackingFromFirestore(order.id, token);
+        if (fsOrder) {
+          setCustomerOrder((prev) =>
+            prev && prev.id === fsOrder.id ? { ...prev, ...fsOrder } : fsOrder
+          );
+        }
+      } catch {
+        // Non-fatal background refresh
+      }
+    })();
   }
 
   const handleResetAdminSession = useCallback(() => {

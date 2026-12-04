@@ -615,6 +615,23 @@ export function computeClientCodeProfileHash(clientCode) {
     .digest('hex');
 }
 
+export function computeClientCodeOrdersHash(clientCode) {
+  const clean = String(clientCode || '').trim().toUpperCase();
+  return crypto
+    .createHash('sha256')
+    .update(`vidalibre-client-orders-v1:${clean}`)
+    .digest('hex');
+}
+
+export function computeOrderTrackingHash(orderId, trackingToken) {
+  const cleanId = String(orderId || '').trim();
+  const cleanToken = String(trackingToken || '').trim();
+  return crypto
+    .createHash('sha256')
+    .update(`vidalibre-order-track-v1:${cleanId}:${cleanToken}`)
+    .digest('hex');
+}
+
 export function signSessionToken(payloadObj) {
   const now = Date.now();
   const payload = Buffer.from(

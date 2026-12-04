@@ -1010,6 +1010,125 @@
         }
       },
       "required": ["id", "clientCode", "customerName", "customerPhone", "ruc", "ownerUid", "updatedAt"]
+    },
+    "ClientCodeOrders": {
+      "title": "ClientCodeOrders",
+      "description": "Order status and ticket summary feed keyed by SHA-256 hash of clientCode for cross-device customer portal lookups.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "clientCode": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^CLI-[A-Z0-9]{4,12}$"
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "orders": {
+          "type": "array"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "clientCode", "orders", "updatedAt"]
+    },
+    "OrderTracking": {
+      "title": "OrderTracking",
+      "description": "Live order status, ticket, and timeline snapshot keyed by SHA-256 hash of orderId and tracking token.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "clientCode": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^CLI-[A-Z0-9]{4,12}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "totalCents": {
+          "type": "integer"
+        },
+        "discountCents": {
+          "type": "integer"
+        },
+        "cashReceivedCents": {
+          "type": "integer"
+        },
+        "changeCents": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "PYG", "MXN", "EUR", "COP", "ARS"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending_payment", "paid", "preparing", "shipped", "delivered", "cancelled"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["stripe_card", "whatsapp_transfer", "cash_on_delivery"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["unpaid", "paid", "refunded"]
+        },
+        "ticketNumber": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "items": {
+          "type": "array"
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "managerCompany": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "managerWhatsapp": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "timeline": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "orderId", "orderCode", "customerName", "totalCents", "currency", "status", "paymentMethod", "paymentStatus", "items", "timeline", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1084,6 +1203,14 @@
     "/clientCodeProfiles/{codeHash}": {
       "schema": { "$ref": "#/entities/ClientCodeProfile" },
       "description": "Hash-keyed billing autofill profiles looked up by exact clientCode hash."
+    },
+    "/clientCodeOrders/{codeHash}": {
+      "schema": { "$ref": "#/entities/ClientCodeOrders" },
+      "description": "Hash-keyed order status and ticket feed looked up by exact clientCode hash."
+    },
+    "/orderTracking/{trackHash}": {
+      "schema": { "$ref": "#/entities/OrderTracking" },
+      "description": "Hash-keyed live order tracking and ticket status looked up by exact orderId and trackingToken hash."
     }
   }
 }

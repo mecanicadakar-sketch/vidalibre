@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  computeClientCodeOrdersHash,
   computeClientCodeProfileHash,
   computePinAccessId,
   firestoreRestCommit,
@@ -11,7 +12,12 @@ import {
   signSessionToken,
   verifyAnySessionCaller,
 } from './_firebase.js';
-import { unwrapPrivateKeyForCredHash, wrapPrivateKeyForCredHash } from './orders.js';
+import {
+  listDecryptedOrdersForStaff,
+  toOrderSummaryForPortal,
+  unwrapPrivateKeyForCredHash,
+  wrapPrivateKeyForCredHash,
+} from './orders.js';
 
 const CLIENT_CODE_REGEX = /^CLI-[A-Z0-9]{4,12}$/;
 const CLIENT_CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -151,6 +157,125 @@ function matchesClientOrder(orderData, criteria) {
   return false;
 }
 
+function normalizeClientCodeClean(raw) {
+  const clean = normalizeClientCodeInput(raw);
+  return isValidClientCodeFormat(clean) ? clean : '';
+}
+
+function getOrderPaymentRank(ord) {
+  if (!ord || typeof ord !== 'object') return 0;
+  let score = 0;
+  if (ord.paymentStatus === 'paid') score += 100;
+  if (ord.status && ord.status !== 'pending_payment') score += 40;
+  if (ord.status === 'delivered') score += 20;
+  if (ord.ticketNumber) score += 15;
+  return score;
+}
+
+function pickPreferredPortalOrder(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  const exRank = getOrderPaymentRank(existing);
+  const inRank = getOrderPaymentRank(incoming);
+  const exTs = Date.parse(String(existing.updatedAt || existing.createdAt || '')) || 0;
+  const inTs = Date.parse(String(incoming.updatedAt || incoming.createdAt || '')) || 0;
+  const preferIncoming = inRank > exRank || (inRank === exRank && inTs >= exTs);
+  const primary = preferIncoming ? incoming : existing;
+  const secondary = preferIncoming ? existing : incoming;
+  return {
+    ...secondary,
+    ...primary,
+    items:
+      Array.isArray(primary.items) && primary.items.length > 0
+        ? primary.items
+        : Array.isArray(secondary.items)
+          ? secondary.items
+          : [],
+    itemsSummary: primary.itemsSummary || secondary.itemsSummary || 'Pedido del catálogo',
+    ticketNumber: primary.ticketNumber || secondary.ticketNumber,
+    discountCents:
+      typeof primary.discountCents === 'number' ? primary.discountCents : secondary.discountCents,
+    cashReceivedCents:
+      typeof primary.cashReceivedCents === 'number'
+        ? primary.cashReceivedCents
+        : secondary.cashReceivedCents,
+    changeCents:
+      typeof primary.changeCents === 'number' ? primary.changeCents : secondary.changeCents,
+    trackingToken: primary.trackingToken || secondary.trackingToken || `tok_${String(primary.id)}`,
+    managerId: primary.managerId || secondary.managerId,
+    managerCompany: primary.managerCompany || secondary.managerCompany,
+    managerWhatsapp: primary.managerWhatsapp || secondary.managerWhatsapp,
+  };
+}
+
+function mergePortalOrderLists(...lists) {
+  const byId = new Map();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const key = String(item.id);
+      byId.set(key, pickPreferredPortalOrder(byId.get(key), item));
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    .slice(0, 50);
+}
+
+function buildAdminPortalOrderSummary(d, docId, productsMap, managerMeta, fallbackCaller) {
+  const orderId = String(d.id || docId);
+  const itemIds = Array.isArray(d.itemIds) ? d.itemIds : [];
+  const itemQtys = Array.isArray(d.itemQtys) ? d.itemQtys : [];
+  const items = [];
+  const summaryParts = itemIds.map((pid, idx) => {
+    const qty = Math.max(1, Number(itemQtys[idx] || 1));
+    const prod = productsMap.get(String(pid));
+    const name = prod?.name || String(pid);
+    const unitPriceCents =
+      prod?.priceCents || Math.round(Number(d.totalCents || 0) / Math.max(1, qty));
+    items.push({
+      productId: String(pid),
+      name,
+      imageUrl: prod?.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg',
+      unitPriceCents,
+      quantity: qty,
+      lineTotalCents: unitPriceCents * qty,
+    });
+    return `${qty}× ${name}`;
+  });
+  return {
+    id: orderId,
+    orderCode: String(d.orderCode || docId),
+    clientCode: d.clientCode || undefined,
+    billingDate: d.billingDate ? String(d.billingDate) : undefined,
+    customerName: String(d.customerName || fallbackCaller?.nombre || 'Cliente'),
+    customerPhone: d.customerPhone || fallbackCaller?.customerPhone || undefined,
+    ruc: d.ruc || fallbackCaller?.ruc || undefined,
+    customerEmail: d.customerEmail || undefined,
+    shippingAddress: d.shippingAddress || undefined,
+    totalCents: Number(d.totalCents || 0),
+    ...(typeof d.discountCents === 'number' ? { discountCents: d.discountCents } : {}),
+    ...(typeof d.cashReceivedCents === 'number'
+      ? { cashReceivedCents: d.cashReceivedCents }
+      : {}),
+    ...(typeof d.changeCents === 'number' ? { changeCents: d.changeCents } : {}),
+    currency: String(d.currency || 'USD'),
+    status: String(d.status || 'pending_payment'),
+    paymentStatus: String(d.paymentStatus || 'unpaid'),
+    paymentMethod: String(d.paymentMethod || 'whatsapp_transfer'),
+    ...(d.ticketNumber ? { ticketNumber: String(d.ticketNumber) } : {}),
+    itemsSummary: summaryParts.join(', ') || 'Pedido del catálogo',
+    items,
+    managerId: d.managerId || undefined,
+    managerCompany: managerMeta?.companyName || fallbackCaller?.empresa || undefined,
+    managerWhatsapp: managerMeta?.whatsappNumber || undefined,
+    trackingToken: `tok_${orderId}`,
+    createdAt: toIsoString(d.createdAt),
+    updatedAt: toIsoString(d.updatedAt || d.createdAt),
+  };
+}
+
 function buildPinPermitWrite(permitId, managerCredHash, managerId, targetId, action, expiresAt) {
   return {
     path: `pinWritePermits/${permitId}`,
@@ -250,6 +375,162 @@ export default async function handler(req, res) {
 
       return sendJson(res, 404, {
         error: 'No encontramos un cliente registrado con ese código.',
+      });
+    }
+
+    // 0a-2. Public client-code orders + profile lookup for Panel Cliente (hash-keyed, zero enumeration)
+    if (req.method === 'GET' && action === 'lookup-orders') {
+      const code = normalizeClientCodeInput(urlObj.searchParams.get('code') || '');
+      if (!isValidClientCodeFormat(code)) {
+        return sendJson(res, 400, {
+          error: 'Ingresa un código de cliente válido (formato CLI-XXXXXX).',
+        });
+      }
+
+      const codeHash = computeClientCodeProfileHash(code);
+      const ordersHash = computeClientCodeOrdersHash(code);
+
+      if (adminFull) {
+        try {
+          const [profileSnap, codeOrdersSnap, ordersSnap] = await Promise.all([
+            adminFull.db.collection('clientCodeProfiles').doc(codeHash).get(),
+            adminFull.db.collection('clientCodeOrders').doc(ordersHash).get(),
+            adminFull.db.collection('orders').where('clientCode', '==', code).limit(50).get(),
+          ]);
+
+          let customer = profileSnap.exists
+            ? formatCustomerProfileResponse(profileSnap.data(), code)
+            : null;
+
+          if (!customer) {
+            const custSnap = await adminFull.db.collection('customers').doc(code).get();
+            if (custSnap.exists) {
+              customer = formatCustomerProfileResponse(custSnap.data(), code);
+            }
+          }
+          if (!customer) {
+            const usersSnap = await adminFull.db
+              .collection('usuarios')
+              .where('clientCode', '==', code)
+              .limit(1)
+              .get();
+            if (!usersSnap.empty) {
+              customer = formatCustomerProfileResponse(usersSnap.docs[0].data(), code);
+            }
+          }
+
+          let directOrders = [];
+          if (!ordersSnap.empty) {
+            const productsSnap = await adminFull.db.collection('products').get();
+            const productsMap = new Map();
+            for (const pDoc of productsSnap.docs) {
+              const p = pDoc.data();
+              productsMap.set(String(p.id || pDoc.id), {
+                name: String(p.name || pDoc.id),
+                imageUrl: String(
+                  p.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+                ),
+                priceCents: Number(p.priceCents || 0),
+              });
+            }
+
+            const managerCache = new Map();
+            for (const oDoc of ordersSnap.docs) {
+              const d = oDoc.data();
+              let mgrMeta = null;
+              if (d.managerId) {
+                const mgrId = String(d.managerId);
+                if (!managerCache.has(mgrId)) {
+                  const mgrSnap = await adminFull.db
+                    .collection('publicManagers')
+                    .doc(mgrId)
+                    .get()
+                    .catch(() => null);
+                  managerCache.set(mgrId, mgrSnap && mgrSnap.exists ? mgrSnap.data() : null);
+                }
+                mgrMeta = managerCache.get(mgrId);
+              }
+              directOrders.push(buildAdminPortalOrderSummary(d, oDoc.id, productsMap, mgrMeta, null));
+            }
+          }
+
+          const codeOrdersList =
+            codeOrdersSnap.exists && Array.isArray(codeOrdersSnap.data()?.orders)
+              ? codeOrdersSnap.data().orders
+              : [];
+
+          const orders = mergePortalOrderLists(directOrders, codeOrdersList).map((ord) => ({
+            ...ord,
+            trackingToken: ord.trackingToken || `tok_${String(ord.id)}`,
+          }));
+
+          if (!customer && orders.length > 0) {
+            customer = formatCustomerProfileResponse(orders[0], code);
+          }
+
+          if (customer) {
+            const totalSpentCents = orders
+              .filter((o) => o.status !== 'cancelled')
+              .reduce((acc, o) => acc + Number(o.totalCents || 0), 0);
+            return sendJson(res, 200, {
+              ok: true,
+              customer,
+              orders,
+              summary: {
+                orderCount: orders.length,
+                totalSpentCents,
+                currency: orders[0]?.currency || 'USD',
+                lastOrderAt: orders[0]?.createdAt || null,
+              },
+              source: 'firestore_admin_lookup_orders',
+            });
+          }
+        } catch {
+          // Fall through to REST lookup
+        }
+      }
+
+      const [restProfile, restCodeOrders] = await Promise.all([
+        firestoreRestGetDoc(`clientCodeProfiles/${codeHash}`),
+        firestoreRestGetDoc(`clientCodeOrders/${ordersHash}`),
+      ]);
+
+      const orders = mergePortalOrderLists(
+        Array.isArray(restCodeOrders?.orders) ? restCodeOrders.orders : []
+      ).map((ord) => ({
+        ...ord,
+        trackingToken: ord.trackingToken || `tok_${String(ord.id)}`,
+      }));
+
+      let customer =
+        restProfile && restProfile.customerName
+          ? formatCustomerProfileResponse(restProfile, code)
+          : null;
+      if (!customer && orders.length > 0) {
+        customer = formatCustomerProfileResponse(orders[0], code);
+      }
+
+      if (!customer) {
+        return sendJson(res, 404, {
+          error: 'No encontramos un cliente registrado con ese código.',
+        });
+      }
+
+      const totalSpentCents = orders
+        .filter((o) => o.status !== 'cancelled')
+        .reduce((acc, o) => acc + Number(o.totalCents || 0), 0);
+
+      return sendJson(res, 200, {
+        ok: true,
+        customer,
+        orders,
+        summary: {
+          orderCount: orders.length,
+          totalSpentCents,
+          currency: orders[0]?.currency || 'USD',
+          lastOrderAt: orders[0]?.createdAt || null,
+        },
+        source: 'firestore_code_orders',
       });
     }
 
@@ -505,60 +786,44 @@ export default async function handler(req, res) {
           for (const docSnap of ordersSnap.docs) {
             const d = docSnap.data();
             if (!matchesClientOrder(d, caller)) continue;
-            const itemIds = Array.isArray(d.itemIds) ? d.itemIds : [];
-            const itemQtys = Array.isArray(d.itemQtys) ? d.itemQtys : [];
-            const items = [];
-            const summaryParts = itemIds.map((pid, idx) => {
-              const qty = Math.max(1, Number(itemQtys[idx] || 1));
-              const prod = productsMap.get(String(pid));
-              const name = prod?.name || String(pid);
-              const unitPriceCents =
-                prod?.priceCents || Math.round(Number(d.totalCents || 0) / Math.max(1, qty));
-              items.push({
-                productId: String(pid),
-                name,
-                imageUrl:
-                  prod?.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg',
-                unitPriceCents,
-                quantity: qty,
-                lineTotalCents: unitPriceCents * qty,
-              });
-              return `${qty}× ${name}`;
-            });
-            matched.push({
-              id: String(d.id || docSnap.id),
-              orderCode: String(d.orderCode || docSnap.id),
-              clientCode: d.clientCode || undefined,
-              customerName: String(d.customerName || caller.nombre || 'Cliente'),
-              customerPhone: d.customerPhone || caller.customerPhone || undefined,
-              ruc: d.ruc || caller.ruc || undefined,
-              customerEmail: d.customerEmail || undefined,
-              shippingAddress: d.shippingAddress || undefined,
-              totalCents: Number(d.totalCents || 0),
-              currency: String(d.currency || 'USD'),
-              status: String(d.status || 'pending_payment'),
-              paymentStatus: String(d.paymentStatus || 'unpaid'),
-              paymentMethod: String(d.paymentMethod || 'whatsapp_transfer'),
-              itemsSummary: summaryParts.join(', ') || 'Pedido del catálogo',
-              items,
-              managerId: d.managerId || undefined,
-              managerCompany: managerMeta?.companyName || caller.empresa || undefined,
-              managerWhatsapp: managerMeta?.whatsappNumber || undefined,
-              createdAt: toIsoString(d.createdAt),
-              updatedAt: toIsoString(d.updatedAt),
-            });
+            matched.push(buildAdminPortalOrderSummary(d, docSnap.id, productsMap, managerMeta, caller));
           }
 
-          matched.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          return sendJson(res, 200, { ok: true, orders: matched.slice(0, 50), source: 'firestore_admin' });
+          const cleanCallerCode = normalizeClientCodeClean(caller.clientCode);
+          let extraCodeOrders = [];
+          if (cleanCallerCode) {
+            const codeSnap = await adminFull.db
+              .collection('clientCodeOrders')
+              .doc(computeClientCodeOrdersHash(cleanCallerCode))
+              .get()
+              .catch(() => null);
+            if (codeSnap && codeSnap.exists && Array.isArray(codeSnap.data()?.orders)) {
+              extraCodeOrders = codeSnap.data().orders;
+            }
+          }
+
+          const mergedOrders = mergePortalOrderLists(matched, extraCodeOrders);
+          return sendJson(res, 200, { ok: true, orders: mergedOrders, source: 'firestore_admin' });
         } catch {
           // Fall through to snapshot lookup
         }
       }
 
       if (caller.credHash && /^[a-f0-9]{64}$/.test(caller.credHash)) {
-        const snapDoc = await firestoreRestGetDoc(`clientPortalSnapshots/${caller.credHash}`);
-        const orders = Array.isArray(snapDoc?.orders) ? snapDoc.orders : [];
+        const [snapDoc, pinDoc] = await Promise.all([
+          firestoreRestGetDoc(`clientPortalSnapshots/${caller.credHash}`),
+          firestoreRestGetDoc(`pinAccess/${caller.credHash}`),
+        ]);
+        const cleanCode = normalizeClientCodeClean(
+          caller.clientCode || pinDoc?.clientCode || snapDoc?.clientCode
+        );
+        const codeOrdersDoc = cleanCode
+          ? await firestoreRestGetDoc(`clientCodeOrders/${computeClientCodeOrdersHash(cleanCode)}`)
+          : null;
+        const orders = mergePortalOrderLists(
+          Array.isArray(snapDoc?.orders) ? snapDoc.orders : [],
+          Array.isArray(codeOrdersDoc?.orders) ? codeOrdersDoc.orders : []
+        );
         return sendJson(res, 200, { ok: true, orders, source: 'snapshot' });
       }
 
@@ -1510,6 +1775,36 @@ export default async function handler(req, res) {
           ? await firestoreRestGetDoc(`clientCodeProfiles/${newCodeHash}`)
           : null;
 
+        let preservedSnapshotOrders = Array.isArray(existingSnapDoc?.orders)
+          ? existingSnapDoc.orders
+          : [];
+        if (newCredHash && targetRole === 'cliente') {
+          const [codeOrdersDoc, decryptedOrders] = await Promise.all([
+            cleanClientCode
+              ? firestoreRestGetDoc(
+                  `clientCodeOrders/${computeClientCodeOrdersHash(cleanClientCode)}`
+                ).catch(() => null)
+              : Promise.resolve(null),
+            listDecryptedOrdersForStaff(managerCredHash).catch(() => []),
+          ]);
+          const matchedFromStaff = (Array.isArray(decryptedOrders) ? decryptedOrders : [])
+            .filter((o) =>
+              matchesClientOrder(o, {
+                managerId,
+                clientCode: cleanClientCode,
+                email: hasValidEmail ? email : '',
+                customerPhone: whatsappNumber,
+                ruc,
+              })
+            )
+            .map((o) => toOrderSummaryForPortal(o));
+          preservedSnapshotOrders = mergePortalOrderLists(
+            preservedSnapshotOrders,
+            Array.isArray(codeOrdersDoc?.orders) ? codeOrdersDoc.orders : [],
+            matchedFromStaff
+          );
+        }
+
         const buildTargetWrites = (treatUsuarioAsNew) => {
           const writes = [
             {
@@ -1572,11 +1867,18 @@ export default async function handler(req, res) {
                   id: newCredHash,
                   managerId,
                   clientName: nombre,
-                  ...(clientCode ? { clientCode } : {}),
-                  ...(existingSnapDoc ? {} : { orders: [] }),
+                  ...(cleanClientCode ? { clientCode: cleanClientCode } : {}),
+                  orders: preservedSnapshotOrders,
                 },
                 ...(existingSnapDoc
-                  ? { updateMaskFields: ['managerId', 'clientName', 'clientCode'] }
+                  ? {
+                      updateMaskFields: [
+                        'managerId',
+                        'clientName',
+                        ...(cleanClientCode ? ['clientCode'] : []),
+                        'orders',
+                      ],
+                    }
                   : {}),
                 serverTimeFields: ['updatedAt'],
               });
@@ -1969,24 +2271,105 @@ export default async function handler(req, res) {
         });
 
         if (targetRole === 'cliente') {
-          await adminFull.db
-            .collection('clientPortalSnapshots')
-            .doc(credHash)
-            .set(
-              {
-                id: credHash,
-                ...(targetManagerId ? { managerId: targetManagerId } : {}),
-                ...(caller.uid ? { managerUid: caller.uid } : {}),
-                ...(caller.email && caller.email.includes('@')
-                  ? { managerOwnerEmail: caller.email.toLowerCase() }
-                  : {}),
-                clientName: nombre,
-                ...(clientCode ? { clientCode } : {}),
-                orders: [],
-                updatedAt: now,
-              },
-              { merge: true }
+          const snapRef = adminFull.db.collection('clientPortalSnapshots').doc(credHash);
+          const cleanCode = normalizeClientCodeClean(clientCode);
+          const [existingPortalSnap, codeOrdersSnap, candidateOrdersSnap] = await Promise.all([
+            snapRef.get().catch(() => null),
+            cleanCode
+              ? adminFull.db
+                  .collection('clientCodeOrders')
+                  .doc(computeClientCodeOrdersHash(cleanCode))
+                  .get()
+                  .catch(() => null)
+              : Promise.resolve(null),
+            targetManagerId
+              ? adminFull.db
+                  .collection('orders')
+                  .where('managerId', '==', String(targetManagerId))
+                  .get()
+                  .catch(() => null)
+              : adminFull.db.collection('orders').limit(200).get().catch(() => null),
+          ]);
+
+          const matchedRawDocs = [];
+          if (candidateOrdersSnap && !candidateOrdersSnap.empty) {
+            for (const oDoc of candidateOrdersSnap.docs) {
+              const d = oDoc.data();
+              if (
+                matchesClientOrder(d, {
+                  managerId: targetManagerId,
+                  clientCode: cleanCode,
+                  email,
+                  customerPhone: whatsappNumber,
+                  ruc,
+                })
+              ) {
+                matchedRawDocs.push({ id: oDoc.id, data: d });
+              }
+            }
+          }
+
+          let matchedSummaries = [];
+          if (matchedRawDocs.length > 0) {
+            const productsSnap = await adminFull.db.collection('products').get().catch(() => null);
+            const productsMap = new Map();
+            if (productsSnap) {
+              for (const pDoc of productsSnap.docs) {
+                const p = pDoc.data();
+                productsMap.set(String(p.id || pDoc.id), {
+                  name: String(p.name || pDoc.id),
+                  imageUrl: String(
+                    p.imageUrl || '/src/assets/images/product_espresso_set_1795709295047.jpg'
+                  ),
+                  priceCents: Number(p.priceCents || 0),
+                });
+              }
+            }
+            let mgrMeta = null;
+            if (targetManagerId) {
+              const mSnap = await adminFull.db
+                .collection('publicManagers')
+                .doc(String(targetManagerId))
+                .get()
+                .catch(() => null);
+              if (mSnap && mSnap.exists) mgrMeta = mSnap.data();
+            }
+            matchedSummaries = matchedRawDocs.map((entry) =>
+              toOrderSummaryForPortal(
+                buildAdminPortalOrderSummary(entry.data, entry.id, productsMap, mgrMeta, null)
+              )
             );
+          }
+
+          const existingOrders =
+            existingPortalSnap && existingPortalSnap.exists && Array.isArray(existingPortalSnap.data()?.orders)
+              ? existingPortalSnap.data().orders
+              : [];
+          const codeOrders =
+            codeOrdersSnap && codeOrdersSnap.exists && Array.isArray(codeOrdersSnap.data()?.orders)
+              ? codeOrdersSnap.data().orders
+              : [];
+          const mergedPortalOrders = mergePortalOrderLists(
+            existingOrders,
+            codeOrders,
+            matchedSummaries
+          );
+
+          await snapRef.set(
+            {
+              id: credHash,
+              ...(targetManagerId ? { managerId: targetManagerId } : {}),
+              ...(caller.uid ? { managerUid: caller.uid } : {}),
+              ...(caller.email && caller.email.includes('@')
+                ? { managerOwnerEmail: caller.email.toLowerCase() }
+                : {}),
+              clientName: nombre,
+              ...(cleanCode ? { clientCode: cleanCode } : {}),
+              orders: mergedPortalOrders,
+              updatedAt: now,
+            },
+            { merge: true }
+          );
         }
 
         if (oldCredHash && oldCredHash !== credHash) {

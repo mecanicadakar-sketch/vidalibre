@@ -35,7 +35,11 @@ import {
   setAuthPersistenceMode,
   signInWithServerCustomToken,
 } from '../lib/firebase.ts';
-import { loadClientPortalOrdersFromFirestore } from '../lib/firestoreSync.ts';
+import {
+  loadClientPortalOrdersFromFirestore,
+  lookupClientCodeOrdersFromFirestore,
+  lookupClientCodeProfileFromFirestore,
+} from '../lib/firestoreSync.ts';
 import {
   formatDateTime,
   formatMoney,
@@ -140,10 +144,52 @@ function mapPortalSummaryToOrderViewModel(
         timestamp: summary.updatedAt || summary.createdAt,
       },
     ],
-    trackingToken: summary.trackingToken || '',
+    trackingToken: summary.trackingToken || `tok_${summary.id}`,
     trackingUrl: summary.trackingUrl || '',
     createdAt: summary.createdAt,
     updatedAt: summary.updatedAt,
+  };
+}
+
+function getOrderPriorityRank(ord: PortalOrderViewModel): number {
+  let score = 0;
+  if (ord.paymentStatus === 'paid') score += 100;
+  if (ord.status && ord.status !== 'pending_payment') score += 40;
+  if (ord.status === 'delivered') score += 20;
+  if (ord.ticketNumber) score += 15;
+  return score;
+}
+
+function pickPreferredOrderViewModel(
+  existing: PortalOrderViewModel | undefined,
+  incoming: PortalOrderViewModel
+): PortalOrderViewModel {
+  if (!existing) return incoming;
+  const exRank = getOrderPriorityRank(existing);
+  const inRank = getOrderPriorityRank(incoming);
+  const exTs = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+  const inTs = Date.parse(incoming.updatedAt || incoming.createdAt || '') || 0;
+  const preferIncoming = inRank > exRank || (inRank === exRank && inTs >= exTs);
+  const primary = preferIncoming ? incoming : existing;
+  const secondary = preferIncoming ? existing : incoming;
+  return {
+    ...secondary,
+    ...primary,
+    items: primary.items.length > 0 ? primary.items : secondary.items,
+    itemsSummaryText: primary.itemsSummaryText || secondary.itemsSummaryText,
+    ticketNumber: primary.ticketNumber || secondary.ticketNumber,
+    discountCents:
+      typeof primary.discountCents === 'number' ? primary.discountCents : secondary.discountCents,
+    cashReceivedCents:
+      typeof primary.cashReceivedCents === 'number'
+        ? primary.cashReceivedCents
+        : secondary.cashReceivedCents,
+    changeCents:
+      typeof primary.changeCents === 'number' ? primary.changeCents : secondary.changeCents,
+    trackingToken: primary.trackingToken || secondary.trackingToken || `tok_${primary.id}`,
+    trackingUrl: primary.trackingUrl || secondary.trackingUrl || '',
+    managerWhatsapp: primary.managerWhatsapp || secondary.managerWhatsapp,
+    managerCompany: primary.managerCompany || secondary.managerCompany,
   };
 }
 
@@ -228,66 +274,131 @@ export function CustomerPortalView({
     setLoading(true);
     setErrorMsg(null);
 
-    const applyLocalFallback = () => {
-      const localCustomer = findLocalCustomerProfile(clean);
-      const localOrders = getLocalOrdersForCustomer(clean);
-      if (localCustomer) {
-        setCustomer(localCustomer);
-        setOrders(localOrders);
-        const totalSpentCents = localOrders
-          .filter((o) => o.status !== 'cancelled')
-          .reduce((acc, o) => acc + o.totalCents, 0);
-        setSummary({
-          orderCount: localOrders.length,
-          totalSpentCents,
-          currency: localOrders[0]?.currency || 'USD',
-          lastOrderAt: localOrders[0]?.createdAt || null,
-        });
-        setCodeInput(localCustomer.clientCode);
-        return true;
-      }
-      return false;
-    };
-
     try {
-      const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json') || res.status >= 500) {
-        if (applyLocalFallback()) return;
-        setCustomer(null);
-        setOrders([]);
-        setSummary(null);
-        setErrorMsg('No encontramos pedidos guardados para ese N° de cliente en este dispositivo.');
-        return;
-      }
-
-      const data = (await res.json()) as {
-        error?: string;
-        customer?: CustomerProfile;
-        orders?: CustomerOrderSummary[];
-        summary?: LookupSummary;
+      let resolvedCustomer: CustomerProfile | null = null;
+      const merged = new Map<string, PortalOrderViewModel>();
+      const upsertOrder = (ord: PortalOrderViewModel) => {
+        if (!ord?.id) return;
+        merged.set(ord.id, pickPreferredOrderViewModel(merged.get(ord.id), ord));
       };
 
-      if (!res.ok || !data.customer) {
-        if (applyLocalFallback()) return;
+      // 1. Primary Vercel-compatible serverless lookup (?action=lookup-orders)
+      try {
+        const res = await apiFetch(
+          `/api/clients?action=lookup-orders&code=${encodeURIComponent(clean)}`
+        );
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = (await res.json()) as {
+            customer?: CustomerProfile;
+            orders?: ClientPortalOrderSummary[];
+          };
+          if (data.customer) {
+            resolvedCustomer = data.customer;
+          }
+          for (const ord of data.orders || []) {
+            if (ord?.id) {
+              upsertOrder(mapPortalSummaryToOrderViewModel(ord, resolvedCustomer));
+            }
+          }
+        }
+      } catch {
+        // Continue to fallback endpoints
+      }
+
+      // 2. Local Express fallback (/api/customers/:code)
+      if (!resolvedCustomer || merged.size === 0) {
+        try {
+          const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
+          const ct = res.headers.get('content-type') || '';
+          if (res.ok && ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              customer?: CustomerProfile;
+              orders?: CustomerOrderSummary[];
+            };
+            if (!resolvedCustomer && data.customer) {
+              resolvedCustomer = data.customer;
+            }
+            for (const ord of data.orders || []) {
+              if (ord?.id) {
+                upsertOrder(ord);
+              }
+            }
+          }
+        } catch {
+          // Continue to Firestore Web SDK lookup
+        }
+      }
+
+      // 3. Direct Firestore Web SDK fallback/enrichment (clientCodeProfiles + clientCodeOrders)
+      const [fsProfile, fsOrders] = await Promise.all([
+        lookupClientCodeProfileFromFirestore(clean).catch(() => null),
+        lookupClientCodeOrdersFromFirestore(clean).catch(() => [] as ClientPortalOrderSummary[]),
+      ]);
+      if (!resolvedCustomer && fsProfile) {
+        resolvedCustomer = fsProfile;
+      }
+      for (const item of fsOrders) {
+        if (item?.id) {
+          upsertOrder(mapPortalSummaryToOrderViewModel(item, resolvedCustomer));
+        }
+      }
+
+      // 4. Local device fallback, merged safely so stale local data never downgrades paid cloud state
+      const localCustomer = findLocalCustomerProfile(clean);
+      if (!resolvedCustomer && localCustomer) {
+        resolvedCustomer = localCustomer;
+      }
+      for (const localOrd of getLocalOrdersForCustomer(clean)) {
+        upsertOrder(localOrd);
+      }
+
+      if (!resolvedCustomer && merged.size > 0) {
+        const latest = Array.from(merged.values()).sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        )[0];
+        resolvedCustomer = {
+          clientCode: clean,
+          customerName: latest.customerName || 'Cliente',
+          customerPhone: latest.customerPhone || '',
+          ruc: latest.ruc || '',
+          shippingAddress: latest.shippingAddress,
+          customerEmail: latest.customerEmail,
+          createdAt: latest.createdAt,
+          updatedAt: latest.updatedAt,
+        };
+      }
+
+      if (!resolvedCustomer) {
         setCustomer(null);
         setOrders([]);
         setSummary(null);
-        setErrorMsg(data.error || 'No pudimos encontrar pedidos para ese número de cliente.');
+        setErrorMsg('No encontramos un cliente registrado con ese número único.');
         return;
       }
 
-      saveLocalCustomerProfile(data.customer);
-      const validOrders = (data.orders || []).filter((ord) => Boolean(ord?.id));
-      for (const ord of validOrders) {
-        saveLocalCustomerOrder(ord, ord.trackingToken);
+      const sortedOrders = Array.from(merged.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      );
+      saveLocalCustomerProfile(resolvedCustomer);
+      for (const ord of sortedOrders) {
+        saveLocalCustomerOrder(ord, ord.trackingToken || `tok_${ord.id}`);
       }
-      setCustomer(data.customer);
-      setOrders(validOrders);
-      setSummary(data.summary || null);
-      setCodeInput(data.customer.clientCode);
+
+      const totalSpentCents = sortedOrders
+        .filter((o) => o.status !== 'cancelled')
+        .reduce((acc, o) => acc + o.totalCents, 0);
+
+      setCustomer(resolvedCustomer);
+      setOrders(sortedOrders);
+      setSummary({
+        orderCount: sortedOrders.length,
+        totalSpentCents,
+        currency: sortedOrders[0]?.currency || fallbackCurrency,
+        lastOrderAt: sortedOrders[0]?.createdAt || null,
+      });
+      setCodeInput(resolvedCustomer.clientCode || clean);
     } catch {
-      if (applyLocalFallback()) return;
       setCustomer(null);
       setOrders([]);
       setSummary(null);
@@ -295,7 +406,7 @@ export function CustomerPortalView({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fallbackCurrency]);
 
   const loadAuthenticatedClientOrders = useCallback(
     async (meta: AdminRoleInfo, tokenOverride?: string | null) => {
@@ -320,24 +431,7 @@ export function CustomerPortalView({
 
       const mergeOrder = (incoming: PortalOrderViewModel) => {
         if (!incoming?.id) return;
-        const existing = merged.get(incoming.id);
-        if (!existing) {
-          merged.set(incoming.id, incoming);
-          return;
-        }
-        merged.set(incoming.id, {
-          ...existing,
-          ...incoming,
-          items:
-            incoming.items.length > 0
-              ? incoming.items
-              : existing.items,
-          itemsSummaryText: incoming.itemsSummaryText || existing.itemsSummaryText,
-          trackingToken: incoming.trackingToken || existing.trackingToken,
-          trackingUrl: incoming.trackingUrl || existing.trackingUrl,
-          managerWhatsapp: incoming.managerWhatsapp || existing.managerWhatsapp,
-          managerCompany: incoming.managerCompany || existing.managerCompany,
-        });
+        merged.set(incoming.id, pickPreferredOrderViewModel(merged.get(incoming.id), incoming));
       };
 
       try {
@@ -369,6 +463,7 @@ export function CustomerPortalView({
 
         const fsOrders = await loadClientPortalOrdersFromFirestore({
           credHash: meta.credHash,
+          clientCode: meta.clientCode,
           email:
             auth.currentUser?.email ||
             (meta.email && meta.email.includes('@') && !meta.email.startsWith('@')
@@ -388,12 +483,14 @@ export function CustomerPortalView({
         if (meta.clientCode) {
           const cleanCode = meta.clientCode.trim().toUpperCase();
           try {
-            const codeRes = await apiFetch(`/api/customers/${encodeURIComponent(cleanCode)}`);
+            const codeRes = await apiFetch(
+              `/api/clients?action=lookup-orders&code=${encodeURIComponent(cleanCode)}`
+            );
             const codeCt = codeRes.headers.get('content-type') || '';
             if (codeRes.ok && codeCt.includes('application/json')) {
               const codeData = (await codeRes.json()) as {
                 customer?: CustomerProfile;
-                orders?: CustomerOrderSummary[];
+                orders?: ClientPortalOrderSummary[];
               };
               if (codeData.customer) {
                 resolvedProfile = codeData.customer;
@@ -401,28 +498,44 @@ export function CustomerPortalView({
               }
               for (const ord of codeData.orders || []) {
                 if (!ord?.id) continue;
-                saveLocalCustomerOrder(ord, ord.trackingToken);
-                mergeOrder(ord);
+                mergeOrder(mapPortalSummaryToOrderViewModel(ord, resolvedProfile));
               }
             } else {
-              const localProf = findLocalCustomerProfile(cleanCode);
-              if (localProf) resolvedProfile = localProf;
-              for (const ord of getLocalOrdersForCustomer(cleanCode)) {
-                mergeOrder(ord);
+              const expressRes = await apiFetch(`/api/customers/${encodeURIComponent(cleanCode)}`);
+              const expressCt = expressRes.headers.get('content-type') || '';
+              if (expressRes.ok && expressCt.includes('application/json')) {
+                const expressData = (await expressRes.json()) as {
+                  customer?: CustomerProfile;
+                  orders?: CustomerOrderSummary[];
+                };
+                if (expressData.customer) {
+                  resolvedProfile = expressData.customer;
+                  saveLocalCustomerProfile(expressData.customer);
+                }
+                for (const ord of expressData.orders || []) {
+                  if (ord?.id) mergeOrder(ord);
+                }
               }
             }
           } catch {
-            const localProf = findLocalCustomerProfile(cleanCode);
-            if (localProf) resolvedProfile = localProf;
-            for (const ord of getLocalOrdersForCustomer(cleanCode)) {
-              mergeOrder(ord);
-            }
+            // Local/Firestore fallback handled below
+          }
+
+          const localProf = findLocalCustomerProfile(cleanCode);
+          if (localProf && resolvedProfile === fallbackProfile) {
+            resolvedProfile = localProf;
+          }
+          for (const ord of getLocalOrdersForCustomer(cleanCode)) {
+            mergeOrder(ord);
           }
         }
 
         const sortedOrders = Array.from(merged.values()).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt)
         );
+        for (const ord of sortedOrders) {
+          saveLocalCustomerOrder(ord, ord.trackingToken || `tok_${ord.id}`);
+        }
         const totalSpentCents = sortedOrders
           .filter((o) => o.status !== 'cancelled')
           .reduce((acc, o) => acc + o.totalCents, 0);

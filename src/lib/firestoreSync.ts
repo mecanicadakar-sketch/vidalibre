@@ -11,6 +11,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
@@ -511,6 +512,7 @@ export async function syncOrderToFirestore(
         createdAt: serverTimestamp(),
       });
     }
+    await syncOrderToCustomerTrackingDocs({ ...order, id: docId }).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${docId}`);
   }
@@ -610,6 +612,8 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
   const ownerUid =
     hasVerifiedSession() && auth.currentUser ? sanitizeId(auth.currentUser.uid) : 'public_whatsapp';
   let resolvedManagerUid = order.managerUid;
+  let resolvedManagerCompany = order.managerCompany;
+  let resolvedManagerWhatsapp = order.managerWhatsapp;
   let inboxId = '';
   let inboxPublicKey = '';
   if (order.managerId) {
@@ -620,6 +624,12 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
         const pmUid = pmData.managerUid;
         if (!resolvedManagerUid && typeof pmUid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(pmUid)) {
           resolvedManagerUid = pmUid;
+        }
+        if (!resolvedManagerCompany && typeof pmData.companyName === 'string') {
+          resolvedManagerCompany = pmData.companyName;
+        }
+        if (!resolvedManagerWhatsapp && typeof pmData.whatsappNumber === 'string') {
+          resolvedManagerWhatsapp = pmData.whatsappNumber;
         }
         if (typeof pmData.inboxId === 'string' && /^[a-f0-9]{64}$/.test(pmData.inboxId)) {
           inboxId = pmData.inboxId;
@@ -636,25 +646,381 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
     ...order,
     id: docId,
     managerUid: resolvedManagerUid,
+    managerCompany: resolvedManagerCompany,
+    managerWhatsapp: resolvedManagerWhatsapp,
     status: 'pending_payment',
     paymentStatus: 'unpaid',
   };
   const baseFields = buildOrderFirestoreFields(normalizedOrder);
 
+  const cleanCode = normalizeClientCodeClean(normalizedOrder.clientCode);
+  const trackingToken = `tok_${docId}`;
+  const trackHash = await computeOrderTrackingHash(docId, trackingToken);
+  const trackingRef = doc(db, 'orderTracking', trackHash);
+  const trackingPayload = buildOrderTrackingFirestoreFields(normalizedOrder, trackHash, true);
+
+  let codeOrdersRef: ReturnType<typeof doc> | null = null;
+  let codeOrdersPayload: Record<string, unknown> | null = null;
+  let existingCodeOrdersExists = false;
+  let existingCodeOrdersData: Record<string, unknown> | null = null;
+  if (cleanCode) {
+    try {
+      const codeHash = await computeClientCodeOrdersHash(cleanCode);
+      codeOrdersRef = doc(db, 'clientCodeOrders', codeHash);
+      const existingCodeOrdersSnap = await getDoc(codeOrdersRef).catch(() => null);
+      existingCodeOrdersExists = Boolean(existingCodeOrdersSnap && existingCodeOrdersSnap.exists());
+      existingCodeOrdersData = existingCodeOrdersExists
+        ? (existingCodeOrdersSnap!.data() as Record<string, unknown>)
+        : null;
+      const prevList =
+        existingCodeOrdersData && Array.isArray(existingCodeOrdersData.orders)
+          ? (existingCodeOrdersData.orders as ClientPortalOrderSummary[])
+          : [];
+      const portalSummary = toPortalOrderSummaryFromOrder(normalizedOrder);
+      const mergedList = [
+        portalSummary,
+        ...prevList.filter((o) => o && o.id !== docId),
+      ].slice(0, 50);
+      codeOrdersPayload = {
+        id: codeHash,
+        clientCode: cleanCode,
+        ...(normalizedOrder.managerId ? { managerId: sanitizeId(normalizedOrder.managerId) } : {}),
+        orders: mergedList,
+        updatedAt: serverTimestamp(),
+      };
+    } catch {
+      codeOrdersRef = null;
+      codeOrdersPayload = null;
+    }
+  }
+
   try {
-    await setDoc(docRef, {
+    const batch = writeBatch(db);
+    batch.set(docRef, {
       id: docId,
       ownerUid,
       ...baseFields,
       createdAt: serverTimestamp(),
     });
+    batch.set(trackingRef, trackingPayload);
+    if (codeOrdersRef && codeOrdersPayload) {
+      if (existingCodeOrdersExists) {
+        batch.update(codeOrdersRef, {
+          ...(codeOrdersPayload.managerId && !existingCodeOrdersData?.managerId
+            ? { managerId: codeOrdersPayload.managerId }
+            : {}),
+          orders: codeOrdersPayload.orders,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(codeOrdersRef, codeOrdersPayload);
+      }
+    }
+    await batch.commit();
     if (inboxId && inboxPublicKey) {
       await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
     }
     return true;
-  } catch (err) {
-    console.warn(`No se pudo guardar el pedido ${docId} en Firestore:`, err);
-    return false;
+  } catch (batchErr) {
+    try {
+      await setDoc(docRef, {
+        id: docId,
+        ownerUid,
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      });
+      if (inboxId && inboxPublicKey) {
+        await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
+      }
+      return true;
+    } catch {
+      console.warn(`No se pudo guardar el pedido ${docId} en Firestore:`, batchErr);
+      return false;
+    }
+  }
+}
+
+function normalizeClientCodeClean(raw?: string): string {
+  const clean = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+  return /^CLI-[A-Z0-9]{4,12}$/.test(clean) ? clean : '';
+}
+
+function compactSummaryItemsForDoc(items: OrderItem[]): OrderItem[] {
+  return (items || []).slice(0, 30).map((it) => {
+    const rawImg = String(it.imageUrl || '');
+    const safeImg =
+      rawImg && rawImg.length <= 512 && !rawImg.startsWith('data:')
+        ? rawImg
+        : '/src/assets/images/product_espresso_set_1795709295047.jpg';
+    return {
+      productId: sanitizeId(it.productId || 'prod'),
+      name: String(it.name || 'Producto').slice(0, 120),
+      quantity: Math.max(1, Math.round(Number(it.quantity || 1))),
+      unitPriceCents: Math.max(0, Math.round(Number(it.unitPriceCents || 0))),
+      lineTotalCents: Math.max(0, Math.round(Number(it.lineTotalCents || 0))),
+      imageUrl: safeImg,
+    };
+  });
+}
+
+function toPortalOrderSummaryFromOrder(order: Order): ClientPortalOrderSummary {
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const compactItems = compactSummaryItemsForDoc(order.items);
+  return {
+    id: sanitizeId(order.id),
+    orderCode: order.orderCode.trim().slice(0, 32) || 'PED-0001',
+    ...(cleanCode ? { clientCode: cleanCode } : {}),
+    ...(order.billingDate ? { billingDate: order.billingDate.trim().slice(0, 40) } : {}),
+    customerName: ensureMinLen(order.customerName, 2, 120, 'Cliente'),
+    ...(order.customerPhone ? { customerPhone: order.customerPhone.trim().slice(0, 24) } : {}),
+    ...(order.ruc ? { ruc: order.ruc.trim().slice(0, 32) } : {}),
+    ...(order.customerEmail ? { customerEmail: order.customerEmail.trim().toLowerCase().slice(0, 254) } : {}),
+    ...(order.shippingAddress ? { shippingAddress: order.shippingAddress.trim().slice(0, 300) } : {}),
+    totalCents: Math.max(0, Math.round(order.totalCents)),
+    ...(typeof order.discountCents === 'number'
+      ? { discountCents: Math.max(0, Math.round(order.discountCents)) }
+      : {}),
+    ...(typeof order.cashReceivedCents === 'number'
+      ? { cashReceivedCents: Math.max(0, Math.round(order.cashReceivedCents)) }
+      : {}),
+    ...(typeof order.changeCents === 'number'
+      ? { changeCents: Math.max(0, Math.round(order.changeCents)) }
+      : {}),
+    currency: order.currency,
+    status: order.status,
+    paymentStatus: order.paymentStatus,
+    paymentMethod: order.paymentMethod,
+    ...(order.ticketNumber ? { ticketNumber: order.ticketNumber.trim().slice(0, 32) } : {}),
+    itemsSummary:
+      compactItems.map((i) => `${i.quantity}× ${i.name}`).join(', ').slice(0, 240) ||
+      'Pedido del catálogo',
+    items: compactItems,
+    ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+    ...(order.managerCompany ? { managerCompany: order.managerCompany.trim().slice(0, 120) } : {}),
+    ...(order.managerWhatsapp ? { managerWhatsapp: order.managerWhatsapp.trim().slice(0, 24) } : {}),
+    trackingToken: `tok_${sanitizeId(order.id)}`,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt || order.createdAt,
+  };
+}
+
+function buildOrderTrackingFirestoreFields(
+  order: Order,
+  trackHash: string,
+  includeCreatedAt: boolean
+): Record<string, unknown> {
+  const docId = sanitizeId(order.id);
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  const rawOrderCode = order.orderCode.trim().slice(0, 32);
+  const safeOrderCode = rawOrderCode.length >= 3 ? rawOrderCode : `PED-${docId}`.slice(0, 32);
+  const timeline =
+    Array.isArray(order.timeline) && order.timeline.length > 0
+      ? order.timeline.slice(-20).map((t) => ({
+          status: t.status,
+          label: String(t.label || ORDER_STATUS_META[t.status]?.label || t.status).slice(0, 120),
+          timestamp: String(t.timestamp || order.updatedAt || new Date().toISOString()),
+          ...(t.note ? { note: String(t.note).slice(0, 240) } : {}),
+        }))
+      : [
+          {
+            status: order.status,
+            label: ORDER_STATUS_META[order.status]?.label || order.status,
+            timestamp: order.updatedAt || order.createdAt || new Date().toISOString(),
+            note: 'Actualizado',
+          },
+        ];
+
+  const payload: Record<string, unknown> = {
+    id: trackHash,
+    orderId: docId,
+    orderCode: safeOrderCode,
+    ...(cleanCode ? { clientCode: cleanCode } : {}),
+    customerName: ensureMinLen(order.customerName, 2, 120, 'Cliente'),
+    totalCents: Math.max(0, Math.min(1000000000, Math.round(order.totalCents))),
+    ...(typeof order.discountCents === 'number'
+      ? { discountCents: Math.max(0, Math.min(1000000000, Math.round(order.discountCents))) }
+      : {}),
+    ...(typeof order.cashReceivedCents === 'number'
+      ? { cashReceivedCents: Math.max(0, Math.min(1000000000, Math.round(order.cashReceivedCents))) }
+      : {}),
+    ...(typeof order.changeCents === 'number'
+      ? { changeCents: Math.max(0, Math.min(1000000000, Math.round(order.changeCents))) }
+      : {}),
+    currency: order.currency,
+    status: order.status,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    ...(order.ticketNumber ? { ticketNumber: order.ticketNumber.trim().slice(0, 32) } : {}),
+    items: compactSummaryItemsForDoc(order.items),
+    ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+    ...(order.managerCompany ? { managerCompany: order.managerCompany.trim().slice(0, 120) } : {}),
+    ...(order.managerWhatsapp ? { managerWhatsapp: order.managerWhatsapp.trim().slice(0, 24) } : {}),
+    timeline,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (includeCreatedAt) {
+    payload.createdAt = serverTimestamp();
+  }
+  return payload;
+}
+
+export async function computeClientCodeOrdersHash(clientCode: string): Promise<string> {
+  const clean = clientCode.trim().toUpperCase().replace(/\s+/g, '');
+  const bytes = new TextEncoder().encode(`vidalibre-client-orders-v1:${clean}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computeOrderTrackingHash(
+  orderId: string,
+  trackingToken: string
+): Promise<string> {
+  const cleanId = sanitizeId(orderId);
+  const cleanToken = trackingToken.trim();
+  const bytes = new TextEncoder().encode(`vidalibre-order-track-v1:${cleanId}:${cleanToken}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function syncOrderToCustomerTrackingDocs(order: Order): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const docId = sanitizeId(order.id);
+  const trackHash = await computeOrderTrackingHash(docId, `tok_${docId}`);
+  const trackRef = doc(db, 'orderTracking', trackHash);
+
+  try {
+    const existingTrack = await getDoc(trackRef).catch(() => null);
+    if (existingTrack && existingTrack.exists()) {
+      const exData = existingTrack.data();
+      const fields = buildOrderTrackingFirestoreFields(order, trackHash, false);
+      delete fields.id;
+      delete fields.orderId;
+      delete fields.orderCode;
+      delete fields.currency;
+      if (exData.managerId && fields.managerId !== exData.managerId) {
+        fields.managerId = exData.managerId;
+      }
+      await updateDoc(trackRef, fields);
+    } else {
+      await setDoc(trackRef, buildOrderTrackingFirestoreFields(order, trackHash, true));
+    }
+  } catch {
+    // Non-fatal if tracking snapshot sync fails
+  }
+
+  const cleanCode = normalizeClientCodeClean(order.clientCode);
+  if (cleanCode) {
+    try {
+      const codeHash = await computeClientCodeOrdersHash(cleanCode);
+      const codeOrdersRef = doc(db, 'clientCodeOrders', codeHash);
+      const existingSnap = await getDoc(codeOrdersRef).catch(() => null);
+      const prevList =
+        existingSnap && existingSnap.exists() && Array.isArray(existingSnap.data().orders)
+          ? (existingSnap.data().orders as ClientPortalOrderSummary[])
+          : [];
+      const summary = toPortalOrderSummaryFromOrder(order);
+      const nextList = [summary, ...prevList.filter((o) => o && o.id !== docId)]
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        .slice(0, 50);
+
+      if (existingSnap && existingSnap.exists()) {
+        const exData = existingSnap.data();
+        await updateDoc(codeOrdersRef, {
+          ...(!exData.managerId && order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+          orders: nextList,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(codeOrdersRef, {
+          id: codeHash,
+          clientCode: cleanCode,
+          ...(order.managerId ? { managerId: sanitizeId(order.managerId) } : {}),
+          orders: nextList,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal if clientCodeOrders sync fails
+    }
+  }
+}
+
+export async function lookupClientCodeOrdersFromFirestore(
+  clientCode: string
+): Promise<ClientPortalOrderSummary[]> {
+  const cleanCode = normalizeClientCodeClean(clientCode);
+  if (!cleanCode) return [];
+  try {
+    const codeHash = await computeClientCodeOrdersHash(cleanCode);
+    const snap = await getDocFromServer(doc(db, 'clientCodeOrders', codeHash)).catch(() =>
+      getDoc(doc(db, 'clientCodeOrders', codeHash))
+    );
+    if (!snap.exists()) return [];
+    const data = snap.data();
+    return Array.isArray(data.orders) ? (data.orders as ClientPortalOrderSummary[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function lookupOrderTrackingFromFirestore(
+  orderId: string,
+  trackingToken: string
+): Promise<Order | null> {
+  const cleanId = sanitizeId(orderId);
+  const cleanToken = trackingToken.trim() || `tok_${cleanId}`;
+  if (!cleanId) return null;
+  try {
+    const trackHash = await computeOrderTrackingHash(cleanId, cleanToken);
+    const snap = await getDocFromServer(doc(db, 'orderTracking', trackHash)).catch(() =>
+      getDoc(doc(db, 'orderTracking', trackHash))
+    );
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const createdAt = timestampToIso(d.createdAt);
+    const updatedAt = timestampToIso(d.updatedAt || d.createdAt);
+    return {
+      id: String(d.orderId || cleanId),
+      orderCode: String(d.orderCode || cleanId),
+      clientCode: typeof d.clientCode === 'string' ? d.clientCode : undefined,
+      customerName: String(d.customerName || 'Cliente'),
+      customerPhone: '',
+      shippingAddress: 'A coordinar por WhatsApp',
+      items: Array.isArray(d.items) ? (d.items as OrderItem[]) : [],
+      totalCents: Number(d.totalCents || 0),
+      discountCents: typeof d.discountCents === 'number' ? d.discountCents : undefined,
+      cashReceivedCents: typeof d.cashReceivedCents === 'number' ? d.cashReceivedCents : undefined,
+      changeCents: typeof d.changeCents === 'number' ? d.changeCents : undefined,
+      currency: (d.currency as CurrencyCode) || 'USD',
+      status: (d.status as Order['status']) || 'pending_payment',
+      paymentMethod: (d.paymentMethod as Order['paymentMethod']) || 'whatsapp_transfer',
+      paymentStatus: (d.paymentStatus as Order['paymentStatus']) || 'unpaid',
+      ticketNumber: typeof d.ticketNumber === 'string' ? d.ticketNumber : undefined,
+      managerId: typeof d.managerId === 'string' ? d.managerId : undefined,
+      managerCompany: typeof d.managerCompany === 'string' ? d.managerCompany : undefined,
+      managerWhatsapp: typeof d.managerWhatsapp === 'string' ? d.managerWhatsapp : undefined,
+      whatsappDispatched: false,
+      timeline: Array.isArray(d.timeline)
+        ? (d.timeline as Order['timeline'])
+        : [
+            {
+              status: (d.status as Order['status']) || 'pending_payment',
+              label:
+                ORDER_STATUS_META[(d.status as Order['status']) || 'pending_payment']?.label ||
+                String(d.status || 'Pendiente'),
+              timestamp: updatedAt,
+            },
+          ],
+      createdAt,
+      updatedAt,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -1258,12 +1624,14 @@ export async function updateOrderStatusInFirestore(
         auth.currentUser?.uid || 'admin'
       );
     }
-    return {
+    const updatedOrder: Order = {
       ...order,
       status: nextStatus,
       paymentStatus: nextPaymentStatus,
       updatedAt: new Date().toISOString(),
     };
+    await syncOrderToCustomerTrackingDocs(updatedOrder).catch(() => {});
+    return updatedOrder;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${docId}`);
   }
@@ -1277,10 +1645,16 @@ export async function checkoutOrderInCajaFirestore(
   const docId = sanitizeId(order.id);
   const docRef = doc(db, 'orders', docId);
   const baseFields = buildOrderFirestoreFields(order);
+  const nextStatus =
+    order.status === 'delivered' || order.status === 'shipped' ? order.status : 'paid';
   try {
     const snap = await getDoc(docRef);
     if (snap.exists()) {
       const existingData = snap.data();
+      const resolvedStatus =
+        existingData.status === 'delivered' || existingData.status === 'shipped'
+          ? existingData.status
+          : 'paid';
       await updateDoc(docRef, {
         customerName: baseFields.customerName,
         customerPhone: baseFields.customerPhone,
@@ -1292,7 +1666,7 @@ export async function checkoutOrderInCajaFirestore(
         totalCents: baseFields.totalCents,
         paymentMethod: baseFields.paymentMethod,
         paymentStatus: 'paid',
-        status: existingData.status === 'delivered' || existingData.status === 'shipped' ? existingData.status : 'paid',
+        status: resolvedStatus,
         ...(baseFields.ticketNumber ? { ticketNumber: baseFields.ticketNumber } : {}),
         ...(typeof baseFields.discountCents === 'number' ? { discountCents: baseFields.discountCents } : {}),
         ...(typeof baseFields.cashReceivedCents === 'number'
@@ -1305,18 +1679,20 @@ export async function checkoutOrderInCajaFirestore(
       await syncOrderToFirestore(
         {
           ...order,
-          status: order.status === 'delivered' || order.status === 'shipped' ? order.status : 'paid',
+          status: nextStatus,
           paymentStatus: 'paid',
         },
         auth.currentUser?.uid || fallbackOwnerUid || 'admin'
       );
     }
-    return {
+    const updatedOrder: Order = {
       ...order,
-      status: order.status === 'delivered' || order.status === 'shipped' ? order.status : 'paid',
+      status: nextStatus,
       paymentStatus: 'paid',
       updatedAt: new Date().toISOString(),
     };
+    await syncOrderToCustomerTrackingDocs(updatedOrder).catch(() => {});
+    return updatedOrder;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${docId}`);
   }
@@ -2175,29 +2551,85 @@ export async function syncClientPortalSnapshotsForClients(params: {
   }
 }
 
+function pickPreferredPortalSummary(
+  existing: ClientPortalOrderSummary | undefined,
+  incoming: ClientPortalOrderSummary
+): ClientPortalOrderSummary {
+  if (!existing) return incoming;
+  const rank = (o: ClientPortalOrderSummary) =>
+    (o.paymentStatus === 'paid' ? 100 : 0) +
+    (o.status !== 'pending_payment' ? 40 : 0) +
+    (o.status === 'delivered' ? 20 : 0) +
+    (o.ticketNumber ? 15 : 0);
+  const exRank = rank(existing);
+  const inRank = rank(incoming);
+  const exTs = Date.parse(existing.updatedAt || existing.createdAt || '') || 0;
+  const inTs = Date.parse(incoming.updatedAt || incoming.createdAt || '') || 0;
+  const preferIncoming = inRank > exRank || (inRank === exRank && inTs >= exTs);
+  const primary = preferIncoming ? incoming : existing;
+  const secondary = preferIncoming ? existing : incoming;
+  return {
+    ...secondary,
+    ...primary,
+    items:
+      Array.isArray(primary.items) && primary.items.length > 0
+        ? primary.items
+        : secondary.items,
+    itemsSummary: primary.itemsSummary || secondary.itemsSummary || 'Pedido del catálogo',
+    ticketNumber: primary.ticketNumber || secondary.ticketNumber,
+    discountCents:
+      typeof primary.discountCents === 'number' ? primary.discountCents : secondary.discountCents,
+    cashReceivedCents:
+      typeof primary.cashReceivedCents === 'number'
+        ? primary.cashReceivedCents
+        : secondary.cashReceivedCents,
+    changeCents:
+      typeof primary.changeCents === 'number' ? primary.changeCents : secondary.changeCents,
+    trackingToken: primary.trackingToken || secondary.trackingToken || `tok_${primary.id}`,
+    managerId: primary.managerId || secondary.managerId,
+    managerCompany: primary.managerCompany || secondary.managerCompany,
+    managerWhatsapp: primary.managerWhatsapp || secondary.managerWhatsapp,
+  };
+}
+
 export async function loadClientPortalOrdersFromFirestore(params: {
   credHash?: string;
+  clientCode?: string;
   email?: string;
   userUid?: string;
   products: Product[];
   fallbackCurrency: CurrencyCode;
 }): Promise<ClientPortalOrderSummary[]> {
   const results = new Map<string, ClientPortalOrderSummary>();
+  const upsert = (item: ClientPortalOrderSummary) => {
+    if (!item?.id) return;
+    results.set(item.id, pickPreferredPortalSummary(results.get(item.id), item));
+  };
 
   if (params.credHash && /^[a-f0-9]{64}$/.test(params.credHash)) {
     try {
-      const snap = await getDoc(doc(db, 'clientPortalSnapshots', params.credHash));
+      const snap = await getDocFromServer(doc(db, 'clientPortalSnapshots', params.credHash)).catch(() =>
+        getDoc(doc(db, 'clientPortalSnapshots', params.credHash!))
+      );
       if (snap.exists()) {
         const d = snap.data();
         const list = Array.isArray(d.orders) ? (d.orders as ClientPortalOrderSummary[]) : [];
         for (const item of list) {
-          if (item && item.id) {
-            results.set(item.id, item);
-          }
+          upsert(item);
         }
       }
     } catch {
       // Non-fatal
+    }
+  }
+
+  const cleanCode = normalizeClientCodeClean(params.clientCode);
+  if (cleanCode) {
+    const codeOrders = await lookupClientCodeOrdersFromFirestore(cleanCode).catch(
+      () => [] as ClientPortalOrderSummary[]
+    );
+    for (const item of codeOrders) {
+      upsert(item);
     }
   }
 
@@ -2214,22 +2646,7 @@ export async function loadClientPortalOrdersFromFirestore(params: {
         const snap = await getDocs(q);
         for (const docSnap of snap.docs) {
           const o = mapFirestoreOrderDoc(docSnap, productLookup, params.fallbackCurrency);
-          results.set(o.id, {
-            id: o.id,
-            orderCode: o.orderCode,
-            clientCode: o.clientCode,
-            customerName: o.customerName,
-            totalCents: o.totalCents,
-            currency: o.currency,
-            status: o.status,
-            paymentStatus: o.paymentStatus,
-            paymentMethod: o.paymentMethod,
-            itemsSummary:
-              o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
-            managerId: o.managerId,
-            createdAt: o.createdAt,
-            updatedAt: o.updatedAt,
-          });
+          upsert(toPortalOrderSummaryFromOrder(o));
         }
       } catch {
         // Non-fatal
@@ -2242,22 +2659,7 @@ export async function loadClientPortalOrdersFromFirestore(params: {
         const snap = await getDocs(q);
         for (const docSnap of snap.docs) {
           const o = mapFirestoreOrderDoc(docSnap, productLookup, params.fallbackCurrency);
-          results.set(o.id, {
-            id: o.id,
-            orderCode: o.orderCode,
-            clientCode: o.clientCode,
-            customerName: o.customerName,
-            totalCents: o.totalCents,
-            currency: o.currency,
-            status: o.status,
-            paymentStatus: o.paymentStatus,
-            paymentMethod: o.paymentMethod,
-            itemsSummary:
-              o.items.map((i) => `${i.quantity}× ${i.name}`).join(', ') || 'Pedido del catálogo',
-            managerId: o.managerId,
-            createdAt: o.createdAt,
-            updatedAt: o.updatedAt,
-          });
+          upsert(toPortalOrderSummaryFromOrder(o));
         }
       } catch {
         // Non-fatal

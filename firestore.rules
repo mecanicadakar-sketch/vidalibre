@@ -96,6 +96,21 @@ service cloud.firestore {
         );
     }
 
+    function hasValidPinStaffPermit(permitId, managerId, targetId, action) {
+      return isValidId(permitId)
+        && isValidId(managerId)
+        && isValidId(targetId)
+        && exists(/databases/$(database)/documents/pinWritePermits/$(permitId))
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerId == managerId
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.targetId == targetId
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.action == action
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.expiresAt > request.time
+        && isActivePinStaffFor(
+          get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerCredHash,
+          managerId
+        );
+    }
+
     function isValidCurrency(currency) {
       return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
     }
@@ -446,6 +461,43 @@ service cloud.firestore {
         && data.intentos is int && data.intentos >= 0 && data.intentos <= 3
         && (!('bloqueadoHasta' in data) || data.bloqueadoHasta == null || data.bloqueadoHasta is timestamp)
         && (!('ultimoFallo' in data) || data.ultimoFallo is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClientCodeOrders(data) {
+      return data.keys().hasAll(['id', 'clientCode', 'orders', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientCode', 'managerId', 'orders', 'updatedAt'])
+        && isValidHex64(data.id)
+        && data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && data.orders is list && data.orders.size() <= 50
+        && (data.orders.size() == 0 || data.orders[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrderTracking(data) {
+      return data.keys().hasAll(['id', 'orderId', 'orderCode', 'customerName', 'totalCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'items', 'timeline', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'orderId', 'orderCode', 'clientCode', 'customerName', 'totalCents', 'discountCents', 'cashReceivedCents', 'changeCents', 'currency', 'status', 'paymentMethod', 'paymentStatus', 'ticketNumber', 'items', 'managerId', 'managerCompany', 'managerWhatsapp', 'timeline', 'createdAt', 'updatedAt'])
+        && isValidHex64(data.id)
+        && isValidId(data.orderId)
+        && data.orderCode is string && data.orderCode.size() >= 3 && data.orderCode.size() <= 32
+        && (!('clientCode' in data) || (data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')))
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
+        && data.totalCents is int && data.totalCents >= 0 && data.totalCents <= 1000000000
+        && (!('discountCents' in data) || (data.discountCents is int && data.discountCents >= 0 && data.discountCents <= 1000000000))
+        && (!('cashReceivedCents' in data) || (data.cashReceivedCents is int && data.cashReceivedCents >= 0 && data.cashReceivedCents <= 1000000000))
+        && (!('changeCents' in data) || (data.changeCents is int && data.changeCents >= 0 && data.changeCents <= 1000000000))
+        && isValidCurrency(data.currency)
+        && data.status in ['pending_payment', 'paid', 'preparing', 'shipped', 'delivered', 'cancelled']
+        && data.paymentMethod in ['stripe_card', 'whatsapp_transfer', 'cash_on_delivery']
+        && data.paymentStatus in ['unpaid', 'paid', 'refunded']
+        && (!('ticketNumber' in data) || (data.ticketNumber is string && data.ticketNumber.size() <= 32))
+        && data.items is list && data.items.size() <= 30 && (data.items.size() == 0 || data.items[0] is map)
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerCompany' in data) || (data.managerCompany is string && data.managerCompany.size() <= 120))
+        && (!('managerWhatsapp' in data) || (data.managerWhatsapp is string && data.managerWhatsapp.size() <= 24))
+        && data.timeline is list && data.timeline.size() <= 20 && (data.timeline.size() == 0 || data.timeline[0] is map)
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -832,7 +884,7 @@ service cloud.firestore {
             'managerId' in incoming()
             && (
               isManagerOf(incoming().managerId)
-              || hasValidPinPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
+              || hasValidPinStaffPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
             )
           )
         );
@@ -840,12 +892,13 @@ service cloud.firestore {
         && isValidClientPortalSnapshot(incoming())
         && incoming().id == existing().id
         && incoming().updatedAt == request.time
+        && (!('managerId' in existing()) || incoming().managerId == existing().managerId)
         && (
           isAdmin() || (
             'managerId' in incoming()
             && (
               isManagerOf(incoming().managerId)
-              || hasValidPinPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
+              || hasValidPinStaffPermit('w_s_' + credHash, incoming().managerId, credHash, 'write')
             )
           )
         )
@@ -862,7 +915,7 @@ service cloud.firestore {
       );
     }
 
-    // 6f3. Permisos efímeros para operaciones de Gerente autenticado por PIN
+    // 6f3. Permisos efímeros para operaciones de Gerente o Personal autenticado por PIN
     match /pinWritePermits/{permitId} {
       allow get, list: if false;
       allow create: if isValidId(permitId)
@@ -874,6 +927,11 @@ service cloud.firestore {
         && (
           isAdmin()
           || isActivePinManagerFor(incoming().managerCredHash, incoming().managerId)
+          || (
+            permitId.matches('^(w_o_|w_co_|w_ot_|w_s_).*$')
+            && incoming().action == 'write'
+            && isActivePinStaffFor(incoming().managerCredHash, incoming().managerId)
+          )
         );
       allow update: if isValidId(permitId)
         && isValidPinWritePermit(incoming())
@@ -886,6 +944,11 @@ service cloud.firestore {
         && (
           isAdmin()
           || isActivePinManagerFor(existing().managerCredHash, existing().managerId)
+          || (
+            permitId.matches('^(w_o_|w_co_|w_ot_|w_s_).*$')
+            && incoming().action == 'write'
+            && isActivePinStaffFor(existing().managerCredHash, existing().managerId)
+          )
         )
         && incoming().diff(existing()).affectedKeys().hasOnly(['targetId', 'action', 'expiresAt', 'updatedAt']);
       allow delete: if isValidId(permitId) && (
@@ -1096,7 +1159,6 @@ service cloud.firestore {
           )
         );
       allow update: if isValidId(orderId)
-        && isVerifiedEmail()
         && isValidOrder(incoming())
         && incoming().id == existing().id
         && incoming().ownerUid == existing().ownerUid
@@ -1107,18 +1169,25 @@ service cloud.firestore {
           || (
             existing().status != 'cancelled'
             && (
-              ('managerUid' in existing() && existing().managerUid == request.auth.uid)
+              (isVerifiedEmail() && 'managerUid' in existing() && existing().managerUid == request.auth.uid)
               || (
-                'managerId' in existing()
+                isVerifiedEmail()
+                && 'managerId' in existing()
                 && existing().managerId is string
                 && exists(/databases/$(database)/documents/managers/$(existing().managerId))
                 && get(/databases/$(database)/documents/managers/$(existing().managerId)).data.ownerEmail.lower() == request.auth.token.email.lower()
+              )
+              || (
+                'managerId' in existing()
+                && existing().managerId is string
+                && hasValidPinStaffPermit('w_o_' + orderId, existing().managerId, orderId, 'write')
               )
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'paymentMethod', 'paymentStatus', 'status', 'ticketNumber', 'discountCents', 'cashReceivedCents', 'changeCents', 'updatedAt'])
           )
           || (
-            existing().ownerUid == request.auth.uid
+            isVerifiedEmail()
+            && existing().ownerUid == request.auth.uid
             && existing().status == 'pending_payment'
             && incoming().status == 'cancelled'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
@@ -1219,6 +1288,132 @@ service cloud.firestore {
           )
         )
       );
+    }
+
+    // 8d. Hash-keyed Client Code Order Feed (for cross-device Panel Cliente updates)
+    match /clientCodeOrders/{codeHash} {
+      allow get: if isValidHex64(codeHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(codeHash)
+        && isValidClientCodeOrders(incoming())
+        && incoming().id == codeHash
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinStaffPermit('w_co_' + codeHash, incoming().managerId, codeHash, 'write')
+            )
+          )
+          || (
+            incoming().orders.size() == 1
+            && incoming().orders[0] is map
+            && 'id' in incoming().orders[0]
+            && isValidId(incoming().orders[0].id)
+            && !exists(/databases/$(database)/documents/orders/$(incoming().orders[0].id))
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id)).data.status == 'pending_payment'
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id)).data.paymentStatus == 'unpaid'
+          )
+        );
+      allow update: if isValidHex64(codeHash)
+        && isValidClientCodeOrders(incoming())
+        && incoming().id == existing().id
+        && incoming().clientCode == existing().clientCode
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'orders', 'updatedAt'])
+        && (
+          isAdmin()
+          || (
+            'managerId' in existing()
+            && existing().managerId is string
+            && (!('managerId' in incoming()) || incoming().managerId == existing().managerId)
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinStaffPermit('w_co_' + codeHash, existing().managerId, codeHash, 'write')
+            )
+          )
+          || (
+            !('managerId' in existing())
+            && 'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinStaffPermit('w_co_' + codeHash, incoming().managerId, codeHash, 'write')
+            )
+          )
+          || (
+            incoming().orders.size() >= existing().orders.size()
+            && incoming().orders.size() <= 50
+            && incoming().orders.size() >= 1
+            && incoming().orders[0] is map
+            && 'id' in incoming().orders[0]
+            && isValidId(incoming().orders[0].id)
+            && !exists(/databases/$(database)/documents/orders/$(incoming().orders[0].id))
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id)).data.status == 'pending_payment'
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orders[0].id)).data.paymentStatus == 'unpaid'
+          )
+        );
+      allow delete: if isValidHex64(codeHash) && isAdmin();
+    }
+
+    // 8e. Hash-keyed Order Tracking Snapshot (for live Mi Pedido / tracking token view)
+    match /orderTracking/{trackHash} {
+      allow get: if isValidHex64(trackHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(trackHash)
+        && isValidOrderTracking(incoming())
+        && incoming().id == trackHash
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinStaffPermit('w_ot_' + trackHash, incoming().managerId, trackHash, 'write')
+            )
+          )
+          || (
+            incoming().status == 'pending_payment'
+            && incoming().paymentStatus == 'unpaid'
+            && !exists(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.status == 'pending_payment'
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.paymentStatus == 'unpaid'
+          )
+        );
+      allow update: if isValidHex64(trackHash)
+        && isValidOrderTracking(incoming())
+        && incoming().id == existing().id
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clientCode', 'customerName', 'totalCents', 'discountCents', 'cashReceivedCents', 'changeCents', 'status', 'paymentMethod', 'paymentStatus', 'ticketNumber', 'items', 'managerId', 'managerCompany', 'managerWhatsapp', 'timeline', 'updatedAt'])
+        && (
+          isAdmin()
+          || (
+            'managerId' in existing()
+            && existing().managerId is string
+            && (!('managerId' in incoming()) || incoming().managerId == existing().managerId)
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinStaffPermit('w_ot_' + trackHash, existing().managerId, trackHash, 'write')
+            )
+          )
+          || (
+            !('managerId' in existing())
+            && 'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinStaffPermit('w_ot_' + trackHash, incoming().managerId, trackHash, 'write')
+            )
+          )
+        );
+      allow delete: if isValidHex64(trackHash) && isAdmin();
     }
 
     // 9. Notifications Collection

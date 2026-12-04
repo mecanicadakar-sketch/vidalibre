@@ -2178,6 +2178,12 @@ export function AdminDashboardView({
           },
           body: JSON.stringify({
             id: order.id,
+            orderCode: order.orderCode,
+            clientCode: order.clientCode,
+            customerName: order.customerName,
+            customerPhone: order.customerPhone,
+            totalCents: order.totalCents,
+            currency: order.currency,
             status: nextStatus,
             note: statusNote || undefined,
           }),
@@ -2436,6 +2442,9 @@ export function AdminDashboardView({
           body: JSON.stringify({
             id: order.id,
             action: 'pos-checkout',
+            orderCode: order.orderCode,
+            clientCode: order.clientCode,
+            currency: order.currency,
             customerName,
             customerPhone,
             ruc,
