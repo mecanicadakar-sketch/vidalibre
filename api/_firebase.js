@@ -607,6 +607,14 @@ export function computePinAccessId(role, username, pin) {
     .digest('hex');
 }
 
+export function computeClientCodeProfileHash(clientCode) {
+  const clean = String(clientCode || '').trim().toUpperCase();
+  return crypto
+    .createHash('sha256')
+    .update(`vidalibre-client-profile-v1:${clean}`)
+    .digest('hex');
+}
+
 export function signSessionToken(payloadObj) {
   const now = Date.now();
   const payload = Buffer.from(

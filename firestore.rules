@@ -267,6 +267,26 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidClientCodeProfile(data) {
+      return data.keys().hasAll(['id', 'clientCode', 'customerName', 'customerPhone', 'ruc', 'ownerUid', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'clientCode', 'customerName', 'customerPhone', 'ruc', 'shippingAddress', 'customerEmail', 'locationUrl', 'locationLat', 'locationLng', 'ownerUid', 'managerId', 'managerUid', 'managerOwnerEmail', 'updatedAt'])
+        && isValidHex64(data.id)
+        && data.clientCode is string && data.clientCode.size() >= 7 && data.clientCode.size() <= 20 && data.clientCode.matches('^CLI-[A-Z0-9]{4,12}$')
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() <= 24 && (data.customerPhone == '' || (data.customerPhone.size() >= 7 && data.customerPhone.matches('^[0-9+\\-\\s()]+$')))
+        && data.ruc is string && data.ruc.size() <= 32 && (data.ruc == '' || data.ruc.size() >= 4)
+        && isValidId(data.ownerUid)
+        && (!('shippingAddress' in data) || (data.shippingAddress is string && data.shippingAddress.size() <= 300))
+        && (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 254))
+        && (!('locationUrl' in data) || (data.locationUrl is string && data.locationUrl.size() <= 500 && data.locationUrl.matches('^https?://[^\\s]+$')))
+        && (!('locationLat' in data) || (data.locationLat is number && data.locationLat >= -90 && data.locationLat <= 90))
+        && (!('locationLng' in data) || (data.locationLng is number && data.locationLng >= -180 && data.locationLng <= 180))
+        && (!('managerId' in data) || isValidId(data.managerId))
+        && (!('managerUid' in data) || isValidId(data.managerUid))
+        && (!('managerOwnerEmail' in data) || (data.managerOwnerEmail is string && data.managerOwnerEmail.size() <= 254))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidNotification(data) {
       return data.keys().hasAll(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
         && data.keys().hasOnly(['id', 'recipientUid', 'orderId', 'title', 'body', 'read', 'createdAt'])
@@ -1135,6 +1155,70 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(clientCode) && isAdmin();
+    }
+
+    // 8c. Hash-keyed Client Code Profiles for cross-device checkout autofill
+    match /clientCodeProfiles/{codeHash} {
+      allow get: if isValidHex64(codeHash);
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidHex64(codeHash)
+        && isValidClientCodeProfile(incoming())
+        && incoming().id == codeHash
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            'managerId' in incoming()
+            && (
+              isManagerOf(incoming().managerId)
+              || hasValidPinPermit('w_cp_' + codeHash, incoming().managerId, codeHash, 'write')
+            )
+          )
+          || (
+            !('managerId' in incoming())
+            && (
+              (isVerifiedEmail() && incoming().ownerUid == request.auth.uid)
+              || incoming().ownerUid == 'public_whatsapp'
+            )
+          )
+        );
+      allow update: if isValidHex64(codeHash)
+        && isValidClientCodeProfile(incoming())
+        && incoming().id == existing().id
+        && incoming().clientCode == existing().clientCode
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            'managerId' in existing()
+            && existing().managerId is string
+            && incoming().managerId == existing().managerId
+            && (
+              isManagerOf(existing().managerId)
+              || hasValidPinPermit('w_cp_' + codeHash, existing().managerId, codeHash, 'write')
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'customerEmail', 'locationUrl', 'locationLat', 'locationLng', 'managerUid', 'managerOwnerEmail', 'updatedAt'])
+          )
+          || (
+            (
+              existing().ownerUid == 'public_whatsapp'
+              || (isVerifiedEmail() && existing().ownerUid == request.auth.uid)
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'customerEmail', 'locationUrl', 'locationLat', 'locationLng', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidHex64(codeHash) && (
+        isAdmin()
+        || (
+          'managerId' in existing()
+          && existing().managerId is string
+          && (
+            isManagerOf(existing().managerId)
+            || hasValidPinPermit('del_cp_' + codeHash, existing().managerId, codeHash, 'delete')
+          )
+        )
+      );
     }
 
     // 9. Notifications Collection

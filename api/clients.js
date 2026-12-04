@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  computeClientCodeProfileHash,
   computePinAccessId,
   firestoreRestCommit,
   firestoreRestGetDoc,
@@ -11,6 +12,96 @@ import {
   verifyAnySessionCaller,
 } from './_firebase.js';
 import { unwrapPrivateKeyForCredHash, wrapPrivateKeyForCredHash } from './orders.js';
+
+const CLIENT_CODE_REGEX = /^CLI-[A-Z0-9]{4,12}$/;
+const CLIENT_CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function normalizeClientCodeInput(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function isValidClientCodeFormat(code) {
+  return CLIENT_CODE_REGEX.test(code);
+}
+
+function generateClientCodeCandidate() {
+  let suffix = '';
+  for (let i = 0; i < 6; i += 1) {
+    suffix += CLIENT_CODE_CHARS[crypto.randomInt(0, CLIENT_CODE_CHARS.length)];
+  }
+  return `CLI-${suffix}`;
+}
+
+function sanitizeOptionalPhone(raw) {
+  const clean = String(raw || '').trim().slice(0, 24);
+  if (!clean) return '';
+  if (clean.length < 7 || !/^[0-9+\-\s()]+$/.test(clean)) return '';
+  return clean;
+}
+
+function sanitizeOptionalRuc(raw) {
+  const clean = String(raw || '').trim().slice(0, 32);
+  return clean.length >= 4 ? clean : '';
+}
+
+function normalizeLocationUrl(raw) {
+  const clean = String(raw || '').trim().slice(0, 500);
+  return /^https?:\/\/[^\s]+$/i.test(clean) ? clean : undefined;
+}
+
+function formatCustomerProfileResponse(raw, fallbackCode) {
+  const code = normalizeClientCodeInput(raw?.clientCode || fallbackCode || '');
+  return {
+    clientCode: code,
+    customerName: String(raw?.customerName || raw?.nombre || 'Cliente').trim(),
+    customerPhone: String(raw?.customerPhone || raw?.whatsappNumber || '').trim(),
+    ruc: String(raw?.ruc || '').trim(),
+    shippingAddress: raw?.shippingAddress ? String(raw.shippingAddress).trim() : undefined,
+    customerEmail: raw?.customerEmail || raw?.email ? String(raw.customerEmail || raw.email).trim() : undefined,
+    locationUrl: raw?.locationUrl ? String(raw.locationUrl).trim() : undefined,
+    locationLat: typeof raw?.locationLat === 'number' && Number.isFinite(raw.locationLat) ? raw.locationLat : undefined,
+    locationLng: typeof raw?.locationLng === 'number' && Number.isFinite(raw.locationLng) ? raw.locationLng : undefined,
+    createdAt: toIsoString(raw?.createdAt || raw?.updatedAt),
+    updatedAt: toIsoString(raw?.updatedAt || raw?.createdAt),
+  };
+}
+
+function buildClientCodeProfileData(params) {
+  const clientCode = normalizeClientCodeInput(params.clientCode);
+  const codeHash = computeClientCodeProfileHash(clientCode);
+  const nombre = String(params.customerName || '').trim().slice(0, 120);
+  const cleanName = nombre.length >= 2 ? nombre : 'Cliente';
+  const cleanPhone = sanitizeOptionalPhone(params.customerPhone);
+  const cleanRuc = sanitizeOptionalRuc(params.ruc);
+  const cleanAddress = params.shippingAddress ? String(params.shippingAddress).trim().slice(0, 300) : '';
+  const cleanEmail = params.customerEmail ? String(params.customerEmail).trim().slice(0, 254) : '';
+  const cleanLocationUrl = normalizeLocationUrl(params.locationUrl);
+  const lat =
+    typeof params.locationLat === 'number' && Number.isFinite(params.locationLat) && params.locationLat >= -90 && params.locationLat <= 90
+      ? Number(params.locationLat.toFixed(6))
+      : undefined;
+  const lng =
+    typeof params.locationLng === 'number' && Number.isFinite(params.locationLng) && params.locationLng >= -180 && params.locationLng <= 180
+      ? Number(params.locationLng.toFixed(6))
+      : undefined;
+
+  return {
+    id: codeHash,
+    clientCode,
+    customerName: cleanName,
+    customerPhone: cleanPhone,
+    ruc: cleanRuc,
+    ...(cleanAddress ? { shippingAddress: cleanAddress } : {}),
+    ...(cleanEmail ? { customerEmail: cleanEmail } : {}),
+    ...(cleanLocationUrl ? { locationUrl: cleanLocationUrl } : {}),
+    ...(lat !== undefined ? { locationLat: lat } : {}),
+    ...(lng !== undefined ? { locationLng: lng } : {}),
+    ownerUid: params.ownerUid || 'public_whatsapp',
+    ...(params.managerId ? { managerId: String(params.managerId).replace(/[^a-zA-Z0-9_-]/g, '_') } : {}),
+    ...(params.managerUid ? { managerUid: String(params.managerUid).replace(/[^a-zA-Z0-9_-]/g, '_') } : {}),
+    ...(params.managerOwnerEmail ? { managerOwnerEmail: String(params.managerOwnerEmail).trim().toLowerCase().slice(0, 254) } : {}),
+  };
+}
 
 function normalizeDigits(raw) {
   return String(raw || '').replace(/[^\d]/g, '');
@@ -77,14 +168,299 @@ function buildPinPermitWrite(permitId, managerCredHash, managerId, targetId, act
 
 export default async function handler(req, res) {
   try {
+    const urlObj = new URL(req.url || '/api/clients', 'http://localhost');
+    const action = urlObj.searchParams.get('action') || '';
+    const adminFull = await getFirebaseAdminFull();
+
+    // 0a. Public client-code lookup for catalog checkout autofill (hash-keyed, zero enumeration)
+    if (req.method === 'GET' && action === 'lookup-code') {
+      const code = normalizeClientCodeInput(urlObj.searchParams.get('code') || '');
+      if (!isValidClientCodeFormat(code)) {
+        return sendJson(res, 400, {
+          error: 'Ingresa un código de cliente válido (formato CLI-XXXXXX).',
+        });
+      }
+
+      const codeHash = computeClientCodeProfileHash(code);
+
+      if (adminFull) {
+        try {
+          const profileSnap = await adminFull.db.collection('clientCodeProfiles').doc(codeHash).get();
+          if (profileSnap.exists) {
+            return sendJson(res, 200, {
+              ok: true,
+              customer: formatCustomerProfileResponse(profileSnap.data(), code),
+              source: 'firestore_admin_profile',
+            });
+          }
+
+          const customerSnap = await adminFull.db.collection('customers').doc(code).get();
+          if (customerSnap.exists) {
+            return sendJson(res, 200, {
+              ok: true,
+              customer: formatCustomerProfileResponse(customerSnap.data(), code),
+              source: 'firestore_admin_customer',
+            });
+          }
+
+          const usersSnap = await adminFull.db
+            .collection('usuarios')
+            .where('clientCode', '==', code)
+            .limit(1)
+            .get();
+          if (!usersSnap.empty) {
+            const u = usersSnap.docs[0].data();
+            return sendJson(res, 200, {
+              ok: true,
+              customer: formatCustomerProfileResponse(u, code),
+              source: 'firestore_admin_usuario',
+            });
+          }
+
+          const ordersSnap = await adminFull.db
+            .collection('orders')
+            .where('clientCode', '==', code)
+            .limit(5)
+            .get();
+          if (!ordersSnap.empty) {
+            const sortedOrders = ordersSnap.docs
+              .map((d) => d.data())
+              .sort((a, b) => toIsoString(b.createdAt).localeCompare(toIsoString(a.createdAt)));
+            if (sortedOrders[0]) {
+              return sendJson(res, 200, {
+                ok: true,
+                customer: formatCustomerProfileResponse(sortedOrders[0], code),
+                source: 'firestore_admin_order',
+              });
+            }
+          }
+        } catch {
+          // Fall through to REST lookup
+        }
+      }
+
+      const restProfile = await firestoreRestGetDoc(`clientCodeProfiles/${codeHash}`);
+      if (restProfile && restProfile.customerName) {
+        return sendJson(res, 200, {
+          ok: true,
+          customer: formatCustomerProfileResponse(restProfile, code),
+          source: 'firestore_code_profile',
+        });
+      }
+
+      return sendJson(res, 404, {
+        error: 'No encontramos un cliente registrado con ese código.',
+      });
+    }
+
+    // 0b. Public client-code registration / update for catalog checkout autofill
+    if (req.method === 'POST' && action === 'register-code') {
+      const body = await readJsonBody(req);
+      const customerName = String(body.customerName || '').trim().slice(0, 120);
+      const customerPhone = String(body.customerPhone || '').trim().slice(0, 24);
+      const ruc = String(body.ruc || '').trim().slice(0, 32);
+      const shippingAddress = body.shippingAddress
+        ? String(body.shippingAddress).trim().slice(0, 300)
+        : undefined;
+      const customerEmail = body.customerEmail
+        ? String(body.customerEmail).trim().slice(0, 254)
+        : undefined;
+      const locationUrl = normalizeLocationUrl(body.locationUrl);
+      const locationLat =
+        typeof body.locationLat === 'number' &&
+        Number.isFinite(body.locationLat) &&
+        body.locationLat >= -90 &&
+        body.locationLat <= 90
+          ? Number(body.locationLat.toFixed(6))
+          : undefined;
+      const locationLng =
+        typeof body.locationLng === 'number' &&
+        Number.isFinite(body.locationLng) &&
+        body.locationLng >= -180 &&
+        body.locationLng <= 180
+          ? Number(body.locationLng.toFixed(6))
+          : undefined;
+
+      if (customerName.length < 2) {
+        return sendJson(res, 400, { error: 'Ingresa tu Nombre o Razón Social.' });
+      }
+      if (normalizeDigits(customerPhone).length < 7 || !/^[0-9+\-\s()]+$/.test(customerPhone)) {
+        return sendJson(res, 400, { error: 'Ingresa un número de teléfono válido (mínimo 7 dígitos).' });
+      }
+      if (ruc.length < 4) {
+        return sendJson(res, 400, { error: 'Ingresa tu RUC o número de documento.' });
+      }
+
+      const requestedCode = body.clientCode ? normalizeClientCodeInput(body.clientCode) : '';
+      if (requestedCode && !isValidClientCodeFormat(requestedCode)) {
+        return sendJson(res, 400, { error: 'Formato de código de cliente inválido (ej. CLI-7K9P2M).' });
+      }
+      const clientCode = requestedCode || generateClientCodeCandidate();
+      const codeHash = computeClientCodeProfileHash(clientCode);
+      const now = new Date();
+      const nowIso = now.toISOString();
+
+      if (adminFull) {
+        try {
+          const profileRef = adminFull.db.collection('clientCodeProfiles').doc(codeHash);
+          const existingProfileSnap = await profileRef.get();
+          const existingProfile = existingProfileSnap.exists ? existingProfileSnap.data() : null;
+          const profileDoc = {
+            ...buildClientCodeProfileData({
+              clientCode,
+              customerName,
+              customerPhone,
+              ruc,
+              shippingAddress: shippingAddress || existingProfile?.shippingAddress,
+              customerEmail: customerEmail || existingProfile?.customerEmail,
+              locationUrl: locationUrl || existingProfile?.locationUrl,
+              locationLat: locationLat ?? existingProfile?.locationLat,
+              locationLng: locationLng ?? existingProfile?.locationLng,
+              ownerUid: existingProfile?.ownerUid || 'public_whatsapp',
+              managerId: existingProfile?.managerId,
+              managerUid: existingProfile?.managerUid,
+              managerOwnerEmail: existingProfile?.managerOwnerEmail,
+            }),
+            updatedAt: now,
+          };
+          await profileRef.set(profileDoc, { merge: true });
+
+          const customerRef = adminFull.db.collection('customers').doc(clientCode);
+          const existingCustSnap = await customerRef.get();
+          const existingCust = existingCustSnap.exists ? existingCustSnap.data() : null;
+          await customerRef.set(
+            {
+              clientCode,
+              ownerUid: existingCust?.ownerUid || 'public_whatsapp',
+              customerName,
+              customerPhone,
+              ruc,
+              ...(shippingAddress || existingCust?.shippingAddress
+                ? { shippingAddress: shippingAddress || existingCust?.shippingAddress }
+                : {}),
+              ...(customerEmail || existingCust?.customerEmail
+                ? { customerEmail: customerEmail || existingCust?.customerEmail }
+                : {}),
+              createdAt: existingCust?.createdAt || now,
+              updatedAt: now,
+            },
+            { merge: true }
+          );
+
+          return sendJson(res, existingProfile ? 200 : 201, {
+            ok: true,
+            isReturning: Boolean(existingProfile),
+            customer: formatCustomerProfileResponse(
+              {
+                ...profileDoc,
+                createdAt: existingCust?.createdAt || nowIso,
+                updatedAt: nowIso,
+              },
+              clientCode
+            ),
+            source: 'firestore_admin',
+          });
+        } catch {
+          // Fall through to REST commit
+        }
+      }
+
+      const existingProfile = await firestoreRestGetDoc(`clientCodeProfiles/${codeHash}`);
+      const mergedProfile = {
+        clientCode,
+        customerName,
+        customerPhone,
+        ruc,
+        shippingAddress: shippingAddress || existingProfile?.shippingAddress || undefined,
+        customerEmail: customerEmail || existingProfile?.customerEmail || undefined,
+        locationUrl: locationUrl || existingProfile?.locationUrl || undefined,
+        locationLat: locationLat ?? existingProfile?.locationLat,
+        locationLng: locationLng ?? existingProfile?.locationLng,
+      };
+
+      const writes = [];
+      if (existingProfile) {
+        if (existingProfile.ownerUid === 'public_whatsapp') {
+          const updateFields = ['customerName', 'customerPhone', 'ruc'];
+          const updateData = {
+            customerName,
+            customerPhone,
+            ruc,
+          };
+          if (mergedProfile.shippingAddress) {
+            updateData.shippingAddress = mergedProfile.shippingAddress;
+            updateFields.push('shippingAddress');
+          }
+          if (mergedProfile.customerEmail) {
+            updateData.customerEmail = mergedProfile.customerEmail;
+            updateFields.push('customerEmail');
+          }
+          if (mergedProfile.locationUrl) {
+            updateData.locationUrl = mergedProfile.locationUrl;
+            updateFields.push('locationUrl');
+          }
+          if (mergedProfile.locationLat !== undefined) {
+            updateData.locationLat = mergedProfile.locationLat;
+            updateFields.push('locationLat');
+          }
+          if (mergedProfile.locationLng !== undefined) {
+            updateData.locationLng = mergedProfile.locationLng;
+            updateFields.push('locationLng');
+          }
+          writes.push({
+            path: `clientCodeProfiles/${codeHash}`,
+            data: updateData,
+            updateMaskFields: updateFields,
+            serverTimeFields: ['updatedAt'],
+          });
+        }
+      } else {
+        writes.push({
+          path: `clientCodeProfiles/${codeHash}`,
+          data: buildClientCodeProfileData({
+            ...mergedProfile,
+            ownerUid: 'public_whatsapp',
+          }),
+          serverTimeFields: ['updatedAt'],
+        });
+        writes.push({
+          path: `customers/${clientCode}`,
+          data: {
+            clientCode,
+            ownerUid: 'public_whatsapp',
+            customerName,
+            customerPhone,
+            ruc,
+            ...(mergedProfile.shippingAddress ? { shippingAddress: mergedProfile.shippingAddress } : {}),
+            ...(mergedProfile.customerEmail ? { customerEmail: mergedProfile.customerEmail } : {}),
+          },
+          serverTimeFields: ['createdAt', 'updatedAt'],
+        });
+      }
+
+      if (writes.length > 0) {
+        await firestoreRestCommit(writes).catch(() => {});
+      }
+
+      return sendJson(res, existingProfile ? 200 : 201, {
+        ok: true,
+        isReturning: Boolean(existingProfile),
+        customer: formatCustomerProfileResponse(
+          {
+            ...mergedProfile,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          clientCode
+        ),
+        source: 'firestore_code_profile',
+      });
+    }
+
     const caller = await verifyAnySessionCaller(req.headers?.authorization);
     if (!caller) {
       return sendJson(res, 401, { error: 'Sesión requerida para consultar clientes o pedidos.' });
     }
-
-    const urlObj = new URL(req.url || '/api/clients', 'http://localhost');
-    const action = urlObj.searchParams.get('action') || '';
-    const adminFull = await getFirebaseAdminFull();
 
     // 1. Client order verification endpoint
     if (req.method === 'GET' && action === 'my-orders') {
@@ -847,6 +1223,61 @@ export default async function handler(req, res) {
             };
           })
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+        // Backfill missing clientCodeProfiles entries so Gerente-created codes work immediately in catalog autofill
+        const clientsWithCode = clients
+          .filter((c) => c.role === 'cliente' && c.clientCode && isValidClientCodeFormat(normalizeClientCodeInput(c.clientCode)))
+          .slice(0, 15);
+        if (clientsWithCode.length > 0) {
+          try {
+            const missingProfiles = [];
+            await Promise.all(
+              clientsWithCode.map(async (c) => {
+                const normalizedCode = normalizeClientCodeInput(c.clientCode);
+                const codeHash = computeClientCodeProfileHash(normalizedCode);
+                const existingCp = await firestoreRestGetDoc(`clientCodeProfiles/${codeHash}`);
+                if (!existingCp) {
+                  missingProfiles.push({ c, normalizedCode, codeHash });
+                }
+              })
+            );
+            if (missingProfiles.length > 0) {
+              const pinDocForBackfill = await firestoreRestGetDoc(`pinAccess/${managerCredHash}`);
+              if (
+                pinDocForBackfill &&
+                pinDocForBackfill.role === 'gerente' &&
+                pinDocForBackfill.activa !== false &&
+                String(pinDocForBackfill.managerId || '') === managerId
+              ) {
+                const permitExp = new Date(Date.now() + 60_000);
+                const permits = missingProfiles.map((m) =>
+                  buildPinPermitWrite(`w_cp_${m.codeHash}`, managerCredHash, managerId, m.codeHash, 'write', permitExp)
+                );
+                const cpPermitCommit = await firestoreRestCommit(permits);
+                if (cpPermitCommit.ok) {
+                  const cpWrites = missingProfiles.map((m) => ({
+                    path: `clientCodeProfiles/${m.codeHash}`,
+                    data: buildClientCodeProfileData({
+                      clientCode: m.normalizedCode,
+                      customerName: m.c.nombre,
+                      customerPhone: m.c.whatsappNumber,
+                      ruc: m.c.ruc,
+                      customerEmail: m.c.email,
+                      ownerUid: 'public_whatsapp',
+                      managerId,
+                      managerOwnerEmail: pinDocForBackfill.ownerEmail,
+                    }),
+                    serverTimeFields: ['updatedAt'],
+                  }));
+                  await firestoreRestCommit(cpWrites).catch(() => {});
+                }
+              }
+            }
+          } catch {
+            // Non-fatal backfill
+          }
+        }
+
         return sendJson(res, 200, { ok: true, clients, source: 'manager_directory' });
       }
 
@@ -958,10 +1389,34 @@ export default async function handler(req, res) {
           }
         }
 
+        const cleanClientCode =
+          targetRole === 'cliente' && isValidClientCodeFormat(clientCode)
+            ? normalizeClientCodeInput(clientCode)
+            : '';
+        const newCodeHash = cleanClientCode ? computeClientCodeProfileHash(cleanClientCode) : null;
+        const oldRawCode =
+          oldRole === 'cliente' && existingClient?.clientCode
+            ? normalizeClientCodeInput(existingClient.clientCode)
+            : '';
+        const oldCodeHash =
+          oldRawCode && isValidClientCodeFormat(oldRawCode)
+            ? computeClientCodeProfileHash(oldRawCode)
+            : null;
+
         const permitExpiresAt = new Date(Date.now() + 60_000);
         const permitWrites = [
           buildPinPermitWrite(`w_u_${clientId}`, managerCredHash, managerId, clientId, 'write', permitExpiresAt),
         ];
+        if (newCodeHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`w_cp_${newCodeHash}`, managerCredHash, managerId, newCodeHash, 'write', permitExpiresAt)
+          );
+        }
+        if (oldCodeHash && oldCodeHash !== newCodeHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_cp_${oldCodeHash}`, managerCredHash, managerId, oldCodeHash, 'delete', permitExpiresAt)
+          );
+        }
         if (newCredHash) {
           permitWrites.push(
             buildPinPermitWrite(`w_p_${newCredHash}`, managerCredHash, managerId, newCredHash, 'write', permitExpiresAt)
@@ -1051,6 +1506,9 @@ export default async function handler(req, res) {
           newCredHash && targetRole === 'cliente'
             ? await firestoreRestGetDoc(`clientPortalSnapshots/${newCredHash}`)
             : null;
+        const existingCodeProfile = newCodeHash
+          ? await firestoreRestGetDoc(`clientCodeProfiles/${newCodeHash}`)
+          : null;
 
         const buildTargetWrites = (treatUsuarioAsNew) => {
           const writes = [
@@ -1172,6 +1630,46 @@ export default async function handler(req, res) {
             writes.push({ deletePath: `licencias/${oldEmailHash}` });
           }
 
+          if (newCodeHash && cleanClientCode) {
+            const cpPayload = buildClientCodeProfileData({
+              clientCode: cleanClientCode,
+              customerName: nombre,
+              customerPhone: whatsappNumber,
+              ruc,
+              customerEmail: hasValidEmail ? email : undefined,
+              shippingAddress: existingCodeProfile?.shippingAddress,
+              locationUrl: existingCodeProfile?.locationUrl,
+              locationLat: existingCodeProfile?.locationLat,
+              locationLng: existingCodeProfile?.locationLng,
+              ownerUid: existingCodeProfile?.ownerUid || 'public_whatsapp',
+              managerId: existingCodeProfile?.managerId || managerId,
+              managerOwnerEmail: existingCodeProfile?.managerOwnerEmail || pinManagerEmail || undefined,
+            });
+            writes.push({
+              path: `clientCodeProfiles/${newCodeHash}`,
+              data: cpPayload,
+              ...(existingCodeProfile
+                ? {
+                    updateMaskFields: [
+                      'customerName',
+                      'customerPhone',
+                      'ruc',
+                      ...(cpPayload.customerEmail ? ['customerEmail'] : []),
+                      ...(cpPayload.shippingAddress ? ['shippingAddress'] : []),
+                      ...(cpPayload.locationUrl ? ['locationUrl'] : []),
+                      ...(cpPayload.locationLat !== undefined ? ['locationLat'] : []),
+                      ...(cpPayload.locationLng !== undefined ? ['locationLng'] : []),
+                      ...(cpPayload.managerOwnerEmail ? ['managerOwnerEmail'] : []),
+                    ],
+                  }
+                : {}),
+              serverTimeFields: ['updatedAt'],
+            });
+          }
+          if (oldCodeHash && oldCodeHash !== newCodeHash) {
+            writes.push({ deletePath: `clientCodeProfiles/${oldCodeHash}` });
+          }
+
           return writes;
         };
 
@@ -1212,6 +1710,15 @@ export default async function handler(req, res) {
           ? hashEmailSha256(String(existingClient.email).trim().toLowerCase())
           : null;
 
+        const deleteCodeRaw =
+          oldRole === 'cliente' && existingClient?.clientCode
+            ? normalizeClientCodeInput(existingClient.clientCode)
+            : '';
+        const deleteCodeHash =
+          deleteCodeRaw && isValidClientCodeFormat(deleteCodeRaw)
+            ? computeClientCodeProfileHash(deleteCodeRaw)
+            : null;
+
         if (credHash) {
           permitWrites.push(
             buildPinPermitWrite(`del_p_${credHash}`, managerCredHash, managerId, credHash, 'delete', permitExpiresAt)
@@ -1229,6 +1736,11 @@ export default async function handler(req, res) {
         if (emailHash) {
           permitWrites.push(
             buildPinPermitWrite(`del_l_${emailHash}`, managerCredHash, managerId, emailHash, 'delete', permitExpiresAt)
+          );
+        }
+        if (deleteCodeHash) {
+          permitWrites.push(
+            buildPinPermitWrite(`del_cp_${deleteCodeHash}`, managerCredHash, managerId, deleteCodeHash, 'delete', permitExpiresAt)
           );
         }
 
@@ -1263,6 +1775,9 @@ export default async function handler(req, res) {
         }
         if (emailHash) {
           deleteWrites.push({ deletePath: `licencias/${emailHash}` });
+        }
+        if (deleteCodeHash) {
+          deleteWrites.push({ deletePath: `clientCodeProfiles/${deleteCodeHash}` });
         }
 
         await firestoreRestCommit(deleteWrites);
@@ -1480,6 +1995,39 @@ export default async function handler(req, res) {
         }
       }
 
+      if (targetRole === 'cliente' && clientCode && isValidClientCodeFormat(normalizeClientCodeInput(clientCode))) {
+        const cleanCode = normalizeClientCodeInput(clientCode);
+        const codeHash = computeClientCodeProfileHash(cleanCode);
+        const cpRef = adminFull.db.collection('clientCodeProfiles').doc(codeHash);
+        const cpSnap = await cpRef.get().catch(() => null);
+        const existingCp = cpSnap && cpSnap.exists ? cpSnap.data() : null;
+        await cpRef
+          .set(
+            {
+              ...buildClientCodeProfileData({
+                clientCode: cleanCode,
+                customerName: nombre,
+                customerPhone: whatsappNumber,
+                ruc,
+                customerEmail: email || existingCp?.customerEmail,
+                shippingAddress: existingCp?.shippingAddress,
+                locationUrl: existingCp?.locationUrl,
+                locationLat: existingCp?.locationLat,
+                locationLng: existingCp?.locationLng,
+                ownerUid: existingCp?.ownerUid || 'public_whatsapp',
+                managerId: existingCp?.managerId || targetManagerId,
+                managerUid: existingCp?.managerUid || caller.uid,
+                managerOwnerEmail:
+                  existingCp?.managerOwnerEmail ||
+                  (caller.email && caller.email.includes('@') ? caller.email.toLowerCase() : undefined),
+              }),
+              updatedAt: now,
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+      }
+
       return sendJson(res, 200, {
         ok: true,
         client: {
@@ -1524,6 +2072,10 @@ export default async function handler(req, res) {
               .delete()
               .catch(() => {});
           }
+        }
+        if (d?.role === 'cliente' && d?.clientCode && isValidClientCodeFormat(normalizeClientCodeInput(d.clientCode))) {
+          const deleteCodeHash = computeClientCodeProfileHash(normalizeClientCodeInput(d.clientCode));
+          await adminFull.db.collection('clientCodeProfiles').doc(deleteCodeHash).delete().catch(() => {});
         }
         await adminFull.db.collection('usuarios').doc(clientId).delete();
       }

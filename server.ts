@@ -16,6 +16,7 @@ import authPinHandler from './api/auth-pin.js';
 import clientsHandler from './api/clients.js';
 import ordersHandler from './api/orders.js';
 import {
+  computeClientCodeProfileHash,
   computePinAccessId,
   firestoreRestCommit,
   firestoreRestGetDoc,
@@ -2441,27 +2442,40 @@ async function startServer() {
         return;
       }
       const existingIdx = store.customers.findIndex((c) => c.clientCode === requestedClientCode);
-      if (existingIdx < 0) {
-        res.status(404).json({
-          error: 'Número de cliente no encontrado. Verifica el código o déjalo vacío para generar uno nuevo.',
-        });
-        return;
+      const updated: CustomerProfile =
+        existingIdx >= 0
+          ? {
+              ...store.customers[existingIdx],
+              customerName,
+              customerPhone,
+              ruc,
+              shippingAddress: shippingAddress || store.customers[existingIdx].shippingAddress,
+              customerEmail: customerEmail || store.customers[existingIdx].customerEmail,
+              locationUrl: locationUrl || store.customers[existingIdx].locationUrl,
+              locationLat: locationLat ?? store.customers[existingIdx].locationLat,
+              locationLng: locationLng ?? store.customers[existingIdx].locationLng,
+              updatedAt: now,
+            }
+          : {
+              clientCode: requestedClientCode,
+              customerName,
+              customerPhone,
+              ruc,
+              shippingAddress,
+              customerEmail,
+              locationUrl,
+              locationLat,
+              locationLng,
+              createdAt: now,
+              updatedAt: now,
+            };
+      if (existingIdx >= 0) {
+        store.customers[existingIdx] = updated;
+      } else {
+        store.customers = [updated, ...store.customers];
       }
-      const updated: CustomerProfile = {
-        ...store.customers[existingIdx],
-        customerName,
-        customerPhone,
-        ruc,
-        shippingAddress: shippingAddress || store.customers[existingIdx].shippingAddress,
-        customerEmail: customerEmail || store.customers[existingIdx].customerEmail,
-        locationUrl: locationUrl || store.customers[existingIdx].locationUrl,
-        locationLat: locationLat ?? store.customers[existingIdx].locationLat,
-        locationLng: locationLng ?? store.customers[existingIdx].locationLng,
-        updatedAt: now,
-      };
-      store.customers[existingIdx] = updated;
       saveStore();
-      res.json({ customer: updated, isReturning: true });
+      res.json({ customer: updated, isReturning: existingIdx >= 0 });
       return;
     }
 
@@ -2485,7 +2499,7 @@ async function startServer() {
   });
 
   // Lookup customer profile and all previous orders by unique clientCode
-  app.get('/api/customers/:clientCode', (req: Request, res: Response) => {
+  app.get('/api/customers/:clientCode', async (req: Request, res: Response) => {
     const requesterIp = req.ip || 'unknown';
     if (!checkCustomerLookupRateLimit(requesterIp)) {
       res.status(429).json({
@@ -2502,7 +2516,65 @@ async function startServer() {
       return;
     }
 
-    const customer = store.customers.find((c) => c.clientCode === code);
+    let customer: CustomerProfile | undefined = store.customers.find((c) => c.clientCode === code);
+    if (!customer) {
+      const matchedUser = store.usuarios.find(
+        (u) => u.role === 'cliente' && normalizeClientCode(u.clientCode || '') === code
+      );
+      if (matchedUser) {
+        customer = {
+          clientCode: code,
+          customerName: matchedUser.nombre,
+          customerPhone: matchedUser.whatsappNumber || '',
+          ruc: matchedUser.ruc || '',
+          customerEmail: matchedUser.email || undefined,
+          createdAt: matchedUser.createdAt,
+          updatedAt: matchedUser.updatedAt,
+        };
+      }
+    }
+    if (!customer) {
+      const matchingOrder = store.orders
+        .filter((o) => normalizeClientCode(o.clientCode || '') === code)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+      if (matchingOrder) {
+        customer = {
+          clientCode: code,
+          customerName: matchingOrder.customerName,
+          customerPhone: matchingOrder.customerPhone || '',
+          ruc: matchingOrder.ruc || '',
+          shippingAddress: matchingOrder.shippingAddress || undefined,
+          customerEmail: matchingOrder.customerEmail || undefined,
+          locationUrl: matchingOrder.locationUrl || undefined,
+          locationLat: matchingOrder.locationLat,
+          locationLng: matchingOrder.locationLng,
+          createdAt: matchingOrder.createdAt,
+          updatedAt: matchingOrder.updatedAt,
+        };
+      }
+    }
+    if (!customer) {
+      const codeHash = computeClientCodeProfileHash(code);
+      const fsProfile = (await firestoreRestGetDoc(`clientCodeProfiles/${codeHash}`).catch(
+        () => null
+      )) as Record<string, unknown> | null;
+      if (fsProfile && fsProfile.customerName) {
+        customer = {
+          clientCode: code,
+          customerName: String(fsProfile.customerName),
+          customerPhone: String(fsProfile.customerPhone || ''),
+          ruc: String(fsProfile.ruc || ''),
+          shippingAddress: fsProfile.shippingAddress ? String(fsProfile.shippingAddress) : undefined,
+          customerEmail: fsProfile.customerEmail ? String(fsProfile.customerEmail) : undefined,
+          locationUrl: fsProfile.locationUrl ? String(fsProfile.locationUrl) : undefined,
+          locationLat: typeof fsProfile.locationLat === 'number' ? fsProfile.locationLat : undefined,
+          locationLng: typeof fsProfile.locationLng === 'number' ? fsProfile.locationLng : undefined,
+          createdAt: String(fsProfile.updatedAt || new Date().toISOString()),
+          updatedAt: String(fsProfile.updatedAt || new Date().toISOString()),
+        };
+      }
+    }
+
     if (!customer) {
       res.status(404).json({
         error: 'No encontramos un cliente registrado con ese número único.',
@@ -3469,9 +3541,165 @@ async function startServer() {
   });
 
   app.all(['/api/clients', '/api/clients.js'], async (req: Request, res: Response) => {
-    const caller = await verifyAnySessionCaller(req.headers.authorization);
     const urlObj = new URL(req.url || '/api/clients', 'http://localhost');
     const action = urlObj.searchParams.get('action') || '';
+
+    if (req.method === 'GET' && action === 'lookup-code') {
+      const code = normalizeClientCode(urlObj.searchParams.get('code') || '');
+      if (!isValidClientCode(code)) {
+        res.status(400).json({ error: 'Ingresa un código de cliente válido (formato CLI-XXXXXX).' });
+        return;
+      }
+      let localCustomer: CustomerProfile | undefined = store.customers.find(
+        (c) => c.clientCode === code
+      );
+      if (!localCustomer) {
+        const matchedUser = store.usuarios.find(
+          (u) => u.role === 'cliente' && normalizeClientCode(u.clientCode || '') === code
+        );
+        if (matchedUser) {
+          localCustomer = {
+            clientCode: code,
+            customerName: matchedUser.nombre,
+            customerPhone: matchedUser.whatsappNumber || '',
+            ruc: matchedUser.ruc || '',
+            customerEmail: matchedUser.email || undefined,
+            createdAt: matchedUser.createdAt,
+            updatedAt: matchedUser.updatedAt,
+          };
+        }
+      }
+      if (!localCustomer) {
+        const matchedOrder = store.orders
+          .filter((o) => normalizeClientCode(o.clientCode || '') === code)
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+        if (matchedOrder) {
+          localCustomer = {
+            clientCode: code,
+            customerName: matchedOrder.customerName,
+            customerPhone: matchedOrder.customerPhone || '',
+            ruc: matchedOrder.ruc || '',
+            shippingAddress: matchedOrder.shippingAddress || undefined,
+            customerEmail: matchedOrder.customerEmail || undefined,
+            locationUrl: matchedOrder.locationUrl || undefined,
+            locationLat: matchedOrder.locationLat,
+            locationLng: matchedOrder.locationLng,
+            createdAt: matchedOrder.createdAt,
+            updatedAt: matchedOrder.updatedAt,
+          };
+        }
+      }
+      if (localCustomer) {
+        res.json({ ok: true, customer: localCustomer, source: 'express_store' });
+        return;
+      }
+      void clientsHandler(req, res);
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'register-code') {
+      const body = (req.body || {}) as {
+        clientCode?: string;
+        customerName?: string;
+        customerPhone?: string;
+        ruc?: string;
+        shippingAddress?: string;
+        customerEmail?: string;
+        locationUrl?: string;
+        locationLat?: number;
+        locationLng?: number;
+      };
+      const customerName = String(body.customerName || '').trim().slice(0, 120);
+      const customerPhone = String(body.customerPhone || '').trim().slice(0, 24);
+      const ruc = String(body.ruc || '').trim().slice(0, 32);
+      const shippingAddress = body.shippingAddress
+        ? String(body.shippingAddress).trim().slice(0, 300)
+        : undefined;
+      const customerEmail = body.customerEmail
+        ? String(body.customerEmail).trim().slice(0, 254)
+        : undefined;
+      const rawLocationUrl = body.locationUrl ? String(body.locationUrl).trim().slice(0, 500) : '';
+      const locationUrl = /^https?:\/\//i.test(rawLocationUrl) ? rawLocationUrl : undefined;
+      const locationLat =
+        typeof body.locationLat === 'number' &&
+        Number.isFinite(body.locationLat) &&
+        body.locationLat >= -90 &&
+        body.locationLat <= 90
+          ? Number(body.locationLat.toFixed(6))
+          : undefined;
+      const locationLng =
+        typeof body.locationLng === 'number' &&
+        Number.isFinite(body.locationLng) &&
+        body.locationLng >= -180 &&
+        body.locationLng <= 180
+          ? Number(body.locationLng.toFixed(6))
+          : undefined;
+
+      if (customerName.length < 2) {
+        res.status(400).json({ error: 'Ingresa tu Nombre o Razón Social.' });
+        return;
+      }
+      if (normalizePhone(customerPhone).length < 7) {
+        res.status(400).json({ error: 'Ingresa un número de teléfono válido (mínimo 7 dígitos).' });
+        return;
+      }
+      if (ruc.length < 4) {
+        res.status(400).json({ error: 'Ingresa tu RUC o número de documento.' });
+        return;
+      }
+
+      const requestedCode = body.clientCode ? normalizeClientCode(String(body.clientCode)) : '';
+      if (requestedCode && !isValidClientCode(requestedCode)) {
+        res.status(400).json({ error: 'Formato de código de cliente inválido (ej. CLI-7K9P2M).' });
+        return;
+      }
+
+      const finalCode = requestedCode || generateUniqueClientCode();
+      const now = new Date().toISOString();
+      const existingIdx = store.customers.findIndex((c) => c.clientCode === finalCode);
+      const savedCustomer: CustomerProfile =
+        existingIdx >= 0
+          ? {
+              ...store.customers[existingIdx],
+              customerName,
+              customerPhone,
+              ruc,
+              shippingAddress: shippingAddress || store.customers[existingIdx].shippingAddress,
+              customerEmail: customerEmail || store.customers[existingIdx].customerEmail,
+              locationUrl: locationUrl || store.customers[existingIdx].locationUrl,
+              locationLat: locationLat ?? store.customers[existingIdx].locationLat,
+              locationLng: locationLng ?? store.customers[existingIdx].locationLng,
+              updatedAt: now,
+            }
+          : {
+              clientCode: finalCode,
+              customerName,
+              customerPhone,
+              ruc,
+              shippingAddress,
+              customerEmail,
+              locationUrl,
+              locationLat,
+              locationLng,
+              createdAt: now,
+              updatedAt: now,
+            };
+      if (existingIdx >= 0) {
+        store.customers[existingIdx] = savedCustomer;
+      } else {
+        store.customers = [savedCustomer, ...store.customers];
+      }
+      saveStore();
+      res.status(existingIdx >= 0 ? 200 : 201).json({
+        ok: true,
+        isReturning: existingIdx >= 0,
+        customer: savedCustomer,
+        source: 'express_store',
+      });
+      return;
+    }
+
+    const caller = await verifyAnySessionCaller(req.headers.authorization);
 
     if (!caller) {
       res.status(401).json({ error: 'Sesión requerida para consultar clientes o pedidos.' });
@@ -3812,8 +4040,8 @@ async function startServer() {
         const custProfile: CustomerProfile = {
           clientCode,
           customerName: nombre,
-          customerPhone: whatsappNumber || '+595981000000',
-          ruc: ruc || 'Sin especificar',
+          customerPhone: whatsappNumber || '',
+          ruc: ruc || '',
           customerEmail: email || undefined,
           createdAt: custIdx >= 0 ? store.customers[custIdx].createdAt : now,
           updatedAt: now,

@@ -1,9 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Calendar, FileText, Hash, Phone, Search, UserCheck, X } from 'lucide-react';
+import { Calendar, CheckCircle2, FileText, Hash, Phone, Search, UserCheck, X } from 'lucide-react';
 import type { BillingProfile, CustomerProfile, Product } from '../types.ts';
 import { apiFetch, resolveAssetUrl } from '../lib/api.ts';
 import { formatMoney } from '../lib/format.ts';
-import { createPublicCustomerInFirestore } from '../lib/firestoreSync.ts';
+import {
+  createPublicCustomerInFirestore,
+  lookupClientCodeProfileFromFirestore,
+} from '../lib/firestoreSync.ts';
 import {
   findLocalCustomerProfile,
   saveLocalCustomerProfile,
@@ -60,21 +63,22 @@ export function BillingSetupModal({
     initialProfile?.locationLng
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lookupSuccessMessage, setLookupSuccessMessage] = useState<string | null>(null);
   const [loadingCode, setLoadingCode] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
 
   // Returning customer lookup by unique clientCode
-  const [showReturningLookup, setShowReturningLookup] = useState(false);
-  const [lookupCodeInput, setLookupCodeInput] = useState('');
+  const [lookupCodeInput, setLookupCodeInput] = useState(initialProfile?.clientCode || '');
   const [lookingUpClient, setLookingUpClient] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setErrorMessage(null);
-    setShowReturningLookup(false);
+    setLookupSuccessMessage(null);
 
     if (initialProfile) {
       setClientCode(initialProfile.clientCode || '');
+      setLookupCodeInput(initialProfile.clientCode || '');
       setOrderCode(initialProfile.orderCode);
       setBillingDate(initialProfile.billingDate);
       setCustomerName(initialProfile.customerName);
@@ -88,6 +92,7 @@ export function BillingSetupModal({
     }
 
     setClientCode('');
+    setLookupCodeInput('');
     setLocationUrl('');
     setLocationLat(undefined);
     setLocationLng(undefined);
@@ -126,60 +131,90 @@ export function BillingSetupModal({
   if (!open) return null;
 
   async function handleLookupReturningClient() {
-    const clean = lookupCodeInput.trim().toUpperCase();
+    const clean = lookupCodeInput.trim().toUpperCase().replace(/\s+/g, '');
     if (!clean) {
-      setErrorMessage('Ingresa tu número de cliente único (ej. CLI-7K9P2M).');
+      setLookupSuccessMessage(null);
+      setErrorMessage('Ingresa tu código de cliente (ej. CLI-7K9P2M).');
       return;
     }
+    if (!/^CLI-[A-Z0-9]{4,12}$/.test(clean)) {
+      setLookupSuccessMessage(null);
+      setErrorMessage('Formato de código inválido. Debe comenzar con CLI- seguido de letras o números.');
+      return;
+    }
+
     setLookingUpClient(true);
     setErrorMessage(null);
+    setLookupSuccessMessage(null);
 
     const applyCustomer = (customer: CustomerProfile) => {
+      saveLocalCustomerProfile(customer);
       setClientCode(customer.clientCode);
-      setCustomerName(customer.customerName);
-      setCustomerPhone(customer.customerPhone);
-      setRuc(customer.ruc);
+      setLookupCodeInput(customer.clientCode);
+      setCustomerName(customer.customerName || '');
+      setCustomerPhone(customer.customerPhone || '');
+      setRuc(customer.ruc || '');
       setShippingAddress(customer.shippingAddress || '');
       setLocationUrl(customer.locationUrl || '');
       setLocationLat(customer.locationLat);
       setLocationLng(customer.locationLng);
-      setShowReturningLookup(false);
+      const missingDetails = !customer.customerPhone?.trim() || !customer.ruc?.trim();
+      setLookupSuccessMessage(
+        missingDetails
+          ? `Cliente ${customer.clientCode} cargado. Completa los campos faltantes y guarda.`
+          : `Datos cargados para ${customer.clientCode}. Ya puedes guardar o editar si lo deseas.`
+      );
     };
 
     try {
-      const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json') || res.status >= 500) {
-        const local = findLocalCustomerProfile(clean);
-        if (local) {
-          applyCustomer(local);
-          return;
-        }
-        setErrorMessage(
-          'No encontramos ese N° de cliente guardado en este dispositivo. Completa tus datos debajo para generar uno nuevo.'
+      // 1. Primary cross-device endpoint (Express store + Firestore Admin SDK + Zero-Config clientCodeProfiles)
+      try {
+        const res = await apiFetch(
+          `/api/clients?action=lookup-code&code=${encodeURIComponent(clean)}`
         );
-        return;
-      }
-      const data = (await res.json()) as { error?: string; customer?: CustomerProfile };
-      if (!res.ok || !data.customer) {
-        const local = findLocalCustomerProfile(clean);
-        if (local) {
-          applyCustomer(local);
-          return;
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as { customer?: CustomerProfile };
+          if (data.customer) {
+            applyCustomer(data.customer);
+            return;
+          }
         }
-        setErrorMessage(data.error || 'No encontramos un cliente con ese número.');
+      } catch {
+        // Continue to fallbacks
+      }
+
+      // 2. Legacy Express endpoint
+      try {
+        const res = await apiFetch(`/api/customers/${encodeURIComponent(clean)}`);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as { customer?: CustomerProfile };
+          if (data.customer) {
+            applyCustomer(data.customer);
+            return;
+          }
+        }
+      } catch {
+        // Continue to fallbacks
+      }
+
+      // 3. Direct Firestore Web SDK lookup (works even if API route is offline)
+      const fsCustomer = await lookupClientCodeProfileFromFirestore(clean);
+      if (fsCustomer) {
+        applyCustomer(fsCustomer);
         return;
       }
-      saveLocalCustomerProfile(data.customer);
-      applyCustomer(data.customer);
-    } catch {
+
+      // 4. Local browser storage fallback
       const local = findLocalCustomerProfile(clean);
       if (local) {
         applyCustomer(local);
         return;
       }
+
       setErrorMessage(
-        'No encontramos ese N° de cliente en este dispositivo. Completa tus datos debajo para continuar.'
+        `No encontramos un cliente con el código ${clean}. Verifica el código o completa tus datos abajo.`
       );
     } finally {
       setLookingUpClient(false);
@@ -243,7 +278,7 @@ export function BillingSetupModal({
     setSavingProfile(true);
     setErrorMessage(null);
     try {
-      const res = await apiFetch('/api/customers/register', {
+      const res = await apiFetch('/api/clients?action=register-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -263,7 +298,11 @@ export function BillingSetupModal({
         return;
       }
 
-      const data = (await res.json()) as { error?: string; customer?: CustomerProfile };
+      const data = (await res.json()) as {
+        error?: string;
+        customer?: CustomerProfile;
+        source?: string;
+      };
       if (!res.ok || !data.customer) {
         if (res.status >= 400 && res.status < 500 && data.error) {
           setErrorMessage(data.error);
@@ -274,6 +313,9 @@ export function BillingSetupModal({
       }
 
       saveLocalCustomerProfile(data.customer);
+      if (data.source === 'express_store') {
+        void createPublicCustomerInFirestore(data.customer);
+      }
       onSaveProfile({
         clientCode: data.customer.clientCode,
         orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -363,41 +405,56 @@ export function BillingSetupModal({
             </div>
           </div>
 
-          {!clientCode && (
-            <div className="flex flex-col gap-2">
+          {/* Always-visible Client Code Autofill Box */}
+          <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3 sm:p-3.5 space-y-2">
+            <div>
+              <label
+                htmlFor="billing-client-code-lookup"
+                className="flex items-center gap-1.5 text-xs font-semibold text-emerald-950"
+              >
+                <Search className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                <span>Código de cliente (autocompletar datos)</span>
+              </label>
+              <p className="text-[11px] text-stone-600 mt-0.5">
+                Si ya tienes un código, ingrésalo para rellenar tus datos existentes.
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="billing-client-code-lookup"
+                type="text"
+                value={lookupCodeInput}
+                onChange={(e) => {
+                  setLookupCodeInput(e.target.value.toUpperCase());
+                  if (lookupSuccessMessage) setLookupSuccessMessage(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleLookupReturningClient();
+                  }
+                }}
+                placeholder="Ej. CLI-7K9P2M"
+                maxLength={24}
+                className="flex-1 min-h-[44px] px-3 py-2 text-base sm:text-sm font-mono-num uppercase bg-white border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
+              />
               <button
                 type="button"
-                onClick={() => setShowReturningLookup((prev) => !prev)}
-                className="text-xs font-medium text-emerald-900 hover:underline self-start py-1"
+                disabled={lookingUpClient}
+                onClick={() => void handleLookupReturningClient()}
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
               >
-                {showReturningLookup
-                  ? 'Ocultar acceso con N° de cliente'
-                  : '¿Ya tienes número de cliente? Cargar mis datos'}
+                <Search className="w-3.5 h-3.5" />
+                {lookingUpClient ? 'Buscando...' : 'Cargar datos'}
               </button>
-
-              {showReturningLookup && (
-                <div className="flex flex-col sm:flex-row gap-2 p-3 bg-stone-50 border border-stone-200 rounded-xl">
-                  <input
-                    type="text"
-                    value={lookupCodeInput}
-                    onChange={(e) => setLookupCodeInput(e.target.value.toUpperCase())}
-                    placeholder="Ej. CLI-7K9P2M"
-                    maxLength={20}
-                    className="flex-1 min-h-[44px] px-3 py-2 text-base sm:text-sm font-mono-num uppercase bg-white border border-stone-200 rounded-lg focus:outline-none focus:border-emerald-800"
-                  />
-                  <button
-                    type="button"
-                    disabled={lookingUpClient}
-                    onClick={() => void handleLookupReturningClient()}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-stone-900 rounded-lg hover:bg-stone-800 disabled:opacity-60 whitespace-nowrap"
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                    {lookingUpClient ? 'Cargando...' : 'Cargar datos'}
-                  </button>
-                </div>
-              )}
             </div>
-          )}
+            {lookupSuccessMessage && (
+              <p className="flex items-center gap-1.5 text-xs font-medium text-emerald-900 bg-white/90 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                <span>{lookupSuccessMessage}</span>
+              </p>
+            )}
+          </div>
 
           {pendingProduct && (
             <div className="flex items-center gap-3 p-3 border border-stone-200 rounded-xl bg-white">

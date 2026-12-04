@@ -941,6 +941,75 @@
         }
       },
       "required": ["id", "managerId", "inboxId", "inboxPublicKey", "encryptedPrivateKey", "updatedAt"]
+    },
+    "ClientCodeProfile": {
+      "title": "ClientCodeProfile",
+      "description": "Billing autofill profile keyed by SHA-256 hash of clientCode for cross-device checkout lookup without public listing.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "clientCode": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^CLI-[A-Z0-9]{4,12}$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "ruc": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "shippingAddress": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "customerEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "locationUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "locationLat": {
+          "type": "number"
+        },
+        "locationLng": {
+          "type": "number"
+        },
+        "ownerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "managerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "managerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "managerOwnerEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "clientCode", "customerName", "customerPhone", "ruc", "ownerUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -1011,6 +1080,10 @@
     "/managerOrderKeys/{credHash}": {
       "schema": { "$ref": "#/entities/ManagerOrderKey" },
       "description": "Encrypted RSA private key and order status overrides keyed by staff credential SHA-256 hash."
+    },
+    "/clientCodeProfiles/{codeHash}": {
+      "schema": { "$ref": "#/entities/ClientCodeProfile" },
+      "description": "Hash-keyed billing autofill profiles looked up by exact clientCode hash."
     }
   }
 }

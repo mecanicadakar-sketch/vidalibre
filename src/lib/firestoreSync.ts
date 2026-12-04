@@ -658,6 +658,189 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
   }
 }
 
+export async function computeClientCodeProfileHash(clientCode: string): Promise<string> {
+  const clean = clientCode.trim().toUpperCase();
+  const bytes = new TextEncoder().encode(`vidalibre-client-profile-v1:${clean}`);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function sanitizeOptionalCodeProfilePhone(raw?: string): string {
+  const clean = String(raw || '').trim().slice(0, 24);
+  if (!clean || clean.length < 7 || !/^[0-9+\-\s()]+$/.test(clean)) return '';
+  return clean;
+}
+
+function sanitizeOptionalCodeProfileRuc(raw?: string): string {
+  const clean = String(raw || '').trim().slice(0, 32);
+  return clean.length >= 4 ? clean : '';
+}
+
+export async function lookupClientCodeProfileFromFirestore(
+  clientCode: string
+): Promise<CustomerProfile | null> {
+  const cleanCode = clientCode.trim().toUpperCase().replace(/\s+/g, '');
+  if (!/^CLI-[A-Z0-9]{4,12}$/.test(cleanCode)) return null;
+  try {
+    const codeHash = await computeClientCodeProfileHash(cleanCode);
+    const snap = await getDoc(doc(db, 'clientCodeProfiles', codeHash));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      clientCode: String(d.clientCode || cleanCode),
+      customerName: String(d.customerName || 'Cliente'),
+      customerPhone: String(d.customerPhone || ''),
+      ruc: String(d.ruc || ''),
+      shippingAddress: typeof d.shippingAddress === 'string' && d.shippingAddress ? d.shippingAddress : undefined,
+      customerEmail: typeof d.customerEmail === 'string' && d.customerEmail ? d.customerEmail : undefined,
+      locationUrl: typeof d.locationUrl === 'string' && d.locationUrl ? d.locationUrl : undefined,
+      locationLat: typeof d.locationLat === 'number' && Number.isFinite(d.locationLat) ? d.locationLat : undefined,
+      locationLng: typeof d.locationLng === 'number' && Number.isFinite(d.locationLng) ? d.locationLng : undefined,
+      createdAt: timestampToIso(d.updatedAt),
+      updatedAt: timestampToIso(d.updatedAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function syncClientCodeProfileToFirestore(params: {
+  clientCode: string;
+  customerName: string;
+  customerPhone?: string;
+  ruc?: string;
+  shippingAddress?: string;
+  customerEmail?: string;
+  locationUrl?: string;
+  locationLat?: number;
+  locationLng?: number;
+  managerId?: string;
+  managerUid?: string;
+  managerOwnerEmail?: string;
+}): Promise<boolean> {
+  const code = params.clientCode.trim().toUpperCase().replace(/\s+/g, '');
+  if (!/^CLI-[A-Z0-9]{4,12}$/.test(code)) return false;
+
+  try {
+    const codeHash = await computeClientCodeProfileHash(code);
+    const docRef = doc(db, 'clientCodeProfiles', codeHash);
+    const existingSnap = await getDoc(docRef).catch(() => null);
+    const existing = existingSnap && existingSnap.exists() ? existingSnap.data() : null;
+
+    const cleanName = ensureMinLen(params.customerName, 2, 120, 'Cliente');
+    const cleanPhone = sanitizeOptionalCodeProfilePhone(params.customerPhone);
+    const cleanRuc = sanitizeOptionalCodeProfileRuc(params.ruc);
+    const cleanAddress = (params.shippingAddress || existing?.shippingAddress || '')
+      .toString()
+      .trim()
+      .slice(0, 300);
+    const cleanEmail = (params.customerEmail || existing?.customerEmail || '')
+      .toString()
+      .trim()
+      .slice(0, 254);
+    const rawLocationUrl = (params.locationUrl || existing?.locationUrl || '').toString().trim().slice(0, 500);
+    const cleanLocationUrl = /^https?:\/\/[^\s]+$/i.test(rawLocationUrl) ? rawLocationUrl : '';
+    const lat =
+      typeof params.locationLat === 'number' && Number.isFinite(params.locationLat)
+        ? Number(params.locationLat.toFixed(6))
+        : typeof existing?.locationLat === 'number'
+          ? existing.locationLat
+          : undefined;
+    const lng =
+      typeof params.locationLng === 'number' && Number.isFinite(params.locationLng)
+        ? Number(params.locationLng.toFixed(6))
+        : typeof existing?.locationLng === 'number'
+          ? existing.locationLng
+          : undefined;
+
+    if (existing) {
+      const updatePayload: Record<string, unknown> = {
+        customerName: cleanName,
+        customerPhone: cleanPhone || (typeof existing.customerPhone === 'string' ? existing.customerPhone : ''),
+        ruc: cleanRuc || (typeof existing.ruc === 'string' ? existing.ruc : ''),
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanAddress) updatePayload.shippingAddress = cleanAddress;
+      if (cleanEmail) updatePayload.customerEmail = cleanEmail;
+      if (cleanLocationUrl) updatePayload.locationUrl = cleanLocationUrl;
+      if (lat !== undefined && lat >= -90 && lat <= 90) updatePayload.locationLat = lat;
+      if (lng !== undefined && lng >= -180 && lng <= 180) updatePayload.locationLng = lng;
+      await updateDoc(docRef, updatePayload);
+      return true;
+    }
+
+    const ownerUid =
+      !params.managerId && hasVerifiedSession() && auth.currentUser
+        ? sanitizeId(auth.currentUser.uid)
+        : 'public_whatsapp';
+    const payload: Record<string, unknown> = {
+      id: codeHash,
+      clientCode: code,
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      ruc: cleanRuc,
+      ownerUid,
+      updatedAt: serverTimestamp(),
+    };
+    if (cleanAddress) payload.shippingAddress = cleanAddress;
+    if (cleanEmail) payload.customerEmail = cleanEmail;
+    if (cleanLocationUrl) payload.locationUrl = cleanLocationUrl;
+    if (lat !== undefined && lat >= -90 && lat <= 90) payload.locationLat = lat;
+    if (lng !== undefined && lng >= -180 && lng <= 180) payload.locationLng = lng;
+    if (params.managerId) payload.managerId = sanitizeId(params.managerId);
+    if (params.managerUid && /^[a-zA-Z0-9_-]{1,128}$/.test(params.managerUid)) {
+      payload.managerUid = params.managerUid;
+    }
+    if (params.managerOwnerEmail) {
+      payload.managerOwnerEmail = params.managerOwnerEmail.trim().toLowerCase().slice(0, 254);
+    }
+    await setDoc(docRef, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function backfillClientCodeProfilesInFirestore(
+  clients: UsuarioSistemaRecord[]
+): Promise<void> {
+  if (!hasVerifiedSession()) return;
+  const candidates = clients
+    .filter(
+      (c) =>
+        c.role === 'cliente' &&
+        c.clientCode &&
+        /^CLI-[A-Z0-9]{4,12}$/.test(c.clientCode.trim().toUpperCase())
+    )
+    .slice(0, 15);
+  if (candidates.length === 0) return;
+
+  await Promise.all(
+    candidates.map(async (c) => {
+      try {
+        const cleanCode = c.clientCode!.trim().toUpperCase();
+        const codeHash = await computeClientCodeProfileHash(cleanCode);
+        const snap = await getDoc(doc(db, 'clientCodeProfiles', codeHash));
+        if (snap.exists()) return;
+        await syncClientCodeProfileToFirestore({
+          clientCode: cleanCode,
+          customerName: c.nombre,
+          customerPhone: c.whatsappNumber,
+          ruc: c.ruc,
+          customerEmail: c.email,
+          managerId: c.managerId,
+          managerUid: c.managerUid,
+          managerOwnerEmail: c.managerOwnerEmail,
+        });
+      } catch {
+        // Non-fatal backfill
+      }
+    })
+  );
+}
+
 export async function createPublicCustomerInFirestore(
   customer: CustomerProfile
 ): Promise<boolean> {
@@ -689,12 +872,29 @@ export async function createPublicCustomerInFirestore(
     payload.customerEmail = customer.customerEmail.trim().slice(0, 254);
   }
 
+  let savedProfile = false;
+  try {
+    savedProfile = await syncClientCodeProfileToFirestore({
+      clientCode: code,
+      customerName: customer.customerName,
+      customerPhone: customer.customerPhone,
+      ruc: customer.ruc,
+      shippingAddress: customer.shippingAddress,
+      customerEmail: customer.customerEmail,
+      locationUrl: customer.locationUrl,
+      locationLat: customer.locationLat,
+      locationLng: customer.locationLng,
+    });
+  } catch {
+    savedProfile = false;
+  }
+
   try {
     await setDoc(docRef, payload);
     return true;
   } catch {
     // Non-fatal if clientCode already exists or client is unauthenticated updating existing code
-    return false;
+    return savedProfile;
   }
 }
 
@@ -1702,6 +1902,23 @@ export async function syncUsuarioAndLicencia(params: {
       handleFirestoreError(err, OperationType.WRITE, `licencias/${emailHash}`);
     }
   }
+
+  if (
+    normalizedRole === 'cliente' &&
+    params.clientCode &&
+    /^CLI-[A-Z0-9]{4,12}$/.test(params.clientCode.trim().toUpperCase())
+  ) {
+    await syncClientCodeProfileToFirestore({
+      clientCode: params.clientCode.trim().toUpperCase(),
+      customerName: params.nombre,
+      customerPhone: params.whatsappNumber,
+      ruc: params.ruc,
+      customerEmail: cleanEmail || undefined,
+      managerId: params.managerId,
+      managerUid: resolvedManagerUid,
+      managerOwnerEmail: resolvedManagerOwnerEmail,
+    }).catch(() => {});
+  }
 }
 
 export async function deleteUsuarioAndLicencia(
@@ -1711,6 +1928,7 @@ export async function deleteUsuarioAndLicencia(
     role?: StaffTabRole | LegacyStaffRole;
     username?: string;
     accessPin?: string;
+    clientCode?: string;
   }
 ): Promise<void> {
   if (!hasVerifiedSession()) return;
@@ -1723,6 +1941,20 @@ export async function deleteUsuarioAndLicencia(
     try {
       const emailHash = await hashEmailKey(email.trim().toLowerCase());
       await deleteDoc(doc(db, 'licencias', emailHash));
+    } catch {
+      // Non-fatal if missing
+    }
+  }
+  if (
+    pinCredentials?.role === 'cliente' &&
+    pinCredentials?.clientCode &&
+    /^CLI-[A-Z0-9]{4,12}$/.test(pinCredentials.clientCode.trim().toUpperCase())
+  ) {
+    try {
+      const codeHash = await computeClientCodeProfileHash(
+        pinCredentials.clientCode.trim().toUpperCase()
+      );
+      await deleteDoc(doc(db, 'clientCodeProfiles', codeHash));
     } catch {
       // Non-fatal if missing
     }

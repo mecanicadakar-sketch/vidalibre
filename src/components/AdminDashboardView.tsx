@@ -79,6 +79,7 @@ import {
   type PushSystemStatus,
 } from '../lib/realtime.ts';
 import {
+  backfillClientCodeProfilesInFirestore,
   checkManagerAccessInFirestore,
   checkoutOrderInCajaFirestore,
   deleteManagerFromFirestore,
@@ -504,9 +505,13 @@ export function AdminDashboardView({
       }
 
       if (byId.size > 0) {
-        setStaffUsuarios(
-          Array.from(byId.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        const sortedClients = Array.from(byId.values()).sort((a, b) =>
+          b.updatedAt.localeCompare(a.updatedAt)
         );
+        setStaffUsuarios(sortedClients);
+        if (activeFbUser && activeFbUser.emailVerified) {
+          void backfillClientCodeProfilesInFirestore(sortedClients);
+        }
       } else if (activeFbUser || !apiUnavailable) {
         setStaffUsuarios([]);
       }
@@ -1796,6 +1801,7 @@ export function AdminDashboardView({
           role: recordRole,
           username: u.username,
           accessPin: u.accessPin,
+          clientCode: u.clientCode,
         });
       } else if (!deletedViaApi) {
         const msg = 'Conecta tu cuenta Google de Gerente para eliminar registros en Firestore.';
