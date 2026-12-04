@@ -179,6 +179,21 @@ const IMAGE_PRESETS = [
 
 type AdminTab = 'orders' | 'cashier' | 'whatsapp' | 'managers' | 'catalog' | 'settings';
 
+interface CatalogCustomerSummary {
+  key: string;
+  clientCode?: string;
+  customerName: string;
+  customerPhone: string;
+  ruc: string;
+  customerEmail?: string;
+  shippingAddress?: string;
+  orderCount: number;
+  lastOrderCode: string;
+  lastOrderAt: string;
+  totalSpentCents: number;
+  currency: CurrencyCode;
+}
+
 export function AdminDashboardView({
   user,
   authReady,
@@ -329,6 +344,7 @@ export function AdminDashboardView({
   } | null>(null);
   const [managerStaffTabRole, setManagerStaffTabRole] = useState<'cliente' | 'personal'>('cliente');
   const [revealedManagerPins, setRevealedManagerPins] = useState<Record<string, boolean>>({});
+  const clientFormRef = useRef<HTMLFormElement>(null);
 
   // New Product Form state
   const [newProdName, setNewProdName] = useState('');
@@ -1327,6 +1343,34 @@ export function AdminDashboardView({
     setStaffPinInput(client.accessPin || '');
     setClientManagerIdInput(client.managerId || '');
     setShowClientFormPin(false);
+  }
+
+  function handleCreateAccessFromCatalogCustomer(cust: CatalogCustomerSummary) {
+    setManagerStaffTabRole('cliente');
+    setEditingClientId(null);
+    setLastSavedClientShare(null);
+    setStaffNameInput(cust.customerName || '');
+    setClientPhoneInput(cust.customerPhone || '');
+    setClientRucInput(cust.ruc || '');
+    setClientCodeInput(cust.clientCode || '');
+    setStaffEmailInput(cust.customerEmail || '');
+
+    const rawUser = (cust.customerName || 'cliente')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '')
+      .slice(0, 20);
+    const codeSuffix = (cust.clientCode || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(-4);
+    const suggestedUser =
+      rawUser.length >= 3 ? rawUser : `cli${codeSuffix || Math.floor(100 + Math.random() * 900)}`;
+    setStaffUserInput(suggestedUser);
+    handleGenerateSuggestedClientPin();
+    setClientFormFeedback({
+      type: 'success',
+      text: `Datos de ${cust.customerName}${cust.clientCode ? ` (${cust.clientCode})` : ''} cargados desde el catálogo. Revisa el usuario y clave sugeridos y toca «Crear Cliente con acceso».`,
+    });
+    clientFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 
   function handleGenerateSuggestedClientPin() {
@@ -3795,6 +3839,90 @@ export function AdminDashboardView({
     return true;
   });
 
+  const normDigits = (v?: string) => String(v || '').replace(/[^\d]/g, '');
+  const matchesRegisteredManagerClient = (candidate: {
+    clientCode?: string;
+    customerEmail?: string;
+    customerPhone?: string;
+    ruc?: string;
+  }) => {
+    const cCode = (candidate.clientCode || '').trim().toUpperCase();
+    const cEmail = (candidate.customerEmail || '').trim().toLowerCase();
+    const cDigits = normDigits(candidate.customerPhone);
+    const cRuc = (candidate.ruc || '').trim().toUpperCase();
+    return managerClients.some((u) => {
+      const uCode = (u.clientCode || '').trim().toUpperCase();
+      if (cCode && uCode && cCode === uCode) return true;
+      const uEmail = (u.email || '').trim().toLowerCase();
+      if (cEmail && uEmail && cEmail === uEmail) return true;
+      const uDigits = normDigits(u.whatsappNumber);
+      if (cDigits.length >= 7 && uDigits.length >= 7 && cDigits.slice(-7) === uDigits.slice(-7)) {
+        return true;
+      }
+      const uRuc = (u.ruc || '').trim().toUpperCase();
+      if (cRuc.length >= 4 && uRuc.length >= 4 && cRuc === uRuc) return true;
+      return false;
+    });
+  };
+
+  const catalogCustomerMap = new Map<string, CatalogCustomerSummary>();
+  for (const ord of liveOrders) {
+    if (!ord?.id) continue;
+    if (isManager && effectiveManager?.id && ord.managerId && ord.managerId !== effectiveManager.id) {
+      continue;
+    }
+    const cCode = (ord.clientCode || '').trim().toUpperCase();
+    const cPhone = (ord.customerPhone || '').trim();
+    const cDigits = normDigits(cPhone);
+    const cRuc = (ord.ruc || '').trim();
+    const cName = (ord.customerName || 'Cliente').trim();
+    const cEmail = (ord.customerEmail || '').trim().toLowerCase();
+    const dedupKey = cCode
+      ? `code:${cCode}`
+      : cDigits.length >= 7
+        ? `phone:${cDigits.slice(-7)}`
+        : cRuc.length >= 4
+          ? `ruc:${cRuc.toUpperCase()}`
+          : `name:${cName.toLowerCase()}`;
+    const existing = catalogCustomerMap.get(dedupKey);
+    const ordCreatedAt = ord.createdAt || ord.billingDate || '';
+    if (!existing) {
+      catalogCustomerMap.set(dedupKey, {
+        key: dedupKey,
+        clientCode: cCode || undefined,
+        customerName: cName,
+        customerPhone: cPhone,
+        ruc: cRuc,
+        customerEmail: cEmail || undefined,
+        shippingAddress: ord.shippingAddress || undefined,
+        orderCount: 1,
+        lastOrderCode: ord.orderCode,
+        lastOrderAt: ordCreatedAt,
+        totalSpentCents: Math.max(0, Math.round(ord.totalCents || 0)),
+        currency: ord.currency || config.currency,
+      });
+    } else {
+      const isNewer = ordCreatedAt.localeCompare(existing.lastOrderAt) > 0;
+      existing.orderCount += 1;
+      existing.totalSpentCents += Math.max(0, Math.round(ord.totalCents || 0));
+      if (isNewer) {
+        existing.lastOrderCode = ord.orderCode;
+        existing.lastOrderAt = ordCreatedAt;
+        if (cName) existing.customerName = cName;
+      }
+      if (!existing.clientCode && cCode) existing.clientCode = cCode;
+      if (!existing.customerPhone && cPhone) existing.customerPhone = cPhone;
+      if (!existing.ruc && cRuc) existing.ruc = cRuc;
+      if (!existing.customerEmail && cEmail) existing.customerEmail = cEmail;
+      if (!existing.shippingAddress && ord.shippingAddress) existing.shippingAddress = ord.shippingAddress;
+    }
+  }
+
+  const catalogCustomersForManager = Array.from(catalogCustomerMap.values())
+    .filter((c) => !matchesRegisteredManagerClient(c))
+    .sort((a, b) => b.lastOrderAt.localeCompare(a.lastOrderAt));
+  const totalManagerClientsCount = managerClients.length + catalogCustomersForManager.length;
+
   const filteredClientPortalOrders = clientPortalOrders.filter((ord) => {
     const matchesStatus =
       clientOrderStatusFilter === 'all' || ord.status === clientOrderStatusFilter;
@@ -3830,7 +3958,7 @@ export function AdminDashboardView({
             { key: 'whatsapp', label: 'Enviar Catálogo WhatsApp' },
             {
               key: 'managers',
-              label: `Mi Empresa, Clientes y Personal (${managerClients.length + personalStaffList.length})`,
+              label: `Mi Empresa, Clientes y Personal (${totalManagerClientsCount + personalStaffList.length})`,
             },
           ];
 
@@ -5673,7 +5801,7 @@ export function AdminDashboardView({
                           : 'text-stone-600 hover:text-stone-900'
                       }`}
                     >
-                      Clientes ({managerClients.length})
+                      Clientes ({totalManagerClientsCount})
                     </button>
                     <button
                       type="button"
@@ -5705,7 +5833,9 @@ export function AdminDashboardView({
                 )}
 
                 <form
+                  ref={clientFormRef}
                   onSubmit={handleSaveClientUser}
+                  autoComplete="off"
                   className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-stone-50 border border-stone-200 rounded-xl p-4"
                 >
                   <div>
@@ -5789,11 +5919,14 @@ export function AdminDashboardView({
                       Usuario de acceso {!staffEmailInput.trim() ? '*' : '(opcional)'}
                     </label>
                     <input
+                      id={`mgr-staff-${managerStaffTabRole}-user`}
+                      name={`mgr_staff_${managerStaffTabRole}_user`}
                       type="text"
                       required={!staffEmailInput.trim()}
                       minLength={3}
                       maxLength={40}
                       pattern="[a-zA-Z0-9._-]+"
+                      autoComplete="off"
                       value={staffUserInput}
                       onChange={(e) => setStaffUserInput(e.target.value.toLowerCase())}
                       placeholder={
@@ -5817,10 +5950,13 @@ export function AdminDashboardView({
                     </div>
                     <div className="relative">
                       <input
+                        id={`mgr-staff-${managerStaffTabRole}-pin`}
+                        name={`mgr_staff_${managerStaffTabRole}_pin`}
                         type={showClientFormPin ? 'text' : 'password'}
                         required={Boolean(staffUserInput.trim()) && !editingClientId}
                         minLength={4}
                         maxLength={64}
+                        autoComplete="new-password"
                         value={staffPinInput}
                         onChange={(e) => setStaffPinInput(e.target.value)}
                         placeholder={editingClientId ? 'Dejar vacío o cambiar' : 'Mín. 4 caracteres'}
@@ -6050,169 +6186,263 @@ export function AdminDashboardView({
                 )}
 
                 {managerStaffTabRole === 'cliente' ? (
-                  <div className="space-y-2.5">
+                  <div className="space-y-3">
                     <div className="flex items-center justify-between text-xs">
                       <h3 className="font-semibold text-stone-900">
-                        Clientes registrados ({managerClients.length})
+                        Clientes registrados ({totalManagerClientsCount})
                       </h3>
-                      <span className="text-stone-500">Acceso externo Panel Cliente</span>
+                      <span className="text-stone-500">Acceso externo Panel Cliente y Catálogo</span>
                     </div>
 
-                    {managerClients.length === 0 ? (
+                    {totalManagerClientsCount === 0 ? (
                       <div className="py-8 text-center border border-dashed border-stone-200 rounded-xl px-4">
                         <p className="text-xs font-medium text-stone-800">
-                          Aún no creaste clientes con acceso
+                          Aún no hay clientes registrados
                         </p>
                         <p className="text-[11px] text-stone-500 mt-1">
-                          Crea el primer cliente con su usuario y contraseña arriba para que pueda
-                          verificar sus pedidos realizados.
+                          Cuando un cliente envíe un pedido desde el catálogo o cuando lo crees
+                          arriba con usuario y contraseña, aparecerá aquí.
                         </p>
                       </div>
                     ) : (
-                      <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
-                        {managerClients.map((u) => {
-                          const clientShare = buildClientWhatsappShareData({
-                            ...u,
-                            empresa:
-                              u.empresa ||
-                              effectiveManager?.companyName ||
-                              roleInfo?.staffEmpresa ||
-                              config.storeName,
-                            managerId: u.managerId || effectiveManager?.id,
-                          });
-                          return (
-                            <div key={u.id} className="p-3.5 space-y-2 text-xs">
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                                <div className="min-w-0">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="font-semibold text-stone-900">{u.nombre}</span>
-                                    {u.clientCode && (
-                                      <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
-                                        {u.clientCode}
-                                      </span>
-                                    )}
-                                    <span
-                                      className={`font-medium ${
-                                        u.activa ? 'text-emerald-800' : 'text-rose-700'
-                                      }`}
-                                    >
-                                      {u.activa ? 'Activo' : 'Pausado'}
-                                    </span>
+                      <div className="space-y-3">
+                        {managerClients.length > 0 && (
+                          <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl">
+                            {managerClients.map((u) => {
+                              const clientShare = buildClientWhatsappShareData({
+                                ...u,
+                                empresa:
+                                  u.empresa ||
+                                  effectiveManager?.companyName ||
+                                  roleInfo?.staffEmpresa ||
+                                  config.storeName,
+                                managerId: u.managerId || effectiveManager?.id,
+                              });
+                              return (
+                                <div key={u.id} className="p-3.5 space-y-2 text-xs">
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-semibold text-stone-900">{u.nombre}</span>
+                                        {u.clientCode && (
+                                          <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
+                                            {u.clientCode}
+                                          </span>
+                                        )}
+                                        <span
+                                          className={`font-medium ${
+                                            u.activa ? 'text-emerald-800' : 'text-rose-700'
+                                          }`}
+                                        >
+                                          {u.activa ? 'Activo' : 'Pausado'}
+                                        </span>
+                                      </div>
+                                      <p className="text-stone-500 font-mono-num mt-0.5">
+                                        {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
+                                        {u.whatsappNumber && u.ruc ? ' · ' : ''}
+                                        {u.ruc ? `RUC ${u.ruc}` : ''}
+                                        {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
+                                        {u.email || ''}
+                                      </p>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                      <a
+                                        href={clientShare.whatsappUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
+                                      >
+                                        <MessageCircle className="w-3.5 h-3.5" />
+                                        Enviar por WhatsApp
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() => populateClientForm(u)}
+                                        className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                        Editar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleToggleClientUser(u)}
+                                        className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
+                                      >
+                                        {u.activa ? 'Pausar' : 'Activar'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteClientUser(u)}
+                                        aria-label={`Eliminar ${u.nombre}`}
+                                        className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    </div>
                                   </div>
-                                  <p className="text-stone-500 font-mono-num mt-0.5">
-                                    {u.whatsappNumber ? `WhatsApp: ${u.whatsappNumber}` : ''}
-                                    {u.whatsappNumber && u.ruc ? ' · ' : ''}
-                                    {u.ruc ? `RUC ${u.ruc}` : ''}
-                                    {(u.whatsappNumber || u.ruc) && u.email ? ' · ' : ''}
-                                    {u.email || ''}
-                                  </p>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                  <a
-                                    href={clientShare.whatsappUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-100"
-                                  >
-                                    <MessageCircle className="w-3.5 h-3.5" />
-                                    Enviar por WhatsApp
-                                  </a>
-                                  <button
-                                    type="button"
-                                    onClick={() => populateClientForm(u)}
-                                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 bg-stone-100 text-stone-700 rounded-lg font-medium hover:bg-stone-200"
-                                  >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                    Editar
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleToggleClientUser(u)}
-                                    className="min-h-[34px] px-2.5 py-1 border border-stone-200 rounded-lg font-medium text-stone-700 hover:bg-stone-50"
-                                  >
-                                    {u.activa ? 'Pausar' : 'Activar'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDeleteClientUser(u)}
-                                    aria-label={`Eliminar ${u.nombre}`}
-                                    className="min-h-[34px] min-w-[34px] flex items-center justify-center text-stone-400 hover:text-rose-700 rounded-lg hover:bg-stone-100"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                </div>
-                              </div>
 
-                              {(u.username || u.accessPin) && (
-                                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
-                                  <span className="inline-flex items-center gap-1 text-stone-700">
-                                    <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
-                                    Usuario:{' '}
-                                    <strong className="font-mono-num text-stone-900">
-                                      @{u.username}
-                                    </strong>
-                                  </span>
-                                  <span className="text-stone-300">·</span>
-                                  <span className="inline-flex items-center gap-1 text-stone-700">
-                                    Clave:{' '}
-                                    {u.accessPin ? (
-                                      <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
-                                        {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                  {(u.username || u.accessPin) && (
+                                    <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5">
+                                      <span className="inline-flex items-center gap-1 text-stone-700">
+                                        <KeyRound className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+                                        Usuario:{' '}
+                                        <strong className="font-mono-num text-stone-900">
+                                          @{u.username}
+                                        </strong>
                                       </span>
-                                    ) : (
-                                      <span className="text-stone-400 italic">Oculta</span>
-                                    )}
-                                  </span>
-                                  {u.accessPin && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setRevealedClientPins((prev) => ({
-                                            ...prev,
-                                            [u.id]: !prev[u.id],
-                                          }))
-                                        }
-                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
-                                      >
-                                        {revealedClientPins[u.id] ? (
-                                          <>
-                                            <EyeOff className="w-3.5 h-3.5" />
-                                            Ocultar
-                                          </>
+                                      <span className="text-stone-300">·</span>
+                                      <span className="inline-flex items-center gap-1 text-stone-700">
+                                        Clave:{' '}
+                                        {u.accessPin ? (
+                                          <span className="font-mono-num font-semibold text-stone-900 bg-white border border-stone-200 rounded px-1.5 py-0.5">
+                                            {revealedClientPins[u.id] ? u.accessPin : '••••••'}
+                                          </span>
                                         ) : (
-                                          <>
-                                            <Eye className="w-3.5 h-3.5" />
-                                            Ver
-                                          </>
+                                          <span className="text-stone-400 italic">Oculta</span>
                                         )}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleCopyText(`cli-creds-${u.id}`, clientShare.message)
-                                        }
-                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
-                                      >
-                                        {copiedKey === `cli-creds-${u.id}` ? (
-                                          <>
-                                            <Check className="w-3 h-3" />
-                                            Copiado
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Copy className="w-3 h-3" />
-                                            Copiar acceso y link
-                                          </>
-                                        )}
-                                      </button>
-                                    </>
+                                      </span>
+                                      {u.accessPin && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setRevealedClientPins((prev) => ({
+                                                ...prev,
+                                                [u.id]: !prev[u.id],
+                                              }))
+                                            }
+                                            className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-600 hover:text-stone-900 px-1.5 py-0.5 rounded hover:bg-stone-200/70"
+                                          >
+                                            {revealedClientPins[u.id] ? (
+                                              <>
+                                                <EyeOff className="w-3.5 h-3.5" />
+                                                Ocultar
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Eye className="w-3.5 h-3.5" />
+                                                Ver
+                                              </>
+                                            )}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleCopyText(`cli-creds-${u.id}`, clientShare.message)
+                                            }
+                                            className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-900 hover:underline px-1.5 py-0.5"
+                                          >
+                                            {copiedKey === `cli-creds-${u.id}` ? (
+                                              <>
+                                                <Check className="w-3 h-3" />
+                                                Copiado
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Copy className="w-3 h-3" />
+                                                Copiar acceso y link
+                                              </>
+                                            )}
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
                                   )}
                                 </div>
-                              )}
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {catalogCustomersForManager.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600">
+                              <span className="font-semibold text-stone-800">
+                                Clientes desde pedidos del catálogo ({catalogCustomersForManager.length})
+                              </span>
+                              <span>Toca «Crear acceso» para darles usuario y clave</span>
                             </div>
-                          );
-                        })}
+                            <div className="divide-y divide-stone-100 border border-emerald-200/80 bg-emerald-50/20 rounded-xl">
+                              {catalogCustomersForManager.map((cust) => {
+                                const cleanCustWa = cust.customerPhone.replace(/[^\d]/g, '');
+                                const companyName =
+                                  effectiveManager?.companyName ||
+                                  roleInfo?.staffEmpresa ||
+                                  config.storeName;
+                                const waText = [
+                                  `Hola *${cust.customerName}*, te saludamos de *${companyName}*.`,
+                                  cust.clientCode
+                                    ? `Tu código de cliente es *${cust.clientCode}* (puedes usarlo en el catálogo para autocompletar tus datos).`
+                                    : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ');
+                                const custWaUrl =
+                                  cleanCustWa.length >= 7
+                                    ? `https://wa.me/${cleanCustWa}?text=${encodeURIComponent(waText)}`
+                                    : null;
+                                return (
+                                  <div key={cust.key} className="p-3.5 space-y-2 text-xs">
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="font-semibold text-stone-900">
+                                            {cust.customerName}
+                                          </span>
+                                          {cust.clientCode && (
+                                            <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-950">
+                                              {cust.clientCode}
+                                            </span>
+                                          )}
+                                          <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-950">
+                                            Catálogo · {cust.orderCount} pedido{cust.orderCount === 1 ? '' : 's'} ({cust.lastOrderCode})
+                                          </span>
+                                        </div>
+                                        <p className="text-stone-600 font-mono-num mt-0.5">
+                                          {cust.customerPhone ? `WhatsApp: ${cust.customerPhone}` : ''}
+                                          {cust.customerPhone && cust.ruc ? ' · ' : ''}
+                                          {cust.ruc ? `RUC ${cust.ruc}` : ''}
+                                          {(cust.customerPhone || cust.ruc) && cust.customerEmail ? ' · ' : ''}
+                                          {cust.customerEmail || ''}
+                                        </p>
+                                        {cust.shippingAddress && (
+                                          <p className="text-[11px] text-stone-500 mt-0.5">
+                                            Dir.: {cust.shippingAddress} · Total acumulado:{' '}
+                                            <span className="font-mono-num font-semibold text-stone-700">
+                                              {formatMoney(cust.totalSpentCents, cust.currency)}
+                                            </span>
+                                          </p>
+                                        )}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCreateAccessFromCatalogCustomer(cust)}
+                                          className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-900 text-white rounded-lg font-semibold hover:bg-emerald-800"
+                                        >
+                                          <UserPlus className="w-3.5 h-3.5" />
+                                          Crear acceso Panel Cliente
+                                        </button>
+                                        {custWaUrl && (
+                                          <a
+                                            href={custWaUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-emerald-200 text-emerald-900 rounded-lg font-semibold hover:bg-emerald-50"
+                                          >
+                                            <MessageCircle className="w-3.5 h-3.5" />
+                                            WhatsApp
+                                          </a>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

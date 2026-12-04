@@ -1634,9 +1634,9 @@ export default async function handler(req, res) {
             const cpPayload = buildClientCodeProfileData({
               clientCode: cleanClientCode,
               customerName: nombre,
-              customerPhone: whatsappNumber,
-              ruc,
-              customerEmail: hasValidEmail ? email : undefined,
+              customerPhone: whatsappNumber || existingCodeProfile?.customerPhone || '',
+              ruc: ruc || existingCodeProfile?.ruc || '',
+              customerEmail: hasValidEmail ? email : existingCodeProfile?.customerEmail,
               shippingAddress: existingCodeProfile?.shippingAddress,
               locationUrl: existingCodeProfile?.locationUrl,
               locationLat: existingCodeProfile?.locationLat,
@@ -1659,7 +1659,9 @@ export default async function handler(req, res) {
                       ...(cpPayload.locationUrl ? ['locationUrl'] : []),
                       ...(cpPayload.locationLat !== undefined ? ['locationLat'] : []),
                       ...(cpPayload.locationLng !== undefined ? ['locationLng'] : []),
-                      ...(cpPayload.managerOwnerEmail ? ['managerOwnerEmail'] : []),
+                      ...(existingCodeProfile.managerId && cpPayload.managerOwnerEmail
+                        ? ['managerOwnerEmail']
+                        : []),
                     ],
                   }
                 : {}),
