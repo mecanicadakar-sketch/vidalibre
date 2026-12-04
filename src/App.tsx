@@ -140,6 +140,8 @@ interface ToastAlert {
   id: string;
   title: string;
   body: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 function readStoredClientSessionMeta(): AdminRoleInfo | null {
@@ -321,13 +323,21 @@ export default function App() {
     }
   }, [user, managerToken]);
 
-  const pushToast = useCallback((title: string, body: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [{ id, title, body }, ...prev].slice(0, 3));
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 6500);
-  }, []);
+  const pushToast = useCallback(
+    (title: string, body: string, action?: { label: string; onClick: () => void }) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) =>
+        [
+          { id, title, body, actionLabel: action?.label, onAction: action?.onClick },
+          ...prev,
+        ].slice(0, 3)
+      );
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, action ? 9500 : 6500);
+    },
+    []
+  );
 
   const handleClientAuthenticated = useCallback(
     (token: string, meta: AdminRoleInfo, _persistence: SessionPersistenceMode) => {
@@ -687,7 +697,7 @@ export default function App() {
     return map;
   }, [cart]);
 
-  function addItemToCart(product: Product, quantity = 1) {
+  function addItemToCart(product: Product, quantity = 1, silentToast = false) {
     if (!product?.id) return;
     setCart((prev) => {
       const existing = prev.find((item) => item?.product?.id === product.id);
@@ -700,7 +710,13 @@ export default function App() {
       }
       return [...prev, { product, quantity: Math.min(product.stock, quantity) }];
     });
-    pushToast('Producto seleccionado', `${quantity}× ${product.name}`);
+    if (!silentToast) {
+      pushToast(
+        `Agregado: ${quantity}× ${product.name}`,
+        'Aún falta enviar por WhatsApp. Abre el Carrito si ya no vas a seguir eligiendo otros productos.',
+        { label: 'Abrir carrito', onClick: () => setCartOpen(true) }
+      );
+    }
   }
 
   function handleSelectProduct(product: Product, quantity = 1) {
@@ -712,27 +728,34 @@ export default function App() {
     addItemToCart(product, quantity);
   }
 
-  function handleSaveBillingProfile(profile: BillingProfile) {
+  function handleSaveBillingProfile(profile: BillingProfile, openCartAfter = false) {
     setBillingProfile(profile);
     if (profile.clientCode) {
       setActiveClientCode(profile.clientCode);
     }
     setBillingModalOpen(false);
+    const hadPending = Boolean(pendingProduct);
     if (pendingProduct) {
-      addItemToCart(pendingProduct.product, pendingProduct.quantity);
+      addItemToCart(pendingProduct.product, pendingProduct.quantity, true);
       setPendingProduct(null);
+    }
+
+    if (openCartAfter) {
+      setCartOpen(true);
       pushToast(
-        profile.clientCode
-          ? `Cliente ${profile.clientCode} · Pedido ${profile.orderCode}`
-          : `Pedido ${profile.orderCode} habilitado`,
-        'Ya puedes seguir seleccionando productos.'
+        'Producto agregado al Carrito',
+        'Aún falta enviar por WhatsApp: confirma tu pedido para enviarlo a la empresa.'
+      );
+    } else if (hadPending || cart.length > 0) {
+      pushToast(
+        'Datos guardados · Falta enviar por WhatsApp',
+        'Tu selección aún no se envió. Abre el Carrito si ya no vas a seguir seleccionando otros productos.',
+        { label: 'Abrir carrito', onClick: () => setCartOpen(true) }
       );
     } else {
       pushToast(
         'Datos guardados',
-        profile.clientCode
-          ? `N° de Cliente asignado: ${profile.clientCode}`
-          : `Facturación lista para ${profile.customerName}`
+        'Elige tus productos y recuerda abrir el Carrito al terminar para enviar el pedido por WhatsApp.'
       );
     }
   }
@@ -854,6 +877,7 @@ export default function App() {
     setCustomerOrderToken(payload.accessToken);
     setCustomerWhatsappUrl(payload.whatsappOrderUrl);
     setView('tracking');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
 
     const preservedManagerId = activeManagerId || staffManager?.id || clientSessionMeta?.manager?.id || payload.order.managerId;
     const urlParams = new URLSearchParams({
@@ -1615,9 +1639,21 @@ export default function App() {
             >
               <div className="flex items-start gap-3">
                 <Bell className="w-4 h-4 text-emerald-400 mt-0.5 shrink-0" />
-                <div>
+                <div className="min-w-0">
                   <p className="text-xs font-semibold">{toast.title}</p>
-                  <p className="text-xs text-stone-300 mt-0.5">{toast.body}</p>
+                  <p className="text-xs text-stone-300 mt-0.5 leading-relaxed">{toast.body}</p>
+                  {toast.actionLabel && toast.onAction && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        toast.onAction?.();
+                        setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-stone-950 bg-emerald-400 rounded-lg hover:bg-emerald-300 transition-colors"
+                    >
+                      {toast.actionLabel}
+                    </button>
+                  )}
                 </div>
               </div>
               <button

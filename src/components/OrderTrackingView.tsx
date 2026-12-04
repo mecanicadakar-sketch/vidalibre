@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
   Check,
@@ -62,6 +62,11 @@ export function OrderTrackingView({
   const [pushState, setPushState] = useState<'idle' | 'active' | 'denied'>('idle');
   const [pushInfo, setPushInfo] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [whatsappClicked, setWhatsappClicked] = useState(false);
+
+  useEffect(() => {
+    setWhatsappClicked(false);
+  }, [order?.id]);
 
   if (!order) {
     return (
@@ -119,6 +124,43 @@ export function OrderTrackingView({
 
   return (
     <section className="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10 pb-24 md:pb-12 space-y-6 sm:space-y-8">
+      {whatsappOrderUrl && order.status === 'pending_payment' && (
+        <div
+          className={`rounded-2xl p-5 sm:p-6 border flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+            whatsappClicked
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : 'bg-emerald-900 border-emerald-950 text-white shadow-sm'
+          }`}
+        >
+          <div className="space-y-1">
+            <p className="text-sm sm:text-base font-semibold">
+              {whatsappClicked
+                ? 'WhatsApp abierto para enviar tu pedido'
+                : '¡Pedido registrado! Último paso: envíalo por WhatsApp'}
+            </p>
+            <p className={`text-xs sm:text-sm ${whatsappClicked ? 'text-emerald-800' : 'text-emerald-100'}`}>
+              {whatsappClicked
+                ? `Si no se completó el envío, puedes volver a abrir el mensaje con tu pedido ${order.orderCode}.`
+                : `Tu pedido ${order.orderCode} quedó guardado, pero aún debes tocar el botón para enviarlo por WhatsApp a ${order.managerCompany || 'la empresa'}.`}
+            </p>
+          </div>
+          <a
+            href={whatsappOrderUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => setWhatsappClicked(true)}
+            className={`min-h-[48px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 ${
+              whatsappClicked
+                ? 'bg-emerald-900 text-white hover:bg-emerald-800'
+                : 'bg-white text-emerald-950 hover:bg-stone-100'
+            }`}
+          >
+            <MessageCircle className="w-4 h-4 text-emerald-700" />
+            {whatsappClicked ? 'Reenviar por WhatsApp' : 'Enviar pedido por WhatsApp ahora'}
+          </a>
+        </div>
+      )}
+
       {/* Header Summary */}
       <div className="bg-white border border-stone-200 rounded-2xl p-5 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
         <div>

@@ -81,6 +81,7 @@ export function CartCheckoutDrawer({
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [showCustomerFields, setShowCustomerFields] = useState(!billingProfile);
 
   useEffect(() => {
     if (!billingProfile) return;
@@ -96,7 +97,8 @@ export function CartCheckoutDrawer({
     setLocationUrl(billingProfile.locationUrl || '');
     setLocationLat(billingProfile.locationLat);
     setLocationLng(billingProfile.locationLng);
-  }, [billingProfile]);
+    setShowCustomerFields(false);
+  }, [billingProfile, open]);
 
   if (!open) return null;
 
@@ -417,100 +419,133 @@ export function CartCheckoutDrawer({
 
               {/* Customer Billing Form */}
               <form id="checkout-order-form" onSubmit={handleSubmit} className="space-y-4">
-                <h3 className="text-sm font-semibold text-stone-900">
-                  Datos de facturación y entrega
-                </h3>
-
-                <div>
-                  <label className="block text-xs font-medium text-stone-700 mb-1">
-                    Nombre o Razón Social *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={120}
-                    value={customerName}
-                    onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="Ej. Comercial Dakar S.A."
-                    className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
-                  />
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-stone-900">
+                    Datos de facturación y entrega
+                  </h3>
+                  {billingProfile && (
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomerFields((prev) => !prev)}
+                      className="text-xs font-semibold text-emerald-900 hover:underline px-2 py-1 rounded-lg hover:bg-emerald-50"
+                    >
+                      {showCustomerFields ? 'Ocultar edición' : 'Modificar datos'}
+                    </button>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Teléfono WhatsApp *
-                    </label>
-                    <input
-                      type="tel"
-                      inputMode="tel"
-                      required
-                      minLength={7}
-                      maxLength={24}
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="+595 981 123 456"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
-                    />
+                {billingProfile && !showCustomerFields ? (
+                  <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 space-y-1 text-xs text-stone-600">
+                    <p className="text-sm font-semibold text-stone-900">
+                      {customerName}
+                      {billingProfile.clientCode ? (
+                        <span className="ml-2 text-xs font-mono-num text-emerald-900">
+                          · {billingProfile.clientCode}
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="font-mono-num">
+                      WhatsApp: {customerPhone} · RUC/CI: {ruc}
+                    </p>
+                    <p>
+                      Entrega: {shippingAddress.trim() || 'A coordinar por WhatsApp'}
+                      {locationUrl.trim() ? ' · Ubicación GPS adjunta' : ''}
+                    </p>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      RUC / Cédula *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={4}
-                      maxLength={32}
-                      value={ruc}
-                      onChange={(e) => setRuc(e.target.value)}
-                      placeholder="Ej. 80012345-6"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
-                    />
-                  </div>
-                </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700 mb-1">
+                        Nombre o Razón Social *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        maxLength={120}
+                        value={customerName}
+                        onChange={(e) => setCustomerName(e.target.value)}
+                        placeholder="Ej. Comercial Dakar S.A."
+                        className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
+                      />
+                    </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Dirección de envío (opcional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={300}
-                      value={shippingAddress}
-                      onChange={(e) => setShippingAddress(e.target.value)}
-                      placeholder="A coordinar por WhatsApp"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700 mb-1">
-                      Correo electrónico (opcional)
-                    </label>
-                    <input
-                      type="email"
-                      value={customerEmail}
-                      onChange={(e) => setCustomerEmail(e.target.value)}
-                      placeholder="cliente@correo.com"
-                      className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
-                    />
-                  </div>
-                </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Teléfono WhatsApp *
+                        </label>
+                        <input
+                          type="tel"
+                          inputMode="tel"
+                          required
+                          minLength={7}
+                          maxLength={24}
+                          value={customerPhone}
+                          onChange={(e) => setCustomerPhone(e.target.value)}
+                          placeholder="+595 981 123 456"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          RUC / Cédula *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={4}
+                          maxLength={32}
+                          value={ruc}
+                          onChange={(e) => setRuc(e.target.value)}
+                          placeholder="Ej. 80012345-6"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl font-mono-num focus:outline-none focus:border-emerald-800"
+                        />
+                      </div>
+                    </div>
 
-                <CustomerLocationPicker
-                  compact
-                  locationUrl={locationUrl}
-                  locationLat={locationLat}
-                  locationLng={locationLng}
-                  quotaExceeded={mapsQuotaExceeded}
-                  onChange={(next) => {
-                    setLocationUrl(next.locationUrl);
-                    setLocationLat(next.locationLat);
-                    setLocationLng(next.locationLng);
-                  }}
-                />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Dirección de envío (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={300}
+                          value={shippingAddress}
+                          onChange={(e) => setShippingAddress(e.target.value)}
+                          placeholder="A coordinar por WhatsApp"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1">
+                          Correo electrónico (opcional)
+                        </label>
+                        <input
+                          type="email"
+                          value={customerEmail}
+                          onChange={(e) => setCustomerEmail(e.target.value)}
+                          placeholder="cliente@correo.com"
+                          className="w-full min-h-[44px] px-3.5 py-2.5 text-base sm:text-sm border border-stone-200 rounded-xl focus:outline-none focus:border-emerald-800"
+                        />
+                      </div>
+                    </div>
+
+                    <CustomerLocationPicker
+                      compact
+                      locationUrl={locationUrl}
+                      locationLat={locationLat}
+                      locationLng={locationLng}
+                      quotaExceeded={mapsQuotaExceeded}
+                      onChange={(next) => {
+                        setLocationUrl(next.locationUrl);
+                        setLocationLat(next.locationLat);
+                        setLocationLng(next.locationLng);
+                      }}
+                    />
+                  </>
+                )}
 
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1">

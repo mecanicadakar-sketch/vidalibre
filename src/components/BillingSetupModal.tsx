@@ -19,7 +19,7 @@ interface BillingSetupModalProps {
   pendingProduct: { product: Product; quantity: number } | null;
   mapsQuotaExceeded?: boolean;
   onClose: () => void;
-  onSaveProfile: (profile: BillingProfile) => void;
+  onSaveProfile: (profile: BillingProfile, openCartAfter?: boolean) => void;
 }
 
 function formatReadableDate(iso: string): string {
@@ -221,8 +221,7 @@ export function BillingSetupModal({
     }
   }
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submitBillingProfile(openCartAfter: boolean) {
     const cleanName = customerName.trim();
     const cleanPhone = customerPhone.trim();
     const cleanRuc = ruc.trim();
@@ -261,18 +260,21 @@ export function BillingSetupModal({
       };
       saveLocalCustomerProfile(customerRecord);
       void createPublicCustomerInFirestore(customerRecord);
-      onSaveProfile({
-        clientCode: localCode,
-        orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
-        billingDate,
-        customerName: cleanName,
-        customerPhone: cleanPhone,
-        ruc: cleanRuc,
-        shippingAddress: cleanAddress || undefined,
-        locationUrl: cleanLocationUrl || undefined,
-        locationLat,
-        locationLng,
-      });
+      onSaveProfile(
+        {
+          clientCode: localCode,
+          orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
+          billingDate,
+          customerName: cleanName,
+          customerPhone: cleanPhone,
+          ruc: cleanRuc,
+          shippingAddress: cleanAddress || undefined,
+          locationUrl: cleanLocationUrl || undefined,
+          locationLat,
+          locationLng,
+        },
+        openCartAfter
+      );
     };
 
     setSavingProfile(true);
@@ -316,23 +318,31 @@ export function BillingSetupModal({
       if (data.source === 'express_store') {
         void createPublicCustomerInFirestore(data.customer);
       }
-      onSaveProfile({
-        clientCode: data.customer.clientCode,
-        orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
-        billingDate,
-        customerName: data.customer.customerName,
-        customerPhone: data.customer.customerPhone,
-        ruc: data.customer.ruc,
-        shippingAddress: data.customer.shippingAddress,
-        locationUrl: data.customer.locationUrl || cleanLocationUrl || undefined,
-        locationLat: data.customer.locationLat ?? locationLat,
-        locationLng: data.customer.locationLng ?? locationLng,
-      });
+      onSaveProfile(
+        {
+          clientCode: data.customer.clientCode,
+          orderCode: orderCode || `PED-${Math.floor(1000 + Math.random() * 9000)}`,
+          billingDate,
+          customerName: data.customer.customerName,
+          customerPhone: data.customer.customerPhone,
+          ruc: data.customer.ruc,
+          shippingAddress: data.customer.shippingAddress,
+          locationUrl: data.customer.locationUrl || cleanLocationUrl || undefined,
+          locationLat: data.customer.locationLat ?? locationLat,
+          locationLng: data.customer.locationLng ?? locationLng,
+        },
+        openCartAfter
+      );
     } catch {
       completeLocalFallback();
     } finally {
       setSavingProfile(false);
     }
+  }
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void submitBillingProfile(Boolean(pendingProduct));
   }
 
   return (
@@ -567,19 +577,42 @@ export function BillingSetupModal({
         </form>
 
         {/* Sticky Bottom Action */}
-        <div className="px-4 sm:px-6 pt-3.5 pb-[calc(0.95rem+env(safe-area-inset-bottom))] sm:py-4 border-t border-stone-200 bg-stone-50 shrink-0">
-          <button
-            type="submit"
-            form="billing-setup-form"
-            disabled={savingProfile}
-            className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 active:scale-[0.99] disabled:opacity-60 transition-all"
-          >
-            {savingProfile
-              ? 'Asignando número de cliente...'
-              : pendingProduct
-                ? 'Guardar datos y habilitar selección'
-                : 'Guardar datos de facturación'}
-          </button>
+        <div className="px-4 sm:px-6 pt-3 pb-[calc(0.95rem+env(safe-area-inset-bottom))] sm:py-4 border-t border-stone-200 bg-stone-50 shrink-0 space-y-2.5">
+          <p className="text-[11px] leading-snug text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            {pendingProduct
+              ? 'Al guardar tus datos, el pedido aún falta enviarse por WhatsApp. Si no agregarás otros productos, abre el Carrito directo; si quieres seguir eligiendo, vuelve al catálogo y abre el Carrito al terminar.'
+              : 'Al guardar tus datos quedarás listo para elegir productos; recuerda abrir el Carrito al finalizar para enviarlo por WhatsApp.'}
+          </p>
+
+          {pendingProduct ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="submit"
+                form="billing-setup-form"
+                disabled={savingProfile}
+                className="w-full min-h-[46px] py-2.5 px-4 text-xs sm:text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 active:scale-[0.99] disabled:opacity-60 transition-all"
+              >
+                {savingProfile ? 'Guardando...' : 'Guardar y abrir Carrito'}
+              </button>
+              <button
+                type="button"
+                disabled={savingProfile}
+                onClick={() => void submitBillingProfile(false)}
+                className="w-full min-h-[46px] py-2.5 px-4 text-xs sm:text-sm font-semibold text-emerald-950 bg-white border border-stone-300 rounded-xl hover:bg-stone-100 active:scale-[0.99] disabled:opacity-60 transition-all"
+              >
+                Guardar y seguir eligiendo
+              </button>
+            </div>
+          ) : (
+            <button
+              type="submit"
+              form="billing-setup-form"
+              disabled={savingProfile}
+              className="w-full min-h-[48px] py-3 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 active:scale-[0.99] disabled:opacity-60 transition-all"
+            >
+              {savingProfile ? 'Asignando número de cliente...' : 'Guardar datos de facturación'}
+            </button>
+          )}
         </div>
       </div>
     </div>
