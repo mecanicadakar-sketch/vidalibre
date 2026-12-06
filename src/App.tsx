@@ -35,6 +35,8 @@ import { formatMoney } from './lib/format.ts';
 import {
   loadPublicCatalogFromFirestore,
   lookupOrderTrackingFromFirestore,
+  resolveFirestoreRoleForUser,
+  subscribeToFirestoreOrders,
 } from './lib/firestoreSync.ts';
 import {
   playOrderNotificationSound,
@@ -876,12 +878,18 @@ export default function App() {
       for (const order of notifyList.slice(0, 3)) {
         const title = `Nuevo pedido · ${order.orderCode}`;
         const body = `${order.customerName} — ${formatMoney(order.totalCents, order.currency)}`;
-        pushToast(title, body);
+        pushToast(
+          title,
+          body,
+          !isExternalClientApp
+            ? { label: 'Ir al pedido nuevo', onClick: () => setView('admin') }
+            : undefined
+        );
         showLocalBrowserNotification(title, body, '/?vista=admin', `order-${order.id}`);
       }
       playOrderNotificationSound();
     },
-    [pushToast, readSeenOrderIds, writeSeenOrderIds]
+    [pushToast, readSeenOrderIds, writeSeenOrderIds, isExternalClientApp]
   );
 
   function handleOrderCreated(payload: {
@@ -1134,6 +1142,95 @@ export default function App() {
     [notifyForUnseenOrders]
   );
 
+  const isStaffAuthenticated =
+    !isExternalClientApp &&
+    (Boolean(user) || Boolean(managerToken)) &&
+    clientSessionMeta?.role !== 'cliente';
+  const unattendedNewOrders = useMemo(
+    () =>
+      isStaffAuthenticated
+        ? adminOrders.filter((o) => o && o.status === 'pending_payment')
+        : [],
+    [isStaffAuthenticated, adminOrders]
+  );
+  const newestUnattendedOrder = unattendedNewOrders[0] || null;
+  const productsBgRef = useRef(products);
+  productsBgRef.current = products;
+  const handleRealtimeOrdersBgRef = useRef(handleRealtimeFirestoreOrders);
+  handleRealtimeOrdersBgRef.current = handleRealtimeFirestoreOrders;
+
+  useEffect(() => {
+    if (!isStaffAuthenticated || view === 'admin') return;
+    let cancelled = false;
+    let unsubFirestore: (() => void) | null = null;
+    let pollTimer: number | null = null;
+
+    if (managerToken?.startsWith('vl_')) {
+      const pollInbox = async () => {
+        if (cancelled) return;
+        try {
+          const res = await apiFetch('/api/orders', {
+            headers: { Authorization: `Bearer ${managerToken}` },
+          });
+          const ct = res.headers.get('content-type') || '';
+          if (!res.ok || !ct.includes('application/json') || cancelled) return;
+          const payload = (await res.json()) as { orders?: Order[] };
+          if (Array.isArray(payload.orders) && payload.orders.length > 0 && !cancelled) {
+            handleRealtimeOrdersBgRef.current(payload.orders, []);
+          }
+        } catch {
+          // Non-fatal background poll
+        }
+      };
+      void pollInbox();
+      pollTimer = window.setInterval(() => {
+        void pollInbox();
+      }, 15000);
+    } else if (user && user.emailVerified) {
+      void resolveFirestoreRoleForUser(user, {
+        storeName: config.storeName,
+        whatsappNumber: config.whatsappNumber,
+      })
+        .then((res) => {
+          if (cancelled || !res.roleInfo || res.roleInfo.role === 'cliente') return;
+          const isSuperAdminRole = res.roleInfo.role === 'super_admin';
+          const mgrId = res.roleInfo.manager?.id || staffManager?.id || null;
+          const targetUid =
+            res.roleInfo.role === 'personal'
+              ? res.roleInfo.manager?.managerUid || user.uid
+              : user.uid;
+          unsubFirestore = subscribeToFirestoreOrders({
+            isSuperAdmin: isSuperAdminRole,
+            userUid: targetUid,
+            managerId: mgrId,
+            getProducts: () => productsBgRef.current,
+            fallbackCurrency: config.currency,
+            onOrdersUpdate: (orders, added) => {
+              if (!cancelled) {
+                handleRealtimeOrdersBgRef.current(orders, added);
+              }
+            },
+          });
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      unsubFirestore?.();
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+    };
+  }, [
+    isStaffAuthenticated,
+    view,
+    managerToken,
+    user,
+    staffManager?.id,
+    config.storeName,
+    config.whatsappNumber,
+    config.currency,
+  ]);
+
   const brandingManager: PublicManagerProfile | null =
     activeManager || staffManager || clientSessionMeta?.manager || null;
   const effectiveManagerId =
@@ -1264,11 +1361,16 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setView('admin')}
-                className={`transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
+                className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 hover:text-stone-900 ${
                   view === 'admin' ? 'text-stone-900 underline underline-offset-4' : ''
                 }`}
               >
-                Panel Admin
+                <span>Panel Admin</span>
+                {unattendedNewOrders.length > 0 && (
+                  <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-emerald-900 text-white font-mono-num text-[11px] font-semibold">
+                    {unattendedNewOrders.length}
+                  </span>
+                )}
               </button>
             )}
           </nav>
@@ -1305,6 +1407,31 @@ export default function App() {
 
       {/* Main Viewport */}
       <main className="flex-1 pb-20 md:pb-0">
+        {view !== 'admin' && !isExternalClientApp && newestUnattendedOrder && (
+          <div className="bg-emerald-900 text-white px-4 sm:px-6 py-2.5">
+            <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bell className="w-4 h-4 text-emerald-300 shrink-0" />
+                <span className="truncate">
+                  <strong>
+                    {unattendedNewOrders.length === 1
+                      ? '¡Llegó un pedido nuevo!'
+                      : `${unattendedNewOrders.length} pedidos nuevos por procesar:`}
+                  </strong>{' '}
+                  {newestUnattendedOrder.orderCode} · {newestUnattendedOrder.customerName} (
+                  {formatMoney(newestUnattendedOrder.totalCents, newestUnattendedOrder.currency)})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setView('admin')}
+                className="px-3 py-1 rounded-lg bg-white text-emerald-950 font-semibold hover:bg-emerald-100 transition-colors shrink-0"
+              >
+                Ir a Mis Pedidos
+              </button>
+            </div>
+          </div>
+        )}
         {(view === 'catalog' || (catalogOnlyMode && view !== 'tracking')) && (
           <CatalogView
             config={config}
@@ -1502,12 +1629,14 @@ export default function App() {
           <button
             type="button"
             onClick={() => setView('admin')}
-            className={`min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
+            className={`relative min-h-[56px] px-1 flex flex-col items-center justify-center gap-1 ${
               view === 'admin' ? 'text-emerald-900 font-semibold' : 'text-stone-500'
             }`}
           >
             <Shield className="w-5 h-5" />
-            <span className="text-[10px] leading-none truncate max-w-full">Admin</span>
+            <span className="text-[10px] leading-none truncate max-w-full">
+              {unattendedNewOrders.length > 0 ? `Admin (${unattendedNewOrders.length})` : 'Admin'}
+            </span>
           </button>
         )}
       </nav>

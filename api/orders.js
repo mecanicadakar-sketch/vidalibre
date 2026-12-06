@@ -1623,12 +1623,35 @@ export default async function handler(req, res) {
             : caller.role === 'personal'
               ? mgrDoc?.managerUid || caller.uid
               : caller.uid;
-        const orderDocs = await firestoreRestRunQuery(
-          'orders',
-          filterUid ? [{ field: 'managerUid', op: 'EQUAL', value: String(filterUid) }] : [],
-          caller.rawToken,
-          250
-        );
+        const cleanMgrId = caller.managerId ? sanitizeId(caller.managerId) : '';
+        let orderDocs = [];
+        if (caller.role === 'super_admin') {
+          orderDocs = await firestoreRestRunQuery('orders', [], caller.rawToken, 250);
+        } else {
+          const [byUidDocs, byMgrDocs] = await Promise.all([
+            filterUid
+              ? firestoreRestRunQuery(
+                  'orders',
+                  [{ field: 'managerUid', op: 'EQUAL', value: String(filterUid) }],
+                  caller.rawToken,
+                  250
+                ).catch(() => [])
+              : Promise.resolve([]),
+            cleanMgrId
+              ? firestoreRestRunQuery(
+                  'orders',
+                  [{ field: 'managerId', op: 'EQUAL', value: cleanMgrId }],
+                  caller.rawToken,
+                  250
+                ).catch(() => [])
+              : Promise.resolve([]),
+          ]);
+          const byId = new Map();
+          for (const d of [...byUidDocs, ...byMgrDocs]) {
+            if (d?.id) byId.set(String(d.id), d);
+          }
+          orderDocs = Array.from(byId.values());
+        }
         const orders = orderDocs
           .map((d) => mapDocToOrder(d, productLookup, fallbackCurrency, managerLookup))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));

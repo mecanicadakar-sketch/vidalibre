@@ -12,6 +12,8 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
@@ -258,7 +260,18 @@ export async function syncPublicManagerToFirestore(manager: Manager): Promise<vo
       if (!payload.managerUid && typeof existingData.managerUid === 'string') {
         payload.managerUid = existingData.managerUid;
       }
-      await updateDoc(docRef, payload);
+      try {
+        await updateDoc(docRef, payload);
+      } catch (fullErr) {
+        if (payload.managerUid && existingData.managerUid !== payload.managerUid) {
+          await updateDoc(docRef, {
+            managerUid: payload.managerUid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          throw fullErr;
+        }
+      }
     } else {
       await setDoc(docRef, payload);
     }
@@ -1742,30 +1755,57 @@ export async function lookupFirestoreManagerByEmail(email: string): Promise<Mana
   try {
     const q = query(collection(db, 'managers'), where('ownerEmail', '==', cleanEmail));
     const snap = await getDocs(q);
+    const currentUid =
+      auth.currentUser && auth.currentUser.emailVerified ? auth.currentUser.uid : undefined;
     for (const docSnap of snap.docs) {
       const d = docSnap.data();
       if (d.active === false) {
         return { manager: null, status: 'inactive' };
       }
+      const fallbackManagerId = String(d.id || docSnap.id);
+      const fallbackMgr: Manager = {
+        id: fallbackManagerId,
+        username: typeof d.username === 'string' ? d.username : undefined,
+        ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
+        managerName: String(d.managerName || 'Gerente'),
+        companyName: String(d.companyName || 'Sucursal'),
+        companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
+        logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
+        whatsappNumber: String(d.whatsappNumber || '+595975635770'),
+        paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
+        bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
+        bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
+        bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
+        active: Boolean(d.active),
+        managerUid: typeof d.managerUid === 'string' ? d.managerUid : currentUid,
+        createdAt: timestampToIso(d.createdAt),
+        updatedAt: timestampToIso(d.updatedAt),
+      };
+      if (currentUid) {
+        if (d.managerUid !== currentUid) {
+          try {
+            await updateDoc(doc(db, 'managers', fallbackManagerId), {
+              managerUid: currentUid,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-fatal
+          }
+          await syncPublicManagerToFirestore({ ...fallbackMgr, managerUid: currentUid });
+        } else {
+          try {
+            const pmSnap = await getDoc(doc(db, 'publicManagers', sanitizeId(fallbackManagerId)));
+            if (!pmSnap.exists() || pmSnap.data().managerUid !== currentUid) {
+              await syncPublicManagerToFirestore({ ...fallbackMgr, managerUid: currentUid });
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
       return {
         status: 'found',
-        manager: {
-          id: String(d.id || docSnap.id),
-          username: typeof d.username === 'string' ? d.username : undefined,
-          ownerEmail: typeof d.ownerEmail === 'string' ? d.ownerEmail : cleanEmail,
-          managerName: String(d.managerName || 'Gerente'),
-          companyName: String(d.companyName || 'Sucursal'),
-          companyRuc: typeof d.companyRuc === 'string' ? d.companyRuc : undefined,
-          logoUrl: typeof d.logoUrl === 'string' && d.logoUrl.trim() ? d.logoUrl.trim() : undefined,
-          whatsappNumber: String(d.whatsappNumber || '+595975635770'),
-          paymentAlias: typeof d.paymentAlias === 'string' ? d.paymentAlias : undefined,
-          bankName: typeof d.bankName === 'string' ? d.bankName : undefined,
-          bankAccountNumber: typeof d.bankAccountNumber === 'string' ? d.bankAccountNumber : undefined,
-          bankAccountHolder: typeof d.bankAccountHolder === 'string' ? d.bankAccountHolder : undefined,
-          active: Boolean(d.active),
-          createdAt: timestampToIso(d.createdAt),
-          updatedAt: timestampToIso(d.updatedAt),
-        },
+        manager: fallbackMgr,
       };
     }
     return { manager: null, status: nonPermissionError ? 'error' : 'not_found', detail: nonPermissionError };
@@ -2001,60 +2041,116 @@ function mapFirestoreOrderDoc(
 export function subscribeToFirestoreOrders(params: {
   isSuperAdmin: boolean;
   userUid: string | null;
+  managerId?: string | null;
   products?: Product[];
   getProducts?: () => Product[];
   fallbackCurrency: CurrencyCode;
   onOrdersUpdate: (orders: Order[], addedOrders: Order[]) => void;
 }): () => void {
-  const { isSuperAdmin, userUid, products = [], getProducts, fallbackCurrency, onOrdersUpdate } =
-    params;
-  if (!isSuperAdmin && !userUid) {
+  const {
+    isSuperAdmin,
+    userUid,
+    managerId,
+    products = [],
+    getProducts,
+    fallbackCurrency,
+    onOrdersUpdate,
+  } = params;
+  const cleanManagerId = managerId ? sanitizeId(managerId) : '';
+  if (!isSuperAdmin && !userUid && !cleanManagerId) {
     return () => {};
   }
-  const ordersQuery = isSuperAdmin
-    ? collection(db, 'orders')
-    : query(collection(db, 'orders'), where('managerUid', '==', userUid!));
 
-  let initialized = false;
+  const queriesToWatch: { key: string; q: Query<DocumentData> }[] =
+    isSuperAdmin
+      ? [{ key: 'all', q: collection(db, 'orders') }]
+      : [
+          ...(userUid
+            ? [{ key: 'uid', q: query(collection(db, 'orders'), where('managerUid', '==', userUid)) }]
+            : []),
+          ...(cleanManagerId
+            ? [
+                {
+                  key: 'mgr',
+                  q: query(collection(db, 'orders'), where('managerId', '==', cleanManagerId)),
+                },
+              ]
+            : []),
+        ];
+
+  const sourceBuckets = new Map<string, Map<string, Order>>();
+  const initializedBuckets = new Set<string>();
   const knownIds = new Set<string>();
 
-  return onSnapshot(
-    ordersQuery,
-    (snapshot) => {
-      const currentProducts = getProducts ? getProducts() : products;
-      const productLookup = new Map<string, Product>(
-        (currentProducts || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
-      );
-      const mapped = snapshot.docs
-        .map((docSnap) => mapFirestoreOrderDoc(docSnap, productLookup, fallbackCurrency))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const emitMerged = (bucketKey: string, docsAddedIds: string[]) => {
+    const merged = new Map<string, Order>();
+    for (const bucket of sourceBuckets.values()) {
+      for (const [oid, ord] of bucket.entries()) {
+        if (!merged.has(oid)) {
+          merged.set(oid, ord);
+        }
+      }
+    }
+    const sorted = Array.from(merged.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    const addedOrders: Order[] = [];
+    if (!initializedBuckets.has(bucketKey)) {
+      for (const o of sorted) knownIds.add(o.id);
+      initializedBuckets.add(bucketKey);
+    } else {
+      for (const addedId of docsAddedIds) {
+        if (!knownIds.has(addedId)) {
+          const added = merged.get(addedId);
+          if (added) addedOrders.push(added);
+        }
+      }
+      for (const o of sorted) knownIds.add(o.id);
+    }
+    onOrdersUpdate(sorted, addedOrders);
+  };
 
-      const addedOrders: Order[] = [];
-      if (!initialized) {
-        for (const o of mapped) knownIds.add(o.id);
-        initialized = true;
-      } else {
+  const unsubs = queriesToWatch.map(({ key, q }) =>
+    onSnapshot(
+      q,
+      (snapshot) => {
+        const currentProducts = getProducts ? getProducts() : products;
+        const productLookup = new Map<string, Product>(
+          (currentProducts || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+        );
+        const bucket = new Map<string, Order>();
+        for (const docSnap of snapshot.docs) {
+          const mapped = mapFirestoreOrderDoc(docSnap, productLookup, fallbackCurrency);
+          bucket.set(mapped.id, mapped);
+        }
+        sourceBuckets.set(key, bucket);
+
+        const docsAddedIds: string[] = [];
         for (const change of snapshot.docChanges()) {
-          if (change.type === 'added' && !knownIds.has(change.doc.id)) {
-            const added = mapped.find((o) => o?.id === change.doc.id);
-            if (added) addedOrders.push(added);
+          if (change.type === 'added') {
+            docsAddedIds.push(change.doc.id);
           }
         }
-        for (const o of mapped) knownIds.add(o.id);
+        emitMerged(key, docsAddedIds);
+      },
+      (err) => {
+        console.warn(`Error en suscripción en tiempo real a pedidos (${key}):`, err);
       }
-
-      onOrdersUpdate(mapped, addedOrders);
-    },
-    (err) => {
-      console.warn('Error en suscripción en tiempo real a pedidos de Firestore:', err);
-    }
+    )
   );
+
+  return () => {
+    for (const unsub of unsubs) {
+      unsub();
+    }
+  };
 }
 
 export async function loadAdminDashboardFromFirestore(params: {
   isSuperAdmin: boolean;
   userEmail: string | null;
   managerUid?: string | null;
+  managerId?: string | null;
   fallbackConfig: StoreConfig;
   fallbackProducts: Product[];
 }): Promise<{
@@ -2064,7 +2160,7 @@ export async function loadAdminDashboardFromFirestore(params: {
   orders: Order[];
   customers: CustomerProfile[];
 }> {
-  const { isSuperAdmin, userEmail, managerUid, fallbackConfig, fallbackProducts } = params;
+  const { isSuperAdmin, userEmail, managerUid, managerId, fallbackConfig, fallbackProducts } = params;
 
   let loadedConfig: StoreConfig = fallbackConfig;
   try {
@@ -2165,16 +2261,42 @@ export async function loadAdminDashboardFromFirestore(params: {
 
   let loadedOrders: Order[] = [];
   const targetOrderUid = managerUid || auth.currentUser?.uid || null;
-  try {
-    const ordersSnap = isSuperAdmin
-      ? await getDocs(collection(db, 'orders'))
-      : targetOrderUid
-        ? await getDocs(query(collection(db, 'orders'), where('managerUid', '==', targetOrderUid)))
+  const targetManagerId =
+    managerId && managerId.trim()
+      ? sanitizeId(managerId.trim())
+      : loadedManagers[0]?.id
+        ? sanitizeId(loadedManagers[0].id)
         : null;
-    if (ordersSnap) {
+  try {
+    if (isSuperAdmin) {
+      const ordersSnap = await getDocs(collection(db, 'orders'));
       loadedOrders = ordersSnap.docs
         .map((docSnap) => mapFirestoreOrderDoc(docSnap, productLookup, loadedConfig.currency))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    } else {
+      const [byUidSnap, byMgrSnap] = await Promise.all([
+        targetOrderUid
+          ? getDocs(query(collection(db, 'orders'), where('managerUid', '==', targetOrderUid))).catch(
+              () => null
+            )
+          : Promise.resolve(null),
+        targetManagerId
+          ? getDocs(query(collection(db, 'orders'), where('managerId', '==', targetManagerId))).catch(
+              () => null
+            )
+          : Promise.resolve(null),
+      ]);
+      const orderById = new Map<string, Order>();
+      for (const snap of [byUidSnap, byMgrSnap]) {
+        if (!snap) continue;
+        for (const docSnap of snap.docs) {
+          const mapped = mapFirestoreOrderDoc(docSnap, productLookup, loadedConfig.currency);
+          orderById.set(mapped.id, mapped);
+        }
+      }
+      loadedOrders = Array.from(orderById.values()).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      );
     }
   } catch {
     loadedOrders = [];
@@ -2209,6 +2331,139 @@ export async function loadAdminDashboardFromFirestore(params: {
     orders: loadedOrders,
     customers: loadedCustomers,
   };
+}
+
+export async function loadBranchClientCodeOrdersFromFirestore(params: {
+  clientCodes: string[];
+  managerId?: string | null;
+  managerName?: string;
+  managerCompany?: string;
+  managerWhatsapp?: string;
+  isSuperAdmin?: boolean;
+  products?: Product[];
+  fallbackCurrency?: CurrencyCode;
+}): Promise<Order[]> {
+  const uniqueCodes = Array.from(
+    new Set(
+      (params.clientCodes || [])
+        .map((c) => String(c || '').trim().toUpperCase().replace(/\s+/g, ''))
+        .filter((c) => /^CLI-[A-Z0-9]{4,12}$/.test(c))
+    )
+  ).slice(0, 40);
+  if (uniqueCodes.length === 0) return [];
+
+  const targetMgrId = params.managerId ? sanitizeId(params.managerId) : '';
+  const productLookup = new Map<string, Product>(
+    (params.products || []).filter((p) => Boolean(p?.id)).map((p) => [p.id, p])
+  );
+  const fallbackCurrency = params.fallbackCurrency || 'USD';
+  const recoveredMap = new Map<string, Order>();
+
+  const snapshots = await Promise.all(
+    uniqueCodes.map(async (code) => {
+      try {
+        const codeHash = await computeClientCodeOrdersHash(code);
+        const snap = await getDoc(doc(db, 'clientCodeOrders', codeHash));
+        return snap.exists() ? snap.data() : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  const summaryById = new Map<string, ClientPortalOrderSummary>();
+  for (const data of snapshots) {
+    if (!data || !Array.isArray(data.orders)) continue;
+    for (const raw of data.orders as ClientPortalOrderSummary[]) {
+      if (!raw?.id) continue;
+      if (
+        !params.isSuperAdmin &&
+        targetMgrId &&
+        raw.managerId &&
+        sanitizeId(raw.managerId) !== targetMgrId
+      ) {
+        continue;
+      }
+      summaryById.set(raw.id, raw);
+    }
+  }
+
+  await Promise.all(
+    Array.from(summaryById.values())
+      .slice(0, 50)
+      .map(async (sum) => {
+        const cleanOrderId = sanitizeId(sum.id);
+        let directOrder: Order | null = null;
+        if (hasVerifiedSession()) {
+          try {
+            const ordSnap = await getDoc(doc(db, 'orders', cleanOrderId));
+            if (ordSnap.exists()) {
+              directOrder = mapFirestoreOrderDoc(ordSnap, productLookup, fallbackCurrency);
+            }
+          } catch {
+            // Fall back to summary below when rules restrict direct order read
+          }
+        }
+        if (directOrder) {
+          recoveredMap.set(directOrder.id, directOrder);
+          return;
+        }
+        const items: OrderItem[] =
+          Array.isArray(sum.items) && sum.items.length > 0
+            ? sum.items
+            : [
+                {
+                  productId: 'catalogo',
+                  name: sum.itemsSummary || 'Pedido del catálogo',
+                  quantity: 1,
+                  unitPriceCents: Math.max(0, Number(sum.totalCents || 0)),
+                  lineTotalCents: Math.max(0, Number(sum.totalCents || 0)),
+                  imageUrl: '/src/assets/images/product_espresso_set_1795709295047.jpg',
+                },
+              ];
+        const createdIso = sum.createdAt || new Date().toISOString();
+        recoveredMap.set(cleanOrderId, {
+          id: cleanOrderId,
+          orderCode: sum.orderCode || cleanOrderId,
+          clientCode: sum.clientCode,
+          customerName: sum.customerName || 'Cliente',
+          customerPhone: sum.customerPhone || '',
+          ruc: sum.ruc,
+          billingDate: sum.billingDate || createdIso,
+          managerId: sum.managerId || (targetMgrId || undefined),
+          managerName: params.managerName,
+          managerCompany: sum.managerCompany || params.managerCompany,
+          managerWhatsapp: sum.managerWhatsapp || params.managerWhatsapp,
+          customerEmail: sum.customerEmail,
+          shippingAddress: sum.shippingAddress || 'A coordinar por WhatsApp',
+          items,
+          totalCents: Math.max(0, Number(sum.totalCents || 0)),
+          discountCents: sum.discountCents,
+          cashReceivedCents: sum.cashReceivedCents,
+          changeCents: sum.changeCents,
+          currency: sum.currency || fallbackCurrency,
+          status: sum.status || 'pending_payment',
+          paymentMethod: sum.paymentMethod || 'whatsapp_transfer',
+          paymentStatus: sum.paymentStatus || 'unpaid',
+          ticketNumber: sum.ticketNumber,
+          whatsappDispatched: false,
+          timeline: [
+            {
+              status: sum.status || 'pending_payment',
+              label: sum.status === 'paid' ? 'Pago confirmado' : 'Pendiente de pago',
+              timestamp: createdIso,
+              note: 'Recuperado del historial del cliente',
+            },
+          ],
+          createdAt: createdIso,
+          updatedAt: sum.updatedAt || createdIso,
+        });
+      })
+  );
+
+  return Array.from(recoveredMap.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
 }
 
 export async function loadPublicCatalogFromFirestore(
@@ -3154,6 +3409,7 @@ export async function resolveFirestoreRoleForUser(
           companyName: licenseCheck.empresa || fallbackStoreName,
           whatsappNumber: fallbackWhatsapp,
           active: true,
+          managerUid: fbUser.uid,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },

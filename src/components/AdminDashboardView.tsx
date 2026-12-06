@@ -88,6 +88,7 @@ import {
   deleteProductFromFirestore,
   deleteUsuarioAndLicencia,
   loadAdminDashboardFromFirestore,
+  loadBranchClientCodeOrdersFromFirestore,
   loadClientPortalOrdersFromFirestore,
   loadIpSecurityRecordsFromFirestore,
   loadUsuariosFromFirestore,
@@ -253,6 +254,7 @@ export function AdminDashboardView({
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [cajaOrder, setCajaOrder] = useState<Order | null>(null);
   const [cajaLoadTick, setCajaLoadTick] = useState(0);
+  const ordersListRef = useRef<HTMLDivElement>(null);
   const orderInspectorRef = useRef<HTMLDivElement>(null);
   const [statusNote, setStatusNote] = useState('');
   const [updatingOrder, setUpdatingOrder] = useState(false);
@@ -532,6 +534,27 @@ export function AdminDashboardView({
         if (activeFbUser && activeFbUser.emailVerified) {
           void backfillClientCodeProfilesInFirestore(sortedClients);
         }
+        const clientCodes = sortedClients
+          .filter((u) => u.role === 'cliente' && Boolean(u.clientCode))
+          .map((u) => String(u.clientCode));
+        if (clientCodes.length > 0) {
+          void loadBranchClientCodeOrdersFromFirestore({
+            clientCodes,
+            managerId: currentRole.manager?.id || null,
+            managerName: currentRole.manager?.managerName,
+            managerCompany: currentRole.manager?.companyName,
+            managerWhatsapp: currentRole.manager?.whatsappNumber,
+            isSuperAdmin: isAdminRole,
+            products: productsRef.current,
+            fallbackCurrency: configRef.current.currency,
+          })
+            .then((recoveredOrders) => {
+              if (recoveredOrders.length > 0) {
+                onMergeRealtimeOrdersRef.current?.(recoveredOrders, []);
+              }
+            })
+            .catch(() => {});
+        }
       } else if (activeFbUser || !apiUnavailable) {
         setStaffUsuarios([]);
       }
@@ -691,6 +714,7 @@ export function AdminDashboardView({
         isSuperAdmin: isAdminRole,
         userEmail: user?.email || currentRole.manager?.ownerEmail || currentRole.email || null,
         managerUid: targetManagerUid,
+        managerId: currentRole.manager?.id || null,
         fallbackConfig: configRef.current,
         fallbackProducts: productsRef.current,
       });
@@ -948,6 +972,7 @@ export function AdminDashboardView({
     const unsubscribe = subscribeToFirestoreOrders({
       isSuperAdmin: isAdminUser,
       userUid: targetManagerUid,
+      managerId: roleInfo.manager?.id || null,
       getProducts: () => productsRef.current,
       fallbackCurrency: configRef.current.currency,
       onOrdersUpdate: (orders, addedOrders) => {
@@ -1315,14 +1340,22 @@ export function AdminDashboardView({
     };
   }, [authReady, user, managerToken, roleRetryTick]);
 
-  // Keep selectedOrder synced with live WebSocket updates
+  // Keep selectedOrder synced with live updates and auto-focus the newest new order when none selected
   useEffect(() => {
-    if (!selectedOrder?.id) return;
-    const updated = liveOrders.find((o) => o?.id === selectedOrder.id);
-    if (updated) {
-      setSelectedOrder(updated);
+    if (selectedOrder?.id) {
+      const updated = liveOrders.find((o) => o?.id === selectedOrder.id);
+      if (updated) {
+        setSelectedOrder(updated);
+      }
+      return;
     }
-  }, [liveOrders, selectedOrder]);
+    if (activeTab === 'orders' && liveOrders.length > 0) {
+      const firstNew = liveOrders.find((o) => o && o.status === 'pending_payment');
+      if (firstNew) {
+        setSelectedOrder(firstNew);
+      }
+    }
+  }, [liveOrders, selectedOrder, activeTab]);
 
   const isSuperAdmin = roleInfo?.role === 'super_admin';
   const isManager = roleInfo?.role === 'manager';
@@ -3877,6 +3910,30 @@ export function AdminDashboardView({
     [liveNotifications]
   );
 
+  const newestPendingOrder = useMemo(
+    () => liveOrders.find((o) => o && isNewOrderRecord(o)) || null,
+    [liveOrders, isNewOrderRecord]
+  );
+
+  const handleJumpToNewOrder = useCallback(
+    (targetOrder: Order) => {
+      setActiveTab('orders');
+      setStatusFilter('all');
+      setSearchQuery('');
+      setSelectedOrder(targetOrder);
+      onMarkNotificationsRead?.();
+      setNotificationsPanelOpen(false);
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          const targetEl =
+            window.innerWidth < 1024 ? orderInspectorRef.current : ordersListRef.current;
+          targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 80);
+      }
+    },
+    [onMarkNotificationsRead]
+  );
+
   const unreadOrderIds = useMemo(() => {
     const set = new Set<string>();
     for (const notif of unreadNotifications) {
@@ -4105,20 +4162,22 @@ export function AdminDashboardView({
                     type="button"
                     onClick={() => setNotificationsPanelOpen((prev) => !prev)}
                     className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border transition-colors align-middle ${
-                      unreadNotifications.length > 0
+                      unreadNotifications.length > 0 || kpis.newOrdersCount > 0
                         ? 'border-emerald-300 bg-emerald-50 text-emerald-900 font-semibold hover:bg-emerald-100'
                         : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
                     }`}
                   >
-                    {unreadNotifications.length > 0 ? (
+                    {unreadNotifications.length > 0 || kpis.newOrdersCount > 0 ? (
                       <BellRing className="w-3 h-3 text-emerald-700 shrink-0" />
                     ) : (
                       <Bell className="w-3 h-3 text-stone-500 shrink-0" />
                     )}
                     <span>
-                      {unreadNotifications.length > 0
-                        ? `${unreadNotifications.length} nuevo${unreadNotifications.length === 1 ? '' : 's'} (${liveNotifications.length} eventos)`
-                        : `${liveNotifications.length} eventos`}
+                      {kpis.newOrdersCount > 0
+                        ? `${kpis.newOrdersCount} pedido${kpis.newOrdersCount === 1 ? '' : 's'} nuevo${kpis.newOrdersCount === 1 ? '' : 's'}`
+                        : unreadNotifications.length > 0
+                          ? `${unreadNotifications.length} nuevo${unreadNotifications.length === 1 ? '' : 's'} (${liveNotifications.length} eventos)`
+                          : `${liveNotifications.length} eventos`}
                     </span>
                   </button>
                 </>
@@ -4247,6 +4306,59 @@ export function AdminDashboardView({
           ))}
         </div>
       </div>
+
+      {!isCliente && newestPendingOrder && kpis.newOrdersCount > 0 && (
+        <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-emerald-900 text-white flex items-center justify-center shrink-0 mt-0.5">
+              <BellRing className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-900 text-white text-[10px] font-semibold">
+                  {kpis.newOrdersCount === 1
+                    ? '¡Llegó un pedido nuevo!'
+                    : `${kpis.newOrdersCount} pedidos nuevos por procesar`}
+                </span>
+                <span className="font-mono-num text-xs font-semibold text-emerald-950">
+                  {newestPendingOrder.orderCode} ·{' '}
+                  {formatMoney(newestPendingOrder.totalCents, newestPendingOrder.currency)}
+                </span>
+              </div>
+              <p className="text-xs text-emerald-950 mt-1">
+                <strong>{newestPendingOrder.customerName}</strong>
+                {newestPendingOrder.clientCode ? ` (${newestPendingOrder.clientCode})` : ''} ·{' '}
+                {newestPendingOrder.items.length} producto
+                {newestPendingOrder.items.length === 1 ? '' : 's'} ·{' '}
+                {formatDateTime(newestPendingOrder.createdAt)}. Selecciona{' '}
+                <strong>Ir al pedido nuevo</strong> para revisarlo o{' '}
+                <strong>Facturar y generar ticket</strong> para cobrarlo en Caja.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleJumpToNewOrder(newestPendingOrder)}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-white border border-emerald-300 rounded-xl hover:bg-emerald-100 transition-colors"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
+              <span>Ir al pedido nuevo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onMarkNotificationsRead?.();
+                handleLoadOrderInCaja(newestPendingOrder);
+              }}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+            >
+              <Receipt className="w-3.5 h-3.5 shrink-0" />
+              <span>Facturar y generar ticket</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {actionBanner && (
         <div className="bg-white border border-stone-200 rounded-xl px-4 py-3 text-xs font-medium text-stone-800 flex items-center justify-between gap-4">
@@ -4577,7 +4689,10 @@ export function AdminDashboardView({
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Orders Table */}
-            <div className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl overflow-hidden">
+            <div
+              ref={ordersListRef}
+              className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl overflow-hidden scroll-mt-20"
+            >
               <div className="p-4 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <input
                   type="search"
@@ -4586,21 +4701,40 @@ export function AdminDashboardView({
                   placeholder="Buscar por pedido, N° cliente, nombre..."
                   className="min-h-[40px] px-3.5 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl w-full sm:w-64 focus:outline-none focus:border-emerald-800"
                 />
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value as 'all' | 'new' | OrderStatus)}
-                  className="min-h-[40px] px-3 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl bg-white text-stone-700"
-                >
-                  <option value="all">Todos los estados</option>
-                  <option value="new">
-                    Pedidos nuevos ({kpis.newOrdersCount})
-                  </option>
-                  {(Object.keys(ORDER_STATUS_META) as OrderStatus[]).map((st) => (
-                    <option key={st} value={st}>
-                      {ORDER_STATUS_META[st].label}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value as 'all' | 'new' | OrderStatus)}
+                    className="min-h-[40px] px-3 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl bg-white text-stone-700"
+                  >
+                    <option value="all">Todos los estados</option>
+                    <option value="new">
+                      Pedidos nuevos ({kpis.newOrdersCount})
                     </option>
-                  ))}
-                </select>
+                    {(Object.keys(ORDER_STATUS_META) as OrderStatus[]).map((st) => (
+                      <option key={st} value={st}>
+                        {ORDER_STATUS_META[st].label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (roleInfo) {
+                        if (apiUnavailable || managerToken?.startsWith('vl_')) {
+                          void loadFirestoreDashboardRef.current(roleInfo, managerToken || undefined);
+                        } else {
+                          void fetchAdminDashboardRef.current();
+                        }
+                      }
+                    }}
+                    title="Actualizar lista de pedidos"
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-stone-50 border border-stone-200 rounded-xl hover:bg-stone-100 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Actualizar</span>
+                  </button>
+                </div>
               </div>
 
               {filteredOrders.length === 0 ? (
@@ -4743,6 +4877,16 @@ export function AdminDashboardView({
                 </div>
               ) : (
                 <div className="space-y-5">
+                  {isNewOrderRecord(selectedOrder) && (
+                    <div className="rounded-xl bg-emerald-50/80 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-950">
+                      <p className="font-semibold">Pedido nuevo listo para atender</p>
+                      <p className="text-[11px] text-emerald-900 mt-0.5">
+                        1) Verifica los productos y datos del cliente · 2) Pulsa{' '}
+                        <strong>Facturar y generar ticket</strong> para cobrar en Caja · 3) Reenvía
+                        el ticket confirmado por WhatsApp.
+                      </p>
+                    </div>
+                  )}
                   <div className="pb-4 border-b border-stone-200 flex items-start justify-between gap-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2 text-xs font-mono-num text-stone-500">

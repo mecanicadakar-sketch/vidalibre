@@ -1191,6 +1191,7 @@ service cloud.firestore {
           resource.data.ownerUid == request.auth.uid
           || ('customerEmail' in resource.data && resource.data.customerEmail is string && resource.data.customerEmail.lower() == request.auth.token.email.lower())
           || ('managerUid' in resource.data && resource.data.managerUid == request.auth.uid)
+          || ('managerId' in resource.data && resource.data.managerId is string && isManagerOf(resource.data.managerId))
         )
       );
       allow create: if isValidId(orderId)
