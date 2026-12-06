@@ -599,7 +599,13 @@ function getSigningSecret() {
 
 export function computePinAccessId(role, username, pin) {
   const cleanRole =
-    role === 'personal' ? 'personal' : role === 'cliente' ? 'cliente' : 'gerente';
+    role === 'personal'
+      ? 'personal'
+      : role === 'cliente'
+        ? 'cliente'
+        : role === 'admin'
+          ? 'admin'
+          : 'gerente';
   const cleanUser = String(username || '').trim().replace(/^@+/, '').toLowerCase();
   return crypto
     .createHash('sha256')

@@ -139,6 +139,45 @@ function decryptOrderEnvelope(envelope, privateKeyPem) {
   }
 }
 
+async function appendEncryptedEnvelopeToInbox(inboxId, inboxPublicKey, orderObj) {
+  if (!inboxId || !inboxPublicKey || !/^[a-f0-9]{64}$/.test(String(inboxId))) return;
+  try {
+    const envelope = encryptOrderEnvelope(orderObj, inboxPublicKey);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${inboxId}`);
+      if (!inboxDoc) break;
+      const prevItems = Array.isArray(inboxDoc.items) ? inboxDoc.items : [];
+      if (prevItems.some((item) => item && String(item.id) === String(orderObj.id))) break;
+      const nextItems = [...prevItems.slice(-99), envelope];
+      const inboxCommit = await firestoreRestCommit([
+        {
+          path: `orderInboxes/${inboxId}`,
+          data: { items: nextItems },
+          updateMaskFields: ['items'],
+          serverTimeFields: ['updatedAt'],
+        },
+      ]);
+      if (inboxCommit.ok) break;
+    }
+  } catch {
+    // Non-fatal encrypted inbox append
+  }
+}
+
+function resolveSessionCredHash(caller) {
+  if (caller?.credHash && /^[a-f0-9]{64}$/.test(String(caller.credHash))) {
+    return String(caller.credHash);
+  }
+  if (caller?.role === 'super_admin') {
+    const expectedUser = (process.env.ADMIN_USER || '').trim();
+    const expectedPin = (process.env.ADMIN_PIN || '').trim();
+    if (expectedUser && expectedPin) {
+      return computePinAccessId('admin', expectedUser, expectedPin);
+    }
+  }
+  return '';
+}
+
 function buildPinPermitWrite(permitId, managerCredHash, managerId, targetId, action, expiresAt) {
   return {
     path: `pinWritePermits/${permitId}`,
@@ -579,30 +618,53 @@ async function syncOrderToCustomerDocsAdmin(adminFull, order) {
   }
 }
 
-async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields }) {
-  if (!caller?.credHash || !caller?.managerId || !order?.id) return;
-  const managerCredHash = String(caller.credHash);
-  const managerId = sanitizeId(caller.managerId);
+async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields, directoryCredHash }) {
+  const staffCredHash = resolveSessionCredHash(caller);
+  const isSuperAdmin = caller?.role === 'super_admin';
+  const permitManagerId = isSuperAdmin ? '__admin__' : caller?.managerId ? sanitizeId(caller.managerId) : '';
+  const orderManagerId = order?.managerId
+    ? sanitizeId(order.managerId)
+    : !isSuperAdmin && caller?.managerId
+      ? sanitizeId(caller.managerId)
+      : '';
+  if (!staffCredHash || !permitManagerId || !order?.id) return;
+
   const orderId = sanitizeId(order.id);
   const trackToken = `tok_${orderId}`;
   const trackHash = computeOrderTrackingHash(orderId, trackToken);
   const cleanCode = normalizeClientCodeClean(order.clientCode);
   const codeHash = cleanCode ? computeClientCodeOrdersHash(cleanCode) : null;
-  const summary = toOrderSummaryForPortal({ ...order, managerId });
+  const summary = toOrderSummaryForPortal({
+    ...order,
+    ...(orderManagerId ? { managerId: orderManagerId } : {}),
+  });
+
+  let resolvedDirHash =
+    caller?.role === 'manager'
+      ? staffCredHash
+      : directoryCredHash && /^[a-f0-9]{64}$/.test(String(directoryCredHash))
+        ? String(directoryCredHash)
+        : '';
+  if (!resolvedDirHash && caller?.role === 'personal') {
+    const pKeyDoc = await firestoreRestGetDoc(`managerOrderKeys/${staffCredHash}`).catch(() => null);
+    if (pKeyDoc?.directoryCredHash && /^[a-f0-9]{64}$/.test(String(pKeyDoc.directoryCredHash))) {
+      resolvedDirHash = String(pKeyDoc.directoryCredHash);
+    }
+  }
 
   const [existingTrack, existingCodeOrders, dirDoc] = await Promise.all([
     firestoreRestGetDoc(`orderTracking/${trackHash}`),
     codeHash ? firestoreRestGetDoc(`clientCodeOrders/${codeHash}`) : Promise.resolve(null),
-    caller.role === 'manager'
-      ? firestoreRestGetDoc(`managerClientDirectories/${managerCredHash}`)
+    resolvedDirHash
+      ? firestoreRestGetDoc(`managerClientDirectories/${resolvedDirHash}`)
       : Promise.resolve(null),
   ]);
 
   const canWriteCodeOrders =
     Boolean(codeHash) &&
-    (!existingCodeOrders?.managerId || String(existingCodeOrders.managerId) === managerId);
+    (isSuperAdmin || !existingCodeOrders?.managerId || String(existingCodeOrders.managerId) === orderManagerId);
   const canWriteTracking =
-    !existingTrack?.managerId || String(existingTrack.managerId) === managerId;
+    isSuperAdmin || !existingTrack?.managerId || String(existingTrack.managerId) === orderManagerId;
 
   const matchingClientSnapshots = [];
   if (dirDoc && Array.isArray(dirDoc.clients)) {
@@ -611,7 +673,9 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
       if (!c || c.role !== 'cliente' || !c.username || !c.accessPin || String(c.accessPin).length < 4) {
         continue;
       }
-      if (!matchesClientRecordForPortal({ ...order, managerId }, c)) continue;
+      if (!matchesClientRecordForPortal({ ...order, ...(orderManagerId ? { managerId: orderManagerId } : {}) }, c)) {
+        continue;
+      }
       const cHash = computePinAccessId('cliente', String(c.username), String(c.accessPin));
       if (!matchedCredHashes.has(cHash)) {
         matchedCredHashes.set(cHash, c);
@@ -620,7 +684,9 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
     await Promise.all(
       Array.from(matchedCredHashes.entries()).map(async ([cHash, c]) => {
         const snapDoc = await firestoreRestGetDoc(`clientPortalSnapshots/${cHash}`);
-        if (snapDoc?.managerId && String(snapDoc.managerId) !== managerId) return;
+        if (!isSuperAdmin && snapDoc?.managerId && orderManagerId && String(snapDoc.managerId) !== orderManagerId) {
+          return;
+        }
         matchingClientSnapshots.push({ cHash, client: c, existingSnap: snapDoc });
       })
     );
@@ -629,16 +695,16 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
   const permitExp = new Date(Date.now() + 90_000);
   const permitWrites = [];
   if (orderPatchFields && Object.keys(orderPatchFields).length > 0) {
-    permitWrites.push(buildPinPermitWrite(`w_o_${orderId}`, managerCredHash, managerId, orderId, 'write', permitExp));
+    permitWrites.push(buildPinPermitWrite(`w_o_${orderId}`, staffCredHash, permitManagerId, orderId, 'write', permitExp));
   }
   if (canWriteTracking) {
-    permitWrites.push(buildPinPermitWrite(`w_ot_${trackHash}`, managerCredHash, managerId, trackHash, 'write', permitExp));
+    permitWrites.push(buildPinPermitWrite(`w_ot_${trackHash}`, staffCredHash, permitManagerId, trackHash, 'write', permitExp));
   }
   if (canWriteCodeOrders && codeHash) {
-    permitWrites.push(buildPinPermitWrite(`w_co_${codeHash}`, managerCredHash, managerId, codeHash, 'write', permitExp));
+    permitWrites.push(buildPinPermitWrite(`w_co_${codeHash}`, staffCredHash, permitManagerId, codeHash, 'write', permitExp));
   }
   for (const m of matchingClientSnapshots) {
-    permitWrites.push(buildPinPermitWrite(`w_s_${m.cHash}`, managerCredHash, managerId, m.cHash, 'write', permitExp));
+    permitWrites.push(buildPinPermitWrite(`w_s_${m.cHash}`, staffCredHash, permitManagerId, m.cHash, 'write', permitExp));
   }
 
   if (permitWrites.length === 0) return;
@@ -647,7 +713,10 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
 
   const customerWrites = [];
   if (canWriteTracking) {
-    const trackData = buildOrderTrackingPayload({ ...order, managerId }, trackHash);
+    const trackData = buildOrderTrackingPayload(
+      { ...order, ...(orderManagerId ? { managerId: orderManagerId } : {}) },
+      trackHash
+    );
     if (existingTrack) {
       const { id: _id, orderId: _oid, currency: _cur, ...updatableTrack } = trackData;
       const mask = Object.keys(updatableTrack);
@@ -670,11 +739,12 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
     const prevOrders = Array.isArray(existingCodeOrders?.orders) ? existingCodeOrders.orders : [];
     const nextOrders = mergeOrderSummaryList(prevOrders, summary);
     if (existingCodeOrders) {
-      const mask = existingCodeOrders.managerId ? ['orders'] : ['managerId', 'orders'];
+      const shouldSetMgr = !existingCodeOrders.managerId && Boolean(orderManagerId);
+      const mask = shouldSetMgr ? ['managerId', 'orders'] : ['orders'];
       customerWrites.push({
         path: `clientCodeOrders/${codeHash}`,
         data: {
-          ...(existingCodeOrders.managerId ? {} : { managerId }),
+          ...(shouldSetMgr ? { managerId: orderManagerId } : {}),
           orders: nextOrders,
         },
         updateMaskFields: mask,
@@ -686,7 +756,7 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
         data: {
           id: codeHash,
           clientCode: cleanCode,
-          managerId,
+          ...(orderManagerId ? { managerId: orderManagerId } : {}),
           orders: nextOrders,
         },
         serverTimeFields: ['updatedAt'],
@@ -700,16 +770,22 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
     const cName = String(m.client.nombre || order.customerName || 'Cliente').trim();
     const safeName = (cName.length >= 2 ? cName : 'Cliente').slice(0, 120);
     const cCode = normalizeClientCodeClean(m.client.clientCode) || cleanCode;
+    const snapManagerId = m.existingSnap?.managerId ? String(m.existingSnap.managerId) : orderManagerId;
     if (m.existingSnap) {
       customerWrites.push({
         path: `clientPortalSnapshots/${m.cHash}`,
         data: {
-          managerId,
+          ...(snapManagerId ? { managerId: snapManagerId } : {}),
           clientName: safeName,
           ...(cCode ? { clientCode: cCode } : {}),
           orders: nextOrders,
         },
-        updateMaskFields: ['managerId', 'clientName', ...(cCode ? ['clientCode'] : []), 'orders'],
+        updateMaskFields: [
+          ...(snapManagerId ? ['managerId'] : []),
+          'clientName',
+          ...(cCode ? ['clientCode'] : []),
+          'orders',
+        ],
         serverTimeFields: ['updatedAt'],
       });
     } else {
@@ -717,7 +793,7 @@ async function syncPinStaffOrderToCustomerDocs({ caller, order, orderPatchFields
         path: `clientPortalSnapshots/${m.cHash}`,
         data: {
           id: m.cHash,
-          managerId,
+          ...(snapManagerId ? { managerId: snapManagerId } : {}),
           clientName: safeName,
           ...(cCode ? { clientCode: cCode } : {}),
           orders: nextOrders,
@@ -839,8 +915,14 @@ export default async function handler(req, res) {
       const missingPersonalKeys = [];
       for (const p of staffPersonalEntries) {
         const pKey = await firestoreRestGetDoc(`managerOrderKeys/${p.credHash}`);
-        if (!pKey || pKey.inboxId !== inboxId) {
-          missingPersonalKeys.push(p);
+        if (!pKey || pKey.inboxId !== inboxId || pKey.directoryCredHash !== managerCredHash) {
+          missingPersonalKeys.push({
+            ...p,
+            statusOverrides:
+              pKey?.statusOverrides && typeof pKey.statusOverrides === 'object'
+                ? pKey.statusOverrides
+                : {},
+          });
         }
       }
 
@@ -959,7 +1041,9 @@ export default async function handler(req, res) {
             inboxId,
             inboxPublicKey,
             encryptedPrivateKey: p.encryptedPrivateKey,
-            statusOverrides: {},
+            directoryCredHash: managerCredHash,
+            statusOverrides:
+              p.statusOverrides && typeof p.statusOverrides === 'object' ? p.statusOverrides : {},
           },
           serverTimeFields: ['updatedAt'],
         });
@@ -976,6 +1060,65 @@ export default async function handler(req, res) {
         ok: true,
         inboxId,
         provisionedPersonalCount: missingPersonalKeys.length,
+      });
+    }
+
+    // 1b. Prepare Option B Super Admin Zero-Config RSA Inbox Metadata (called by Google Admin on sync)
+    if (req.method === 'POST' && action === 'prepare-admin-inbox') {
+      const caller = await verifyAnySessionCaller(req.headers?.authorization);
+      if (!caller || caller.role !== 'super_admin' || caller.kind !== 'firebase') {
+        return sendJson(res, 403, { error: 'Solo el Administrador General con sesión Google puede preparar el buzón.' });
+      }
+      const expectedUser = (process.env.ADMIN_USER || '').trim();
+      const expectedPin = (process.env.ADMIN_PIN || '').trim();
+      if (!expectedUser || !expectedPin) {
+        return sendJson(res, 200, { ok: true, skipped: 'admin_env_not_configured' });
+      }
+      const adminUsername = expectedUser.replace(/^@+/, '').toLowerCase();
+      if (!/^[a-z0-9._-]{3,40}$/.test(adminUsername)) {
+        return sendJson(res, 200, { ok: true, skipped: 'invalid_admin_username' });
+      }
+
+      const adminCredHash = computePinAccessId('admin', adminUsername, expectedPin);
+      const [existingKeyDoc, storeCfg] = await Promise.all([
+        firestoreRestGetDoc(`managerOrderKeys/${adminCredHash}`),
+        firestoreRestGetDoc('storeConfig/main'),
+      ]);
+
+      let inboxId = existingKeyDoc?.inboxId || storeCfg?.adminInboxId || '';
+      let inboxPublicKey = existingKeyDoc?.inboxPublicKey || storeCfg?.adminInboxPublicKey || '';
+      let encryptedPrivateKey = existingKeyDoc?.encryptedPrivateKey || '';
+      let privateKeyPem = '';
+
+      if (inboxId && inboxPublicKey && encryptedPrivateKey) {
+        try {
+          privateKeyPem = unwrapPrivateKeyForCredHash(encryptedPrivateKey, adminCredHash);
+        } catch {
+          privateKeyPem = '';
+        }
+      }
+
+      if (!inboxId || !inboxPublicKey || !privateKeyPem) {
+        inboxId = crypto.randomBytes(32).toString('hex');
+        const pair = crypto.generateKeyPairSync('rsa', {
+          modulusLength: 2048,
+          publicKeyEncoding: { type: 'spki', format: 'der' },
+          privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        });
+        inboxPublicKey = Buffer.from(pair.publicKey).toString('base64');
+        privateKeyPem = String(pair.privateKey);
+        encryptedPrivateKey = wrapPrivateKeyForCredHash(privateKeyPem, adminCredHash);
+      }
+
+      const existingInbox = await firestoreRestGetDoc(`orderInboxes/${inboxId}`);
+      return sendJson(res, 200, {
+        ok: true,
+        adminCredHash,
+        adminUsername,
+        inboxId,
+        inboxPublicKey,
+        encryptedPrivateKey,
+        hasExistingInbox: Boolean(existingInbox),
       });
     }
 
@@ -1197,7 +1340,10 @@ export default async function handler(req, res) {
         const prevCodeOrders = Array.isArray(existingCodeOrders?.orders)
           ? existingCodeOrders.orders
           : [];
-        const nextCodeOrders = mergeOrderSummaryList(prevCodeOrders, orderSummary);
+        const nextCodeOrders = [
+          orderSummary,
+          ...prevCodeOrders.filter((o) => o && String(o.id) !== orderId),
+        ].slice(0, 50);
 
         const batchWrites = [
           {
@@ -1237,39 +1383,32 @@ export default async function handler(req, res) {
 
         const commitRes = await firestoreRestCommit(batchWrites);
         if (!commitRes.ok) {
-          // Fallback to creating just the order if clientCodeOrders/orderTracking collided concurrently
-          const fallbackCommit = await firestoreRestCommit([
-            {
-              path: `orders/${orderId}`,
-              data: fsOrderPayload,
-              serverTimeFields: ['createdAt', 'updatedAt'],
-            },
-          ]);
-          if (!fallbackCommit.ok) {
-            return sendJson(res, 502, {
-              error: `No se pudo registrar el pedido en Firestore (${fallbackCommit.error || commitRes.error || 'error al guardar'}).`,
-            });
+          // Retry orders + orderTracking atomically if clientCodeOrders collided concurrently
+          const trackingRetry = await firestoreRestCommit([batchWrites[0], batchWrites[1]]);
+          if (!trackingRetry.ok) {
+            const fallbackCommit = await firestoreRestCommit([batchWrites[0]]);
+            if (!fallbackCommit.ok) {
+              return sendJson(res, 502, {
+                error: `No se pudo registrar el pedido en Firestore (${fallbackCommit.error || trackingRetry.error || commitRes.error || 'error al guardar'}).`,
+              });
+            }
           }
         }
 
-        // Also deliver encrypted envelope to Zero-Config Gerente & Personal inbox if configured
+        // Also deliver encrypted envelope to Zero-Config Gerente/Personal & Super Admin Option B inboxes
         if (pubMgr?.inboxId && pubMgr?.inboxPublicKey) {
-          const envelope = encryptOrderEnvelope(orderObj, pubMgr.inboxPublicKey);
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${pubMgr.inboxId}`);
-            if (!inboxDoc) break;
-            const prevItems = Array.isArray(inboxDoc.items) ? inboxDoc.items : [];
-            const nextItems = [...prevItems.slice(-99), envelope];
-            const inboxCommit = await firestoreRestCommit([
-              {
-                path: `orderInboxes/${pubMgr.inboxId}`,
-                data: { items: nextItems },
-                updateMaskFields: ['items'],
-                serverTimeFields: ['updatedAt'],
-              },
-            ]);
-            if (inboxCommit.ok) break;
-          }
+          await appendEncryptedEnvelopeToInbox(pubMgr.inboxId, pubMgr.inboxPublicKey, orderObj);
+        }
+        if (
+          storeCfg?.adminInboxId &&
+          storeCfg?.adminInboxPublicKey &&
+          storeCfg.adminInboxId !== pubMgr?.inboxId
+        ) {
+          await appendEncryptedEnvelopeToInbox(
+            storeCfg.adminInboxId,
+            storeCfg.adminInboxPublicKey,
+            orderObj
+          );
         }
       }
 
@@ -1496,102 +1635,104 @@ export default async function handler(req, res) {
         return sendJson(res, 200, { ok: true, orders, source: 'firestore_rest' });
       }
 
-      if (
-        caller.kind === 'session_token' &&
-        (caller.role === 'manager' || caller.role === 'personal') &&
-        caller.credHash &&
-        caller.managerId
-      ) {
-        const keyDoc = await firestoreRestGetDoc(`managerOrderKeys/${caller.credHash}`);
-        if (!keyDoc || !keyDoc.inboxId || !keyDoc.encryptedPrivateKey) {
+      if (caller.kind === 'session_token') {
+        const staffCredHash = resolveSessionCredHash(caller);
+        const isStaffInboxRole =
+          caller.role === 'super_admin' ||
+          ((caller.role === 'manager' || caller.role === 'personal') && Boolean(caller.managerId));
+        if (isStaffInboxRole && staffCredHash) {
+          const keyDoc = await firestoreRestGetDoc(`managerOrderKeys/${staffCredHash}`);
+          if (!keyDoc || !keyDoc.inboxId || !keyDoc.encryptedPrivateKey) {
+            return sendJson(res, 200, {
+              ok: true,
+              orders: [],
+              inboxConfigured: false,
+              source: 'encrypted_inbox_unconfigured',
+            });
+          }
+          let privateKeyPem = '';
+          try {
+            privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, staffCredHash);
+          } catch {
+            return sendJson(res, 200, { ok: true, orders: [], inboxConfigured: false });
+          }
+
+          const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${keyDoc.inboxId}`);
+          const envelopes = Array.isArray(inboxDoc?.items) ? inboxDoc.items : [];
+          const overrides =
+            keyDoc.statusOverrides && typeof keyDoc.statusOverrides === 'object'
+              ? keyDoc.statusOverrides
+              : {};
+
+          const orders = [];
+          const seenIds = new Set();
+          for (const env of envelopes) {
+            const decrypted = decryptOrderEnvelope(env, privateKeyPem);
+            if (!decrypted || !decrypted.id || seenIds.has(decrypted.id)) continue;
+            seenIds.add(decrypted.id);
+            orders.push(applyOverrideToOrder(decrypted, overrides[decrypted.id]));
+          }
+          orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+
+          // Self-healing backfill: propagate any paid / updated overrides into customer-readable docs
+          const backfillCandidates = orders
+            .filter((o) => Boolean(overrides[o.id]) || o.paymentStatus === 'paid' || Boolean(o.ticketNumber))
+            .slice(0, 10);
+          if (backfillCandidates.length > 0) {
+            try {
+              const staleOrders = [];
+              await Promise.all(
+                backfillCandidates.map(async (ord) => {
+                  const trackHash = computeOrderTrackingHash(ord.id, `tok_${ord.id}`);
+                  const existingTrack = await firestoreRestGetDoc(`orderTracking/${trackHash}`);
+                  const trackTime = existingTrack?.updatedAt ? toIsoString(existingTrack.updatedAt) : '';
+                  const needsSync =
+                    !existingTrack ||
+                    existingTrack.status !== ord.status ||
+                    existingTrack.paymentStatus !== ord.paymentStatus ||
+                    String(existingTrack.ticketNumber || '') !== String(ord.ticketNumber || '') ||
+                    (ord.updatedAt && trackTime && trackTime < ord.updatedAt);
+                  if (needsSync) {
+                    staleOrders.push(ord);
+                  }
+                })
+              );
+              for (const staleOrd of staleOrders.slice(0, 6)) {
+                const patchFields = {
+                  status: staleOrd.status,
+                  paymentStatus: staleOrd.paymentStatus,
+                  paymentMethod: staleOrd.paymentMethod,
+                  totalCents: Math.max(0, Math.round(Number(staleOrd.totalCents || 0))),
+                  ...(staleOrd.ticketNumber ? { ticketNumber: String(staleOrd.ticketNumber).slice(0, 32) } : {}),
+                  ...(typeof staleOrd.discountCents === 'number'
+                    ? { discountCents: Math.max(0, Math.round(staleOrd.discountCents)) }
+                    : {}),
+                  ...(typeof staleOrd.cashReceivedCents === 'number'
+                    ? { cashReceivedCents: Math.max(0, Math.round(staleOrd.cashReceivedCents)) }
+                    : {}),
+                  ...(typeof staleOrd.changeCents === 'number'
+                    ? { changeCents: Math.max(0, Math.round(staleOrd.changeCents)) }
+                    : {}),
+                };
+                await syncPinStaffOrderToCustomerDocs({
+                  caller: { ...caller, credHash: staffCredHash },
+                  order: staleOrd,
+                  orderPatchFields: patchFields,
+                  directoryCredHash: keyDoc.directoryCredHash,
+                }).catch(() => {});
+              }
+            } catch {
+              // Non-fatal self-heal
+            }
+          }
+
           return sendJson(res, 200, {
             ok: true,
-            orders: [],
-            inboxConfigured: false,
-            source: 'encrypted_inbox_unconfigured',
+            orders,
+            inboxConfigured: true,
+            source: caller.role === 'super_admin' ? 'encrypted_inbox_admin' : 'encrypted_inbox',
           });
         }
-        let privateKeyPem = '';
-        try {
-          privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, caller.credHash);
-        } catch {
-          return sendJson(res, 200, { ok: true, orders: [], inboxConfigured: false });
-        }
-
-        const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${keyDoc.inboxId}`);
-        const envelopes = Array.isArray(inboxDoc?.items) ? inboxDoc.items : [];
-        const overrides =
-          keyDoc.statusOverrides && typeof keyDoc.statusOverrides === 'object'
-            ? keyDoc.statusOverrides
-            : {};
-
-        const orders = [];
-        const seenIds = new Set();
-        for (const env of envelopes) {
-          const decrypted = decryptOrderEnvelope(env, privateKeyPem);
-          if (!decrypted || !decrypted.id || seenIds.has(decrypted.id)) continue;
-          seenIds.add(decrypted.id);
-          orders.push(applyOverrideToOrder(decrypted, overrides[decrypted.id]));
-        }
-        orders.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-
-        // Self-healing backfill: propagate any paid / updated overrides (or recent orders) into customer-readable docs
-        const backfillCandidates = orders
-          .filter((o) => Boolean(overrides[o.id]) || o.paymentStatus === 'paid' || Boolean(o.ticketNumber))
-          .slice(0, 10);
-        if (backfillCandidates.length > 0) {
-          try {
-            const staleOrders = [];
-            await Promise.all(
-              backfillCandidates.map(async (ord) => {
-                const trackHash = computeOrderTrackingHash(ord.id, `tok_${ord.id}`);
-                const existingTrack = await firestoreRestGetDoc(`orderTracking/${trackHash}`);
-                const trackTime = existingTrack?.updatedAt ? toIsoString(existingTrack.updatedAt) : '';
-                const needsSync =
-                  !existingTrack ||
-                  existingTrack.status !== ord.status ||
-                  existingTrack.paymentStatus !== ord.paymentStatus ||
-                  String(existingTrack.ticketNumber || '') !== String(ord.ticketNumber || '') ||
-                  (ord.updatedAt && trackTime && trackTime < ord.updatedAt);
-                if (needsSync) {
-                  staleOrders.push(ord);
-                }
-              })
-            );
-            for (const staleOrd of staleOrders.slice(0, 6)) {
-              const patchFields = {
-                status: staleOrd.status,
-                paymentStatus: staleOrd.paymentStatus,
-                paymentMethod: staleOrd.paymentMethod,
-                totalCents: Math.max(0, Math.round(Number(staleOrd.totalCents || 0))),
-                ...(staleOrd.ticketNumber ? { ticketNumber: String(staleOrd.ticketNumber).slice(0, 32) } : {}),
-                ...(typeof staleOrd.discountCents === 'number'
-                  ? { discountCents: Math.max(0, Math.round(staleOrd.discountCents)) }
-                  : {}),
-                ...(typeof staleOrd.cashReceivedCents === 'number'
-                  ? { cashReceivedCents: Math.max(0, Math.round(staleOrd.cashReceivedCents)) }
-                  : {}),
-                ...(typeof staleOrd.changeCents === 'number'
-                  ? { changeCents: Math.max(0, Math.round(staleOrd.changeCents)) }
-                  : {}),
-              };
-              await syncPinStaffOrderToCustomerDocs({
-                caller,
-                order: staleOrd,
-                orderPatchFields: patchFields,
-              }).catch(() => {});
-            }
-          } catch {
-            // Non-fatal self-heal
-          }
-        }
-
-        return sendJson(res, 200, {
-          ok: true,
-          orders,
-          inboxConfigured: true,
-          source: 'encrypted_inbox',
-        });
       }
 
       return sendJson(res, 200, { ok: true, orders: [], source: 'client_sdk_fallback' });
@@ -1718,14 +1859,15 @@ export default async function handler(req, res) {
         });
       }
 
-      // Zero-config PIN Gerente / Personal override persistence + customer-facing docs sync
+      // Zero-config Option B Admin / PIN Gerente / Personal override persistence + customer-facing docs sync
+      const staffCredHash = caller.kind === 'session_token' ? resolveSessionCredHash(caller) : '';
       if (
         caller.kind === 'session_token' &&
-        (caller.role === 'manager' || caller.role === 'personal') &&
-        caller.credHash &&
-        caller.managerId
+        staffCredHash &&
+        (caller.role === 'super_admin' ||
+          ((caller.role === 'manager' || caller.role === 'personal') && Boolean(caller.managerId)))
       ) {
-        const keyDoc = await firestoreRestGetDoc(`managerOrderKeys/${caller.credHash}`);
+        const keyDoc = await firestoreRestGetDoc(`managerOrderKeys/${staffCredHash}`);
         if (!keyDoc) {
           return sendJson(res, 404, { error: 'Buzón de pedidos no inicializado todavía.' });
         }
@@ -1790,7 +1932,7 @@ export default async function handler(req, res) {
 
         const commitRes = await firestoreRestCommit([
           {
-            path: `managerOrderKeys/${caller.credHash}`,
+            path: `managerOrderKeys/${staffCredHash}`,
             data: { statusOverrides: mergedOverrides },
             updateMaskFields: ['statusOverrides'],
             serverTimeFields: ['updatedAt'],
@@ -1806,7 +1948,7 @@ export default async function handler(req, res) {
         try {
           let baseOrder = null;
           if (keyDoc.inboxId && keyDoc.encryptedPrivateKey) {
-            const privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, caller.credHash);
+            const privateKeyPem = unwrapPrivateKeyForCredHash(keyDoc.encryptedPrivateKey, staffCredHash);
             const inboxDoc = await firestoreRestGetDoc(`orderInboxes/${keyDoc.inboxId}`);
             const envelopes = Array.isArray(inboxDoc?.items) ? inboxDoc.items : [];
             const matchedEnv = envelopes.find((e) => e && String(e.id) === orderId);
@@ -1815,6 +1957,12 @@ export default async function handler(req, res) {
             }
           }
           if (!baseOrder) {
+            const fallbackMgrId =
+              caller.role === 'super_admin'
+                ? body.managerId
+                  ? sanitizeId(body.managerId)
+                  : undefined
+                : caller.managerId;
             baseOrder = {
               id: orderId,
               orderCode: String(body.orderCode || orderId).slice(0, 32),
@@ -1831,7 +1979,7 @@ export default async function handler(req, res) {
                 ? String(body.paymentMethod)
                 : 'whatsapp_transfer',
               paymentStatus: nextPaymentStatus,
-              managerId: caller.managerId,
+              ...(fallbackMgrId ? { managerId: fallbackMgrId } : {}),
               timeline: [],
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -1842,8 +1990,9 @@ export default async function handler(req, res) {
             if (cleanBodyCode) baseOrder.clientCode = cleanBodyCode;
           }
           const updatedOrder = applyOverrideToOrder(baseOrder, nextOverride);
-          if (!updatedOrder.managerCompany || !updatedOrder.managerWhatsapp) {
-            const pubMgr = await firestoreRestGetDoc(`publicManagers/${sanitizeId(caller.managerId)}`);
+          const lookupMgrId = updatedOrder.managerId || (caller.role !== 'super_admin' ? caller.managerId : '');
+          if (lookupMgrId && (!updatedOrder.managerCompany || !updatedOrder.managerWhatsapp)) {
+            const pubMgr = await firestoreRestGetDoc(`publicManagers/${sanitizeId(lookupMgrId)}`);
             if (pubMgr) {
               updatedOrder.managerCompany = updatedOrder.managerCompany || pubMgr.companyName;
               updatedOrder.managerWhatsapp = updatedOrder.managerWhatsapp || pubMgr.whatsappNumber;
@@ -1890,9 +2039,10 @@ export default async function handler(req, res) {
           };
 
           await syncPinStaffOrderToCustomerDocs({
-            caller,
+            caller: { ...caller, credHash: staffCredHash },
             order: updatedOrder,
             orderPatchFields,
+            directoryCredHash: keyDoc.directoryCredHash,
           });
         } catch {
           // Non-fatal customer sync

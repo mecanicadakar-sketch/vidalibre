@@ -111,6 +111,28 @@ service cloud.firestore {
         );
     }
 
+    function isActivePinAdmin(credHash) {
+      return isValidHex64(credHash)
+        && exists(/databases/$(database)/documents/pinAccess/$(credHash))
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.role == 'admin'
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.activa == true
+        && 'managerId' in get(/databases/$(database)/documents/pinAccess/$(credHash)).data
+        && get(/databases/$(database)/documents/pinAccess/$(credHash)).data.managerId == '__admin__';
+    }
+
+    function hasValidPinAdminPermit(permitId, targetId, action) {
+      return isValidId(permitId)
+        && isValidId(targetId)
+        && exists(/databases/$(database)/documents/pinWritePermits/$(permitId))
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerId == '__admin__'
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.targetId == targetId
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.action == action
+        && get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.expiresAt > request.time
+        && isActivePinAdmin(
+          get(/databases/$(database)/documents/pinWritePermits/$(permitId)).data.managerCredHash
+        );
+    }
+
     function isValidCurrency(currency) {
       return currency in ['USD', 'PYG', 'MXN', 'EUR', 'COP', 'ARS'];
     }
@@ -140,7 +162,7 @@ service cloud.firestore {
 
     function isValidStoreConfig(data) {
       return data.keys().hasAll(['storeName', 'whatsappNumber', 'currency', 'updatedAt'])
-        && data.keys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt'])
+        && data.keys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'adminInboxId', 'adminInboxPublicKey', 'updatedAt'])
         && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
         && (!('logoUrl' in data) || isValidOptionalImageUrl(data.logoUrl))
         && data.whatsappNumber is string && data.whatsappNumber.size() >= 7 && data.whatsappNumber.size() <= 20
@@ -151,6 +173,8 @@ service cloud.firestore {
         && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 80))
         && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 60))
         && (!('bankAccountHolder' in data) || (data.bankAccountHolder is string && data.bankAccountHolder.size() <= 120))
+        && (!('adminInboxId' in data) || data.adminInboxId == '' || isValidHex64(data.adminInboxId))
+        && (!('adminInboxPublicKey' in data) || data.adminInboxPublicKey == '' || (data.adminInboxPublicKey is string && data.adminInboxPublicKey.size() >= 64 && data.adminInboxPublicKey.size() <= 1024))
         && data.updatedAt is timestamp;
     }
 
@@ -382,7 +406,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'role', 'username', 'nombre', 'activa', 'updatedAt'])
         && data.keys().hasOnly(['id', 'role', 'username', 'nombre', 'empresa', 'managerId', 'ownerEmail', 'clientCode', 'whatsappNumber', 'ruc', 'activa', 'updatedAt'])
         && isValidHex64(data.id)
-        && data.role in ['gerente', 'cliente', 'personal']
+        && data.role in ['gerente', 'cliente', 'personal', 'admin']
         && data.username is string && data.username.size() >= 3 && data.username.size() <= 40 && data.username.matches('^[a-z0-9._\\-]+$')
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
         && (!('empresa' in data) || (data.empresa is string && data.empresa.size() <= 120))
@@ -443,13 +467,14 @@ service cloud.firestore {
 
     function isValidManagerOrderKey(data) {
       return data.keys().hasAll(['id', 'managerId', 'inboxId', 'inboxPublicKey', 'encryptedPrivateKey', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'managerId', 'inboxId', 'inboxPublicKey', 'encryptedPrivateKey', 'statusOverrides', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'managerId', 'inboxId', 'inboxPublicKey', 'encryptedPrivateKey', 'statusOverrides', 'directoryCredHash', 'updatedAt'])
         && isValidHex64(data.id)
         && isValidId(data.managerId)
         && isValidHex64(data.inboxId)
         && data.inboxPublicKey is string && data.inboxPublicKey.size() >= 64 && data.inboxPublicKey.size() <= 1024
         && data.encryptedPrivateKey is string && data.encryptedPrivateKey.size() >= 32 && data.encryptedPrivateKey.size() <= 8192
         && (!('statusOverrides' in data) || (data.statusOverrides is map && data.statusOverrides.size() <= 100))
+        && (!('directoryCredHash' in data) || isValidHex64(data.directoryCredHash))
         && data.updatedAt is timestamp;
     }
 
@@ -537,7 +562,7 @@ service cloud.firestore {
         && isAdmin()
         && isValidStoreConfig(incoming())
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'logoUrl', 'whatsappNumber', 'currency', 'welcomeMessage', 'paymentAlias', 'bankName', 'bankAccountNumber', 'bankAccountHolder', 'adminInboxId', 'adminInboxPublicKey', 'updatedAt']);
     }
 
     // 6b. Managers Collection (General Admin + Self-Managed Profile)
@@ -880,7 +905,9 @@ service cloud.firestore {
         && incoming().id == credHash
         && incoming().updatedAt == request.time
         && (
-          isAdmin() || (
+          isAdmin()
+          || hasValidPinAdminPermit('w_s_' + credHash, credHash, 'write')
+          || (
             'managerId' in incoming()
             && (
               isManagerOf(incoming().managerId)
@@ -894,7 +921,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (!('managerId' in existing()) || incoming().managerId == existing().managerId)
         && (
-          isAdmin() || (
+          isAdmin()
+          || hasValidPinAdminPermit('w_s_' + credHash, credHash, 'write')
+          || (
             'managerId' in incoming()
             && (
               isManagerOf(incoming().managerId)
@@ -930,7 +959,13 @@ service cloud.firestore {
           || (
             permitId.matches('^(w_o_|w_co_|w_ot_|w_s_).*$')
             && incoming().action == 'write'
-            && isActivePinStaffFor(incoming().managerCredHash, incoming().managerId)
+            && (
+              isActivePinStaffFor(incoming().managerCredHash, incoming().managerId)
+              || (
+                incoming().managerId == '__admin__'
+                && isActivePinAdmin(incoming().managerCredHash)
+              )
+            )
           )
         );
       allow update: if isValidId(permitId)
@@ -947,7 +982,13 @@ service cloud.firestore {
           || (
             permitId.matches('^(w_o_|w_co_|w_ot_|w_s_).*$')
             && incoming().action == 'write'
-            && isActivePinStaffFor(existing().managerCredHash, existing().managerId)
+            && (
+              isActivePinStaffFor(existing().managerCredHash, existing().managerId)
+              || (
+                existing().managerId == '__admin__'
+                && isActivePinAdmin(existing().managerCredHash)
+              )
+            )
           )
         )
         && incoming().diff(existing()).affectedKeys().hasOnly(['targetId', 'action', 'expiresAt', 'updatedAt']);
@@ -1014,8 +1055,18 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['items', 'updatedAt'])
             && incoming().items.size() >= existing().items.size()
             && incoming().items.size() <= 100
-            && exists(/databases/$(database)/documents/publicManagers/$(existing().managerId))
-            && get(/databases/$(database)/documents/publicManagers/$(existing().managerId)).data.inboxId == inboxId
+            && (
+              (
+                exists(/databases/$(database)/documents/publicManagers/$(existing().managerId))
+                && get(/databases/$(database)/documents/publicManagers/$(existing().managerId)).data.inboxId == inboxId
+              )
+              || (
+                existing().managerId == '__admin__'
+                && exists(/databases/$(database)/documents/storeConfig/main)
+                && 'adminInboxId' in get(/databases/$(database)/documents/storeConfig/main).data
+                && get(/databases/$(database)/documents/storeConfig/main).data.adminInboxId == inboxId
+              )
+            )
           )
         );
       allow delete: if isValidHex64(inboxId) && (
@@ -1048,7 +1099,10 @@ service cloud.firestore {
           || isManagerOf(existing().managerId)
           || hasValidPinPermit('w_ok_' + credHash, existing().managerId, credHash, 'write')
           || (
-            isActivePinStaffFor(credHash, existing().managerId)
+            (
+              isActivePinStaffFor(credHash, existing().managerId)
+              || (existing().managerId == '__admin__' && isActivePinAdmin(credHash))
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly(['statusOverrides', 'updatedAt'])
           )
         );
@@ -1182,6 +1236,7 @@ service cloud.firestore {
                 && existing().managerId is string
                 && hasValidPinStaffPermit('w_o_' + orderId, existing().managerId, orderId, 'write')
               )
+              || hasValidPinAdminPermit('w_o_' + orderId, orderId, 'write')
             )
             && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerPhone', 'ruc', 'shippingAddress', 'notes', 'itemIds', 'itemQtys', 'totalCents', 'paymentMethod', 'paymentStatus', 'status', 'ticketNumber', 'discountCents', 'cashReceivedCents', 'changeCents', 'updatedAt'])
           )
@@ -1300,6 +1355,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
+          || hasValidPinAdminPermit('w_co_' + codeHash, codeHash, 'write')
           || (
             'managerId' in incoming()
             && (
@@ -1326,6 +1382,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'orders', 'updatedAt'])
         && (
           isAdmin()
+          || hasValidPinAdminPermit('w_co_' + codeHash, codeHash, 'write')
           || (
             'managerId' in existing()
             && existing().managerId is string
@@ -1370,6 +1427,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
+          || hasValidPinAdminPermit('w_ot_' + trackHash, trackHash, 'write')
           || (
             'managerId' in incoming()
             && (
@@ -1395,6 +1453,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['clientCode', 'customerName', 'totalCents', 'discountCents', 'cashReceivedCents', 'changeCents', 'status', 'paymentMethod', 'paymentStatus', 'ticketNumber', 'items', 'managerId', 'managerCompany', 'managerWhatsapp', 'timeline', 'updatedAt'])
         && (
           isAdmin()
+          || hasValidPinAdminPermit('w_ot_' + trackHash, trackHash, 'write')
           || (
             'managerId' in existing()
             && existing().managerId is string

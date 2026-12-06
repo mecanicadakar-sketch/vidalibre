@@ -1,4 +1,5 @@
 import {
+  computePinAccessId,
   getClientIp,
   getFirebaseAdminFull,
   getIpSecurityStatus,
@@ -76,10 +77,13 @@ export default async function handler(req, res) {
       }
     }
 
+    const adminCredHash = computePinAccessId('admin', expectedUser, expectedPin);
+
     const token = signSessionToken({
       role: 'super_admin',
       username: expectedUser,
       email: 'mecanicadakar@gmail.com',
+      credHash: adminCredHash,
     });
 
     return sendJson(res, 200, {

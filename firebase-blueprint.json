@@ -71,6 +71,15 @@
           "type": "string",
           "maxLength": 120
         },
+        "adminInboxId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^([a-f0-9]{64})?$"
+        },
+        "adminInboxPublicKey": {
+          "type": "string",
+          "maxLength": 1024
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -760,7 +769,7 @@
         },
         "role": {
           "type": "string",
-          "enum": ["gerente", "cliente", "personal"]
+          "enum": ["gerente", "cliente", "personal", "admin"]
         },
         "username": {
           "type": "string",
@@ -934,6 +943,11 @@
         },
         "statusOverrides": {
           "type": "object"
+        },
+        "directoryCredHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
         },
         "updatedAt": {
           "type": "string",

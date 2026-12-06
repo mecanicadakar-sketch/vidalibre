@@ -31,6 +31,7 @@ import type {
   StoreConfig,
   UsuarioSistemaRecord,
 } from '../types.ts';
+import { apiFetch } from './api.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 import { ORDER_STATUS_META } from './format.ts';
 import { sanitizeSafeImageUrl } from './imageUtils.ts';
@@ -96,7 +97,22 @@ export async function syncStoreConfigToFirestore(config: StoreConfig): Promise<v
   if (config.bankAccountHolder) payload.bankAccountHolder = config.bankAccountHolder.slice(0, 120);
 
   try {
-    await setDoc(docRef, payload);
+    const existingSnap = await getDoc(docRef).catch(() => null);
+    if (existingSnap && existingSnap.exists()) {
+      const existingData = existingSnap.data();
+      if (typeof existingData.adminInboxId === 'string' && /^[a-f0-9]{64}$/.test(existingData.adminInboxId)) {
+        payload.adminInboxId = existingData.adminInboxId;
+      }
+      if (
+        typeof existingData.adminInboxPublicKey === 'string' &&
+        existingData.adminInboxPublicKey.trim().length >= 64
+      ) {
+        payload.adminInboxPublicKey = existingData.adminInboxPublicKey.trim();
+      }
+      await updateDoc(docRef, payload);
+    } else {
+      await setDoc(docRef, payload);
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'storeConfig/main');
   }
@@ -616,30 +632,43 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
   let resolvedManagerWhatsapp = order.managerWhatsapp;
   let inboxId = '';
   let inboxPublicKey = '';
-  if (order.managerId) {
-    try {
-      const pmSnap = await getDoc(doc(db, 'publicManagers', sanitizeId(order.managerId)));
-      if (pmSnap.exists()) {
-        const pmData = pmSnap.data();
-        const pmUid = pmData.managerUid;
-        if (!resolvedManagerUid && typeof pmUid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(pmUid)) {
-          resolvedManagerUid = pmUid;
-        }
-        if (!resolvedManagerCompany && typeof pmData.companyName === 'string') {
-          resolvedManagerCompany = pmData.companyName;
-        }
-        if (!resolvedManagerWhatsapp && typeof pmData.whatsappNumber === 'string') {
-          resolvedManagerWhatsapp = pmData.whatsappNumber;
-        }
-        if (typeof pmData.inboxId === 'string' && /^[a-f0-9]{64}$/.test(pmData.inboxId)) {
-          inboxId = pmData.inboxId;
-        }
-        if (typeof pmData.inboxPublicKey === 'string' && pmData.inboxPublicKey.trim().length >= 64) {
-          inboxPublicKey = pmData.inboxPublicKey.trim();
-        }
-      }
-    } catch {
-      // Non-fatal if publicManagers lookup fails
+  let adminInboxId = '';
+  let adminInboxPublicKey = '';
+
+  const [pmSnapRes, cfgSnapRes] = await Promise.all([
+    order.managerId
+      ? getDoc(doc(db, 'publicManagers', sanitizeId(order.managerId))).catch(() => null)
+      : Promise.resolve(null),
+    getDoc(doc(db, 'storeConfig', 'main')).catch(() => null),
+  ]);
+
+  if (cfgSnapRes && cfgSnapRes.exists()) {
+    const cfgData = cfgSnapRes.data();
+    if (typeof cfgData.adminInboxId === 'string' && /^[a-f0-9]{64}$/.test(cfgData.adminInboxId)) {
+      adminInboxId = cfgData.adminInboxId;
+    }
+    if (typeof cfgData.adminInboxPublicKey === 'string' && cfgData.adminInboxPublicKey.trim().length >= 64) {
+      adminInboxPublicKey = cfgData.adminInboxPublicKey.trim();
+    }
+  }
+
+  if (pmSnapRes && pmSnapRes.exists()) {
+    const pmData = pmSnapRes.data();
+    const pmUid = pmData.managerUid;
+    if (!resolvedManagerUid && typeof pmUid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(pmUid)) {
+      resolvedManagerUid = pmUid;
+    }
+    if (!resolvedManagerCompany && typeof pmData.companyName === 'string') {
+      resolvedManagerCompany = pmData.companyName;
+    }
+    if (!resolvedManagerWhatsapp && typeof pmData.whatsappNumber === 'string') {
+      resolvedManagerWhatsapp = pmData.whatsappNumber;
+    }
+    if (typeof pmData.inboxId === 'string' && /^[a-f0-9]{64}$/.test(pmData.inboxId)) {
+      inboxId = pmData.inboxId;
+    }
+    if (typeof pmData.inboxPublicKey === 'string' && pmData.inboxPublicKey.trim().length >= 64) {
+      inboxPublicKey = pmData.inboxPublicKey.trim();
     }
   }
   const normalizedOrder: Order = {
@@ -694,6 +723,15 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
     }
   }
 
+  const deliverToConfiguredInboxes = async () => {
+    if (inboxId && inboxPublicKey) {
+      await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
+    }
+    if (adminInboxId && adminInboxPublicKey && adminInboxId !== inboxId) {
+      await deliverOrderEnvelopeToInbox(normalizedOrder, adminInboxId, adminInboxPublicKey).catch(() => {});
+    }
+  };
+
   try {
     const batch = writeBatch(db);
     batch.set(docRef, {
@@ -717,25 +755,35 @@ export async function createPublicOrderInFirestore(order: Order): Promise<boolea
       }
     }
     await batch.commit();
-    if (inboxId && inboxPublicKey) {
-      await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
-    }
+    await deliverToConfiguredInboxes();
     return true;
   } catch (batchErr) {
     try {
-      await setDoc(docRef, {
+      const trackingBatch = writeBatch(db);
+      trackingBatch.set(docRef, {
         id: docId,
         ownerUid,
         ...baseFields,
         createdAt: serverTimestamp(),
       });
-      if (inboxId && inboxPublicKey) {
-        await deliverOrderEnvelopeToInbox(normalizedOrder, inboxId, inboxPublicKey).catch(() => {});
-      }
+      trackingBatch.set(trackingRef, trackingPayload);
+      await trackingBatch.commit();
+      await deliverToConfiguredInboxes();
       return true;
     } catch {
-      console.warn(`No se pudo guardar el pedido ${docId} en Firestore:`, batchErr);
-      return false;
+      try {
+        await setDoc(docRef, {
+          id: docId,
+          ownerUid,
+          ...baseFields,
+          createdAt: serverTimestamp(),
+        });
+        await deliverToConfiguredInboxes();
+        return true;
+      } catch {
+        console.warn(`No se pudo guardar el pedido ${docId} en Firestore:`, batchErr);
+        return false;
+      }
     }
   }
 }
@@ -1405,6 +1453,109 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
     }
   }
 
+  // Provision Option B Super Admin encrypted inbox & backfill historical orders to encrypted inboxes
+  if (isSameActiveAdmin()) {
+    try {
+      const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+      if (idToken) {
+        const prepRes = await apiFetch('/api/orders?action=prepare-admin-inbox', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const prepCt = prepRes.headers.get('content-type') || '';
+        if (prepRes.ok && prepCt.includes('application/json')) {
+          const prep = (await prepRes.json()) as {
+            ok?: boolean;
+            adminCredHash?: string;
+            adminUsername?: string;
+            inboxId?: string;
+            inboxPublicKey?: string;
+            encryptedPrivateKey?: string;
+          };
+          if (
+            prep.ok &&
+            prep.adminCredHash &&
+            prep.adminUsername &&
+            prep.inboxId &&
+            prep.inboxPublicKey &&
+            prep.encryptedPrivateKey
+          ) {
+            await updateDoc(doc(db, 'storeConfig', 'main'), {
+              adminInboxId: prep.inboxId,
+              adminInboxPublicKey: prep.inboxPublicKey,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+
+            await setDoc(doc(db, 'pinAccess', prep.adminCredHash), {
+              id: prep.adminCredHash,
+              role: 'admin',
+              username: prep.adminUsername,
+              nombre: 'Administrador General',
+              managerId: '__admin__',
+              ownerEmail: 'mecanicadakar@gmail.com',
+              activa: true,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+
+            const existingKeySnap = await getDoc(doc(db, 'managerOrderKeys', prep.adminCredHash)).catch(
+              () => null
+            );
+            const existingOverrides =
+              existingKeySnap?.exists() &&
+              existingKeySnap.data().statusOverrides &&
+              typeof existingKeySnap.data().statusOverrides === 'object'
+                ? existingKeySnap.data().statusOverrides
+                : {};
+            await setDoc(doc(db, 'managerOrderKeys', prep.adminCredHash), {
+              id: prep.adminCredHash,
+              managerId: '__admin__',
+              inboxId: prep.inboxId,
+              inboxPublicKey: prep.inboxPublicKey,
+              encryptedPrivateKey: prep.encryptedPrivateKey,
+              statusOverrides: existingOverrides,
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+
+            const adminInboxRef = doc(db, 'orderInboxes', prep.inboxId);
+            const adminInboxSnap = await getDoc(adminInboxRef).catch(() => null);
+            const existingInboxItems =
+              adminInboxSnap?.exists() && Array.isArray(adminInboxSnap.data().items)
+                ? (adminInboxSnap.data().items as Array<{ id?: string }>)
+                : [];
+            const seenAdminOrderIds = new Set(
+              existingInboxItems.map((it) => String(it?.id || '')).filter(Boolean)
+            );
+            const missingAdminOrders = [...orders]
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+              .slice(-100)
+              .filter((o) => o?.id && !seenAdminOrderIds.has(o.id));
+            if (!adminInboxSnap || !adminInboxSnap.exists() || missingAdminOrders.length > 0) {
+              const newEnvelopes: Record<string, unknown>[] = [];
+              for (const ord of missingAdminOrders) {
+                const env = await encryptOrderEnvelopeBrowser(ord, prep.inboxPublicKey);
+                if (env) newEnvelopes.push(env);
+              }
+              const mergedInboxItems = [...existingInboxItems, ...newEnvelopes].slice(-100);
+              await setDoc(adminInboxRef, {
+                id: prep.inboxId,
+                managerId: '__admin__',
+                items: mergedInboxItems,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal Option B admin inbox provisioning
+    }
+
+    for (const mgr of managers) {
+      if (!isSameActiveAdmin() || !mgr?.id) break;
+      await backfillBranchInboxOrdersForManager(mgr.id, orders).catch(() => {});
+    }
+  }
+
   return {
     orders: syncedOrders,
     products: syncedProducts,
@@ -1412,6 +1563,61 @@ export async function syncAllCatalogCollectionsToFirestore(params: {
     customers: syncedCustomers,
     syncedAt: new Date().toISOString(),
   };
+}
+
+export async function backfillBranchInboxOrdersForManager(
+  managerId: string,
+  orders: Order[]
+): Promise<void> {
+  if (!hasVerifiedSession() || !managerId) return;
+  const cleanMgrId = sanitizeId(managerId);
+  try {
+    const pmSnap = await getDoc(doc(db, 'publicManagers', cleanMgrId)).catch(() => null);
+    if (!pmSnap || !pmSnap.exists()) return;
+    const pmData = pmSnap.data();
+    const inboxId = typeof pmData.inboxId === 'string' ? pmData.inboxId : '';
+    const inboxPubKey = typeof pmData.inboxPublicKey === 'string' ? pmData.inboxPublicKey.trim() : '';
+    if (!/^[a-f0-9]{64}$/.test(inboxId) || inboxPubKey.length < 64) return;
+
+    const branchOrders = orders
+      .filter((o) => o?.id && o.managerId && sanitizeId(o.managerId) === cleanMgrId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-100);
+    if (branchOrders.length === 0) return;
+
+    const inboxRef = doc(db, 'orderInboxes', inboxId);
+    const inboxSnap = await getDoc(inboxRef).catch(() => null);
+    const prevItems =
+      inboxSnap?.exists() && Array.isArray(inboxSnap.data().items)
+        ? (inboxSnap.data().items as Array<{ id?: string }>)
+        : [];
+    const seenIds = new Set(prevItems.map((it) => String(it?.id || '')).filter(Boolean));
+    const missing = branchOrders.filter((o) => !seenIds.has(o.id));
+    if (missing.length === 0 && inboxSnap?.exists()) return;
+
+    const envelopes: Record<string, unknown>[] = [];
+    for (const ord of missing) {
+      const env = await encryptOrderEnvelopeBrowser(ord, inboxPubKey);
+      if (env) envelopes.push(env);
+    }
+    if (envelopes.length === 0 && inboxSnap?.exists()) return;
+    const mergedItems = [...prevItems, ...envelopes].slice(-100);
+    if (inboxSnap && inboxSnap.exists()) {
+      await updateDoc(inboxRef, {
+        items: mergedItems,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(inboxRef, {
+        id: inboxId,
+        managerId: cleanMgrId,
+        items: mergedItems,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal branch inbox backfill
+  }
 }
 
 export interface ManagerLookupResult {
@@ -2551,7 +2757,7 @@ export async function syncClientPortalSnapshotsForClients(params: {
   }
 }
 
-function pickPreferredPortalSummary(
+export function pickPreferredPortalSummary(
   existing: ClientPortalOrderSummary | undefined,
   incoming: ClientPortalOrderSummary
 ): ClientPortalOrderSummary {

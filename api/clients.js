@@ -1893,6 +1893,7 @@ export default async function handler(req, res) {
                   inboxId: String(gerenteOrderKeyDoc.inboxId),
                   inboxPublicKey: String(gerenteOrderKeyDoc.inboxPublicKey),
                   encryptedPrivateKey: personalWrappedOrderKey,
+                  directoryCredHash: managerCredHash,
                   statusOverrides:
                     gerenteOrderKeyDoc.statusOverrides &&
                     typeof gerenteOrderKeyDoc.statusOverrides === 'object'

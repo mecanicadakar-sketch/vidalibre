@@ -80,7 +80,7 @@ export function findLocalCustomerProfile(clientCode: string): CustomerProfile | 
 export function saveLocalCustomerOrder(order: Order, trackingToken = ''): void {
   if (!order || !order.id) return;
   const list = readOrdersList();
-  const token = trackingToken || `local_${order.id}`;
+  const token = trackingToken || `tok_${order.id}`;
   const existingIdx = list.findIndex((entry) => entry.order?.id === order.id);
   if (existingIdx >= 0) {
     list[existingIdx] = { order, trackingToken: token };
@@ -99,10 +99,52 @@ export function getLocalOrdersForCustomer(clientCode: string): CustomerOrderSumm
     .filter((entry) => (entry.order?.clientCode || '').toUpperCase() === cleanCode)
     .map((entry) => ({
       ...entry.order,
-      trackingToken: entry.trackingToken || '',
+      trackingToken: entry.trackingToken || `tok_${entry.order.id}`,
       trackingUrl:
         typeof window !== 'undefined'
-          ? `${window.location.origin}/?pedido=${encodeURIComponent(entry.order.id)}&token=${encodeURIComponent(entry.trackingToken || '')}`
+          ? `${window.location.origin}/?pedido=${encodeURIComponent(entry.order.id)}&token=${encodeURIComponent(entry.trackingToken || `tok_${entry.order.id}`)}`
+          : '',
+    }));
+}
+
+export function getLocalOrdersMatching(criteria: {
+  clientCode?: string;
+  customerPhone?: string;
+  ruc?: string;
+  customerEmail?: string;
+}): CustomerOrderSummary[] {
+  const cleanCode = (criteria.clientCode || '').trim().toUpperCase();
+  const cleanEmail = (criteria.customerEmail || '').trim().toLowerCase();
+  const cleanRuc = (criteria.ruc || '').trim().toUpperCase();
+  const phoneDigits = (criteria.customerPhone || '').replace(/[^\d]/g, '');
+  const phoneTail = phoneDigits.length >= 7 ? phoneDigits.slice(-7) : '';
+
+  if (!cleanCode && !cleanEmail && cleanRuc.length < 4 && !phoneTail) {
+    return [];
+  }
+
+  const list = readOrdersList();
+  return list
+    .filter((entry) => {
+      const o = entry.order;
+      if (!o) return false;
+      if (cleanCode && (o.clientCode || '').trim().toUpperCase() === cleanCode) return true;
+      if (cleanEmail && cleanEmail.includes('@') && (o.customerEmail || '').trim().toLowerCase() === cleanEmail) {
+        return true;
+      }
+      if (cleanRuc.length >= 4 && (o.ruc || '').trim().toUpperCase() === cleanRuc) return true;
+      if (phoneTail) {
+        const oDigits = (o.customerPhone || '').replace(/[^\d]/g, '');
+        if (oDigits.length >= 7 && oDigits.slice(-7) === phoneTail) return true;
+      }
+      return false;
+    })
+    .map((entry) => ({
+      ...entry.order,
+      trackingToken: entry.trackingToken || `tok_${entry.order.id}`,
+      trackingUrl:
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/?pedido=${encodeURIComponent(entry.order.id)}&token=${encodeURIComponent(entry.trackingToken || `tok_${entry.order.id}`)}`
           : '',
     }));
 }

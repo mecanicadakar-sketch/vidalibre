@@ -2665,7 +2665,8 @@ async function startServer() {
 
   // Create customer order (server-authoritative pricing + manager routing + instant admin/manager notification)
   app.post('/api/orders', async (req: Request, res: Response) => {
-    if (String(req.query.action || '') === 'init-inbox') {
+    const postAction = String(req.query.action || '');
+    if (postAction === 'init-inbox' || postAction === 'prepare-admin-inbox') {
       void ordersHandler(req, res);
       return;
     }
@@ -2742,11 +2743,30 @@ async function startServer() {
 
     let managerInboxId = '';
     let managerInboxPublicKey = '';
+    let adminInboxId = '';
+    let adminInboxPublicKey = '';
     const lookupManagerId = assignedManager?.id || requestedManagerId;
 
-    if (lookupManagerId && /^[a-zA-Z0-9_-]{3,80}$/.test(lookupManagerId)) {
-      const publicMgrDoc = await fetchFirestoreDocRest(`publicManagers/${lookupManagerId}`);
-      if (publicMgrDoc && publicMgrDoc.active !== false) {
+    const [publicMgrDoc, storeCfgDoc] = await Promise.all([
+      lookupManagerId && /^[a-zA-Z0-9_-]{3,80}$/.test(lookupManagerId)
+        ? fetchFirestoreDocRest(`publicManagers/${lookupManagerId}`)
+        : Promise.resolve(null),
+      fetchFirestoreDocRest('storeConfig/main'),
+    ]);
+
+    if (storeCfgDoc) {
+      if (typeof storeCfgDoc.adminInboxId === 'string' && /^[a-f0-9]{64}$/.test(storeCfgDoc.adminInboxId)) {
+        adminInboxId = storeCfgDoc.adminInboxId;
+      }
+      if (
+        typeof storeCfgDoc.adminInboxPublicKey === 'string' &&
+        storeCfgDoc.adminInboxPublicKey.trim().length >= 64
+      ) {
+        adminInboxPublicKey = storeCfgDoc.adminInboxPublicKey.trim();
+      }
+    }
+
+    if (publicMgrDoc && publicMgrDoc.active !== false) {
         if (typeof publicMgrDoc.inboxId === 'string' && /^[a-f0-9]{64}$/.test(publicMgrDoc.inboxId)) {
           managerInboxId = publicMgrDoc.inboxId;
         }
@@ -2795,7 +2815,6 @@ async function startServer() {
           upsertServerManagerFromRecord(assignedManager);
         }
       }
-    }
 
     const verifiedItems: OrderItem[] = [];
     let totalCents = 0;
@@ -3117,23 +3136,33 @@ async function startServer() {
           serverTimeFields: ['updatedAt'],
         });
       }
-      const fsCommit = await firestoreRestCommit(fsWrites).catch(() => ({ ok: false }));
+      let fsCommit = await firestoreRestCommit(fsWrites).catch(() => ({ ok: false }));
+      if (!fsCommit.ok && fsWrites.length > 2) {
+        fsCommit = await firestoreRestCommit([fsWrites[0], fsWrites[1]]).catch(() => ({ ok: false }));
+      }
+      if (!fsCommit.ok) {
+        fsCommit = await firestoreRestCommit([fsWrites[0]]).catch(() => ({ ok: false }));
+      }
       persistedToFirestore = Boolean(fsCommit.ok);
 
-      if (managerInboxId && managerInboxPublicKey) {
+      const deliverInbox = async (targetInboxId: string, targetPubKey: string) => {
+        if (!targetInboxId || !targetPubKey) return;
         try {
-          const envelope = encryptOrderEnvelopeServer(publicOrder, managerInboxPublicKey);
+          const envelope = encryptOrderEnvelopeServer(publicOrder, targetPubKey);
           for (let attempt = 0; attempt < 2; attempt += 1) {
-            const inboxDoc = (await firestoreRestGetDoc(`orderInboxes/${managerInboxId}`)) as Record<
+            const inboxDoc = (await firestoreRestGetDoc(`orderInboxes/${targetInboxId}`)) as Record<
               string,
               unknown
             > | null;
             if (!inboxDoc) break;
             const prevItems = Array.isArray(inboxDoc.items) ? inboxDoc.items : [];
+            if (prevItems.some((it) => it && typeof it === 'object' && (it as { id?: string }).id === publicOrder.id)) {
+              break;
+            }
             const nextItems = [...prevItems.slice(-99), envelope];
             const inboxCommit = await firestoreRestCommit([
               {
-                path: `orderInboxes/${managerInboxId}`,
+                path: `orderInboxes/${targetInboxId}`,
                 data: { items: nextItems },
                 updateMaskFields: ['items'],
                 serverTimeFields: ['updatedAt'],
@@ -3144,6 +3173,13 @@ async function startServer() {
         } catch {
           // Non-fatal if encrypted inbox append fails
         }
+      };
+
+      if (managerInboxId && managerInboxPublicKey) {
+        await deliverInbox(managerInboxId, managerInboxPublicKey);
+      }
+      if (adminInboxId && adminInboxPublicKey && adminInboxId !== managerInboxId) {
+        await deliverInbox(adminInboxId, adminInboxPublicKey);
       }
     }
 

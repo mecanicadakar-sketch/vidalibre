@@ -181,7 +181,6 @@ export function CartCheckoutDrawer({
         updatedAt: now,
       };
       saveLocalCustomerProfile(customerProfile);
-      saveLocalCustomerOrder(fallbackOrder, `local_${orderId}`);
       const persistedInCloud = await createPublicOrderInFirestore(fallbackOrder);
       if (!persistedInCloud) {
         setErrorMessage(
@@ -189,6 +188,7 @@ export function CartCheckoutDrawer({
         );
         return;
       }
+      saveLocalCustomerOrder(fallbackOrder, `tok_${orderId}`);
       void createPublicCustomerInFirestore(customerProfile);
 
       const targetWa = (
@@ -218,8 +218,8 @@ export function CartCheckoutDrawer({
       )}`;
       onOrderCreated({
         order: fallbackOrder,
-        accessToken: `local_${orderId}`,
-        trackingUrl: '',
+        accessToken: `tok_${orderId}`,
+        trackingUrl: `/?pedido=${encodeURIComponent(orderId)}&token=${encodeURIComponent(`tok_${orderId}`)}`,
         whatsappOrderUrl,
       });
     };

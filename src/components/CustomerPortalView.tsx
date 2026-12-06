@@ -50,6 +50,7 @@ import {
 import {
   findLocalCustomerProfile,
   getLocalOrdersForCustomer,
+  getLocalOrdersMatching,
   saveLocalCustomerOrder,
   saveLocalCustomerProfile,
 } from '../lib/localCustomerStore.ts';
@@ -268,6 +269,12 @@ export function CustomerPortalView({
     const clean = rawCode.trim().toUpperCase();
     if (!clean) {
       setErrorMsg('Ingresa tu número de cliente único (ej. CLI-7K9P2M).');
+      return;
+    }
+    if (/^PED-[A-Z0-9-]+$/i.test(clean)) {
+      setErrorMsg(
+        `El código ${clean} corresponde a un número de pedido. Para ver todos tus pedidos ingresa tu número de cliente (ej. CLI-7K9P2M) o abre la pestaña "Mi Pedido".`
+      );
       return;
     }
 
@@ -530,6 +537,20 @@ export function CustomerPortalView({
           }
         }
 
+        const localMatches = getLocalOrdersMatching({
+          clientCode: resolvedProfile.clientCode || meta.clientCode,
+          customerPhone: resolvedProfile.customerPhone || meta.customerPhone,
+          ruc: resolvedProfile.ruc || meta.ruc,
+          customerEmail:
+            resolvedProfile.customerEmail ||
+            (meta.email && meta.email.includes('@') && !meta.email.startsWith('@')
+              ? meta.email
+              : undefined),
+        });
+        for (const ord of localMatches) {
+          mergeOrder(ord);
+        }
+
         const sortedOrders = Array.from(merged.values()).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt)
         );
@@ -564,6 +585,12 @@ export function CustomerPortalView({
       setCodeInput(initialClientCode);
       setAccessMode('code');
       void lookupCustomer(initialClientCode);
+      return;
+    }
+    if (!initialClientUsername && !customer && !codeInput && activeSessionOrder?.clientCode) {
+      setCodeInput(activeSessionOrder.clientCode);
+      setAccessMode('code');
+      void lookupCustomer(activeSessionOrder.clientCode);
     }
   }, [
     isAuthenticatedClient,
@@ -571,6 +598,9 @@ export function CustomerPortalView({
     clientToken,
     initialClientCode,
     initialClientUsername,
+    activeSessionOrder?.clientCode,
+    customer,
+    codeInput,
     loadAuthenticatedClientOrders,
     lookupCustomer,
   ]);

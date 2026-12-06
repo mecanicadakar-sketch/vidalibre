@@ -80,6 +80,7 @@ import {
   type PushSystemStatus,
 } from '../lib/realtime.ts';
 import {
+  backfillBranchInboxOrdersForManager,
   backfillClientCodeProfilesInFirestore,
   checkManagerAccessInFirestore,
   checkoutOrderInCajaFirestore,
@@ -90,6 +91,7 @@ import {
   loadClientPortalOrdersFromFirestore,
   loadIpSecurityRecordsFromFirestore,
   loadUsuariosFromFirestore,
+  pickPreferredPortalSummary,
   resolveFirestoreRoleForUser,
   subscribeToFirestoreOrders,
   syncAllCatalogCollectionsToFirestore,
@@ -107,6 +109,7 @@ import {
   type ManagerAccessStatus,
   type ManagerLookupResult,
 } from '../lib/firestoreSync.ts';
+import { getLocalOrdersMatching } from '../lib/localCustomerStore.ts';
 import {
   compressImageFileToDataUrl,
   isValidSafeImageUrl,
@@ -541,6 +544,11 @@ export function AdminDashboardView({
       setLoadingClientOrders(true);
       try {
         const merged = new Map<string, ClientPortalOrderSummary>();
+        const upsertSummary = (item: ClientPortalOrderSummary) => {
+          if (!item?.id) return;
+          merged.set(item.id, pickPreferredPortalSummary(merged.get(item.id), item));
+        };
+
         const token = await getAuthBearerToken();
         if (token) {
           try {
@@ -552,7 +560,57 @@ export function AdminDashboardView({
               const payload = (await res.json()) as { orders?: ClientPortalOrderSummary[] };
               if (Array.isArray(payload.orders)) {
                 for (const item of payload.orders) {
-                  if (item?.id) merged.set(item.id, item);
+                  if (item?.id) upsertSummary(item);
+                }
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        const cleanCode = currentRole.clientCode ? currentRole.clientCode.trim().toUpperCase() : '';
+        if (cleanCode) {
+          try {
+            const codeRes = await apiFetch(
+              `/api/clients?action=lookup-orders&code=${encodeURIComponent(cleanCode)}`
+            );
+            const codeCt = codeRes.headers.get('content-type') || '';
+            if (codeRes.ok && codeCt.includes('application/json')) {
+              const codeData = (await codeRes.json()) as { orders?: ClientPortalOrderSummary[] };
+              for (const item of codeData.orders || []) {
+                if (item?.id) upsertSummary(item);
+              }
+            } else {
+              const expressRes = await apiFetch(`/api/customers/${encodeURIComponent(cleanCode)}`);
+              const expressCt = expressRes.headers.get('content-type') || '';
+              if (expressRes.ok && expressCt.includes('application/json')) {
+                const expressData = (await expressRes.json()) as { orders?: Order[] };
+                for (const ord of expressData.orders || []) {
+                  if (!ord?.id) continue;
+                  upsertSummary({
+                    id: ord.id,
+                    orderCode: ord.orderCode,
+                    clientCode: ord.clientCode,
+                    customerName: ord.customerName,
+                    totalCents: ord.totalCents,
+                    discountCents: ord.discountCents,
+                    cashReceivedCents: ord.cashReceivedCents,
+                    changeCents: ord.changeCents,
+                    currency: ord.currency,
+                    status: ord.status,
+                    paymentStatus: ord.paymentStatus,
+                    paymentMethod: ord.paymentMethod,
+                    ticketNumber: ord.ticketNumber,
+                    itemsSummary: ord.items.map((i) => `${i.quantity}× ${i.name}`).join(', '),
+                    items: ord.items,
+                    managerId: ord.managerId,
+                    managerCompany: ord.managerCompany,
+                    managerWhatsapp: ord.managerWhatsapp,
+                    trackingToken: `tok_${ord.id}`,
+                    createdAt: ord.createdAt,
+                    updatedAt: ord.updatedAt,
+                  });
                 }
               }
             }
@@ -563,15 +621,48 @@ export function AdminDashboardView({
 
         const fsOrders = await loadClientPortalOrdersFromFirestore({
           credHash: currentRole.credHash,
+          clientCode: cleanCode || undefined,
           email: user?.email || currentRole.email,
           userUid: user?.uid,
           products: productsRef.current,
           fallbackCurrency: configRef.current.currency,
         }).catch(() => [] as ClientPortalOrderSummary[]);
         for (const item of fsOrders) {
-          if (item?.id && !merged.has(item.id)) {
-            merged.set(item.id, item);
+          if (item?.id) {
+            upsertSummary(item);
           }
+        }
+
+        const localMatches = getLocalOrdersMatching({
+          clientCode: cleanCode || undefined,
+          customerPhone: currentRole.customerPhone,
+          ruc: currentRole.ruc,
+          customerEmail: user?.email || currentRole.email,
+        });
+        for (const ord of localMatches) {
+          upsertSummary({
+            id: ord.id,
+            orderCode: ord.orderCode,
+            clientCode: ord.clientCode,
+            customerName: ord.customerName,
+            totalCents: ord.totalCents,
+            discountCents: ord.discountCents,
+            cashReceivedCents: ord.cashReceivedCents,
+            changeCents: ord.changeCents,
+            currency: ord.currency,
+            status: ord.status,
+            paymentStatus: ord.paymentStatus,
+            paymentMethod: ord.paymentMethod,
+            ticketNumber: ord.ticketNumber,
+            itemsSummary: ord.items.map((i) => `${i.quantity}× ${i.name}`).join(', '),
+            items: ord.items,
+            managerId: ord.managerId,
+            managerCompany: ord.managerCompany,
+            managerWhatsapp: ord.managerWhatsapp,
+            trackingToken: ord.trackingToken || `tok_${ord.id}`,
+            createdAt: ord.createdAt,
+            updatedAt: ord.updatedAt,
+          });
         }
 
         setClientPortalOrders(
@@ -651,6 +742,19 @@ export function AdminDashboardView({
           .catch(() => {
             autoSyncedRef.current = false;
           });
+      }
+      if (
+        user &&
+        auth.currentUser &&
+        auth.currentUser.uid === user.uid &&
+        auth.currentUser.emailVerified &&
+        currentRole.role === 'manager' &&
+        currentRole.manager?.id &&
+        fsData.orders.length > 0
+      ) {
+        void backfillBranchInboxOrdersForManager(currentRole.manager.id, fsData.orders).catch(
+          () => {}
+        );
       }
     },
     [user, onSyncDashboardData, loadClientsDirectory, loadClientPortalOrders]
@@ -909,21 +1013,26 @@ export function AdminDashboardView({
         if (
           data.inboxConfigured === false &&
           !didInitInbox &&
-          roleInfo.role === 'manager' &&
           isPinStaff
         ) {
           didInitInbox = true;
-          try {
-            const initRes = await apiFetch('/api/orders?action=init-inbox', {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${activeToken}` },
-            });
-            if (initRes.ok && !cancelled) {
-              await pollOrders();
-              return;
+          if (roleInfo.role === 'manager') {
+            try {
+              const initRes = await apiFetch('/api/orders?action=init-inbox', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${activeToken}` },
+              });
+              if (initRes.ok && !cancelled) {
+                await pollOrders();
+                return;
+              }
+            } catch {
+              // Non-fatal
             }
-          } catch {
-            // Non-fatal
+          } else if (roleInfo.role === 'super_admin') {
+            setActionBanner(
+              'Para cargar pedidos desde Usuario y PIN de Administrador, inicia sesión una vez con Google Administrador para activar el buzón cifrado.'
+            );
           }
         }
 
@@ -2112,36 +2221,40 @@ export function AdminDashboardView({
             whatsappUrl?: string;
             error?: string;
           };
-          if (!res.ok || !data.order) {
+          if (res.status === 404) {
+            // Order exists in Firestore / encrypted inbox rather than local Express memory; fall through
+          } else if (!res.ok || !data.order) {
             setActionBanner(data.error || 'Error al actualizar el estado.');
             return;
-          }
-          setSelectedOrder(data.order);
-          setStatusNote('');
-          if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
-            if (isSuperAdmin) {
-              void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+          } else {
+            setSelectedOrder(data.order);
+            setStatusNote('');
+            if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || isManager)) {
+              if (isSuperAdmin) {
+                void syncOrderToFirestore(data.order, user.uid).catch(() => {});
+              }
+              const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
+              if (clientRecords.length > 0) {
+                const updatedOrdersList = liveOrders.map((o) =>
+                  o?.id === data.order!.id ? data.order! : o
+                );
+                void syncClientPortalSnapshotsForClients({
+                  clients: clientRecords,
+                  orders: updatedOrdersList,
+                  managerUid: user.uid,
+                  managerOwnerEmail: user.email || undefined,
+                }).catch(() => {});
+              }
             }
-            const clientRecords = staffUsuarios.filter((u) => u.role === 'cliente');
-            if (clientRecords.length > 0) {
-              const updatedOrdersList = liveOrders.map((o) =>
-                o?.id === data.order!.id ? data.order! : o
-              );
-              void syncClientPortalSnapshotsForClients({
-                clients: clientRecords,
-                orders: updatedOrdersList,
-                managerUid: user.uid,
-                managerOwnerEmail: user.email || undefined,
-              }).catch(() => {});
-            }
+            setActionBanner(
+              `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
+            );
+            await fetchAdminDashboard();
+            return;
           }
-          setActionBanner(
-            `Pedido ${data.order.orderCode} actualizado a ${ORDER_STATUS_META[nextStatus].label}. Notificación push enviada al cliente.`
-          );
-          await fetchAdminDashboard();
-          return;
+        } else {
+          setApiUnavailable(true);
         }
-        setApiUnavailable(true);
       }
 
       if (user && auth.currentUser?.uid === user.uid && (isSuperAdmin || roleInfo?.role === 'manager')) {
@@ -3811,7 +3924,7 @@ export function AdminDashboardView({
               populateManagerFormRef.current(meta.manager);
             }
             void loadFirestoreDashboardRef.current(meta, token);
-          } else if (meta.role === 'personal') {
+          } else if (meta.role === 'super_admin' || meta.role === 'personal') {
             void loadFirestoreDashboardRef.current(meta, token);
           } else if (meta.role === 'cliente') {
             void loadClientPortalOrders(meta);
