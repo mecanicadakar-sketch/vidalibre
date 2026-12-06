@@ -273,7 +273,7 @@ export function CustomerPortalView({
     }
     if (/^PED-[A-Z0-9-]+$/i.test(clean)) {
       setErrorMsg(
-        `El código ${clean} corresponde a un número de pedido. Para ver todos tus pedidos ingresa tu número de cliente (ej. CLI-7K9P2M) o abre la pestaña "Mi Pedido".`
+        `El código ${clean} corresponde a un número de pedido. Para ver todos tus pedidos ingresa tu número de cliente (ej. CLI-7K9P2M).`
       );
       return;
     }

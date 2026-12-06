@@ -77,19 +77,10 @@ export function OrderTrackingView({
               No tienes un pedido activo en esta sesión
             </h2>
             <p className="text-sm text-stone-600 max-w-md mx-auto">
-              Selecciona productos en el catálogo para generar tu pedido automático o consulta tu historial con tu número de cliente único.
+              Selecciona productos en el catálogo para generar tu pedido automático.
             </p>
           </div>
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-            {onOpenCustomerPortal && (
-              <button
-                type="button"
-                onClick={() => onOpenCustomerPortal()}
-                className="min-h-[44px] px-5 py-2.5 text-sm font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
-              >
-                Consultar por N° de cliente
-              </button>
-            )}
+          <div className="flex items-center justify-center">
             <button
               type="button"
               onClick={onBackToCatalog}

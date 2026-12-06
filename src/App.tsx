@@ -1335,7 +1335,7 @@ export default function App() {
                 Panel Cliente
               </button>
             )}
-            {(!isExternalClientApp || Boolean(customerOrder)) && (
+            {Boolean(customerOrder) && (
               <button
                 type="button"
                 onClick={() => setView('tracking')}
