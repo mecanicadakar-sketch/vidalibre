@@ -3872,14 +3872,61 @@ export function AdminDashboardView({
     []
   );
 
+  const unifiedOrders = useMemo(() => {
+    const byId = new Map<string, Order>();
+    const byKey = new Map<string, Order>();
+
+    const scoreOrder = (order: Order) => {
+      const paidScore = order.paymentStatus === 'paid' ? 4 : 0;
+      const ticketScore = order.ticketNumber ? 2 : 0;
+      const statusScore =
+        order.status === 'delivered'
+          ? 3
+          : order.status === 'shipped' || order.status === 'preparing' || order.status === 'paid'
+            ? 2
+            : 0;
+      const ts = new Date(order.updatedAt || order.createdAt || 0).getTime() || 0;
+      return { rank: paidScore + ticketScore + statusScore, ts };
+    };
+
+    const pickBetterOrder = (a: Order, b: Order): Order => {
+      const sa = scoreOrder(a);
+      const sb = scoreOrder(b);
+      if (sb.rank !== sa.rank) return sb.rank > sa.rank ? b : a;
+      return sb.ts >= sa.ts ? b : a;
+    };
+
+    for (const order of liveOrders) {
+      if (!order?.id) continue;
+      const existingById = byId.get(order.id);
+      byId.set(order.id, existingById ? pickBetterOrder(existingById, order) : order);
+    }
+
+    for (const order of byId.values()) {
+      const codeKey = order.orderCode
+        ? `${order.orderCode.trim().toUpperCase()}|${(order.clientCode || '').trim().toUpperCase()}`
+        : order.id;
+      const existingByKey = byKey.get(codeKey);
+      byKey.set(codeKey, existingByKey ? pickBetterOrder(existingByKey, order) : order);
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime() || 0;
+      const tb = new Date(b.createdAt || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [liveOrders]);
+
   const filteredOrders = useMemo(() => {
-    return liveOrders.filter((order) => {
+    return unifiedOrders.filter((order) => {
       const matchesStatus =
         statusFilter === 'all'
           ? true
           : statusFilter === 'new'
             ? isNewOrderRecord(order)
-            : order.status === statusFilter;
+            : statusFilter === 'paid'
+              ? order.paymentStatus === 'paid' || order.status === 'paid'
+              : order.status === statusFilter;
       const q = searchQuery.trim().toLowerCase();
       const matchesQuery =
         !q ||
@@ -3890,20 +3937,23 @@ export function AdminDashboardView({
         (order.managerCompany && order.managerCompany.toLowerCase().includes(q));
       return matchesStatus && matchesQuery;
     });
-  }, [liveOrders, statusFilter, searchQuery, isNewOrderRecord]);
+  }, [unifiedOrders, statusFilter, searchQuery, isNewOrderRecord]);
 
   const kpis = useMemo(() => {
-    const totalOrders = liveOrders.length;
-    const paidRevenueCents = liveOrders
+    const totalOrders = unifiedOrders.length;
+    const paidRevenueCents = unifiedOrders
       .filter((o) => o.paymentStatus === 'paid')
       .reduce((acc, o) => acc + o.totalCents, 0);
-    const pendingCount = liveOrders.filter(
+    const pendingCount = unifiedOrders.filter(
       (o) => o.status === 'pending_payment' || o.status === 'paid' || o.status === 'preparing'
     ).length;
-    const newOrdersCount = liveOrders.filter((o) => isNewOrderRecord(o)).length;
-    const deliveredCount = liveOrders.filter((o) => o.status === 'delivered').length;
-    return { totalOrders, paidRevenueCents, pendingCount, newOrdersCount, deliveredCount };
-  }, [liveOrders, isNewOrderRecord]);
+    const newOrdersCount = unifiedOrders.filter((o) => isNewOrderRecord(o)).length;
+    const paidCount = unifiedOrders.filter(
+      (o) => o.paymentStatus === 'paid' || o.status === 'paid'
+    ).length;
+    const deliveredCount = unifiedOrders.filter((o) => o.status === 'delivered').length;
+    return { totalOrders, paidRevenueCents, pendingCount, newOrdersCount, paidCount, deliveredCount };
+  }, [unifiedOrders, isNewOrderRecord]);
 
   const unreadNotifications = useMemo(
     () => liveNotifications.filter((n) => n && !n.read),
@@ -3911,8 +3961,8 @@ export function AdminDashboardView({
   );
 
   const newestPendingOrder = useMemo(
-    () => liveOrders.find((o) => o && isNewOrderRecord(o)) || null,
-    [liveOrders, isNewOrderRecord]
+    () => unifiedOrders.find((o) => o && isNewOrderRecord(o)) || null,
+    [unifiedOrders, isNewOrderRecord]
   );
 
   const handleJumpToNewOrder = useCallback(
@@ -4307,58 +4357,38 @@ export function AdminDashboardView({
         </div>
       </div>
 
-      {!isCliente && newestPendingOrder && kpis.newOrdersCount > 0 && (
-        <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-emerald-900 text-white flex items-center justify-center shrink-0 mt-0.5">
-              <BellRing className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-900 text-white text-[10px] font-semibold">
+      {!isCliente &&
+        newestPendingOrder &&
+        kpis.newOrdersCount > 0 &&
+        (activeTab !== 'orders' || selectedOrder?.id !== newestPendingOrder.id) && (
+          <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-emerald-900 text-white flex items-center justify-center shrink-0">
+                <BellRing className="w-4 h-4" />
+              </div>
+              <p className="text-xs text-emerald-950 truncate">
+                <span className="font-semibold">
                   {kpis.newOrdersCount === 1
-                    ? '¡Llegó un pedido nuevo!'
-                    : `${kpis.newOrdersCount} pedidos nuevos por procesar`}
-                </span>
-                <span className="font-mono-num text-xs font-semibold text-emerald-950">
-                  {newestPendingOrder.orderCode} ·{' '}
+                    ? 'Pedido nuevo recibido:'
+                    : `${kpis.newOrdersCount} pedidos nuevos:`}
+                </span>{' '}
+                <span className="font-mono-num font-semibold">{newestPendingOrder.orderCode}</span>{' '}
+                · {newestPendingOrder.customerName} ·{' '}
+                <span className="font-mono-num font-semibold">
                   {formatMoney(newestPendingOrder.totalCents, newestPendingOrder.currency)}
                 </span>
-              </div>
-              <p className="text-xs text-emerald-950 mt-1">
-                <strong>{newestPendingOrder.customerName}</strong>
-                {newestPendingOrder.clientCode ? ` (${newestPendingOrder.clientCode})` : ''} ·{' '}
-                {newestPendingOrder.items.length} producto
-                {newestPendingOrder.items.length === 1 ? '' : 's'} ·{' '}
-                {formatDateTime(newestPendingOrder.createdAt)}. Selecciona{' '}
-                <strong>Ir al pedido nuevo</strong> para revisarlo o{' '}
-                <strong>Facturar y generar ticket</strong> para cobrarlo en Caja.
               </p>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => handleJumpToNewOrder(newestPendingOrder)}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-white border border-emerald-300 rounded-xl hover:bg-emerald-100 transition-colors"
+              className="min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors shrink-0 self-start sm:self-center"
             >
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-800 shrink-0" />
-              <span>Ir al pedido nuevo</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onMarkNotificationsRead?.();
-                handleLoadOrderInCaja(newestPendingOrder);
-              }}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
-            >
-              <Receipt className="w-3.5 h-3.5 shrink-0" />
-              <span>Facturar y generar ticket</span>
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>Ver pedido nuevo</span>
             </button>
           </div>
-        </div>
-      )}
+        )}
 
       {actionBanner && (
         <div className="bg-white border border-stone-200 rounded-xl px-4 py-3 text-xs font-medium text-stone-800 flex items-center justify-between gap-4">
@@ -4373,12 +4403,12 @@ export function AdminDashboardView({
         </div>
       )}
 
-      {!isCliente && (notificationsPanelOpen || unreadNotifications.length > 0) && (
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-3">
+      {!isCliente && notificationsPanelOpen && (
+        <div className="bg-white border border-stone-200 rounded-2xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <BellRing className="w-4 h-4 text-emerald-800 shrink-0" />
-              <h2 className="text-xs font-semibold text-emerald-950">
+              <h2 className="text-xs font-semibold text-stone-900">
                 Avisos de pedidos ({unreadNotifications.length} sin leer · {liveNotifications.length} total)
               </h2>
             </div>
@@ -4389,20 +4419,18 @@ export function AdminDashboardView({
                   onClick={() => {
                     onMarkNotificationsRead?.();
                   }}
-                  className="px-2.5 py-1 text-[11px] font-medium text-emerald-900 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors"
+                  className="px-2.5 py-1 text-[11px] font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors"
                 >
                   Marcar leídos
                 </button>
               )}
-              {notificationsPanelOpen && (
-                <button
-                  type="button"
-                  onClick={() => setNotificationsPanelOpen(false)}
-                  className="px-2 py-1 text-[11px] font-medium text-stone-600 hover:text-stone-900"
-                >
-                  Ocultar
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setNotificationsPanelOpen(false)}
+                className="px-2 py-1 text-[11px] font-medium text-stone-600 hover:text-stone-900"
+              >
+                Ocultar
+              </button>
             </div>
           </div>
 
@@ -4412,74 +4440,47 @@ export function AdminDashboardView({
             </p>
           ) : (
             <div className="space-y-2 max-h-60 overflow-y-auto">
-              {(notificationsPanelOpen ? liveNotifications : unreadNotifications)
-                .slice(0, 8)
-                .map((notif) => {
-                  const matchedOrder = liveOrders.find(
-                    (o) =>
-                      (notif.orderId && o?.id === notif.orderId) ||
-                      (notif.orderCode && o?.orderCode === notif.orderCode)
-                  );
-                  const matchedIsNew = isNewOrderRecord(matchedOrder);
-                  return (
-                    <div
-                      key={notif.id}
-                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-xl border ${
-                        notif.read
-                          ? 'bg-white/80 border-stone-200 text-stone-700'
-                          : 'bg-white border-emerald-300 text-stone-900 shadow-2xs'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {matchedIsNew && (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[10px] font-semibold">
-                              Pedido nuevo
-                            </span>
-                          )}
-                          <p className="text-xs font-semibold truncate">{notif.title}</p>
-                        </div>
-                        <p className="text-[11px] text-stone-600 truncate">
-                          {notif.body} · {formatDateTime(notif.timestamp)}
-                        </p>
+              {liveNotifications.slice(0, 8).map((notif) => {
+                const matchedOrder = unifiedOrders.find(
+                  (o) =>
+                    (notif.orderId && o?.id === notif.orderId) ||
+                    (notif.orderCode && o?.orderCode === notif.orderCode)
+                );
+                const matchedIsNew = isNewOrderRecord(matchedOrder);
+                return (
+                  <div
+                    key={notif.id}
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 rounded-xl border ${
+                      notif.read
+                        ? 'bg-stone-50/70 border-stone-200 text-stone-700'
+                        : 'bg-emerald-50/50 border-emerald-200 text-stone-900'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {matchedIsNew && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[10px] font-semibold">
+                            Nuevo
+                          </span>
+                        )}
+                        <p className="text-xs font-semibold truncate">{notif.title}</p>
                       </div>
-                      {matchedOrder && (
-                        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-center shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveTab('orders');
-                              setSelectedOrder(matchedOrder);
-                              onMarkNotificationsRead?.();
-                              setNotificationsPanelOpen(false);
-                            }}
-                            className="px-2.5 py-1.5 text-[11px] font-semibold text-stone-800 bg-white border border-stone-200 rounded-lg hover:bg-stone-50 transition-colors"
-                          >
-                            Ver pedido
-                          </button>
-                          {matchedOrder.status !== 'cancelled' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onMarkNotificationsRead?.();
-                                setNotificationsPanelOpen(false);
-                                handleLoadOrderInCaja(matchedOrder);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-800 transition-colors"
-                            >
-                              <Receipt className="w-3 h-3 shrink-0" />
-                              <span>
-                                {matchedOrder.ticketNumber
-                                  ? 'Ver ticket'
-                                  : 'Facturar y generar ticket'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-                      )}
+                      <p className="text-[11px] text-stone-600 truncate">
+                        {notif.body} · {formatDateTime(notif.timestamp)}
+                      </p>
                     </div>
-                  );
-                })}
+                    {matchedOrder && (
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToNewOrder(matchedOrder)}
+                        className="px-2.5 py-1.5 text-[11px] font-semibold text-stone-800 bg-white border border-stone-200 rounded-lg hover:bg-stone-50 transition-colors self-start sm:self-center shrink-0"
+                      >
+                        Ver pedido
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -4693,47 +4694,78 @@ export function AdminDashboardView({
               ref={ordersListRef}
               className="lg:col-span-7 bg-white border border-stone-200 rounded-2xl overflow-hidden scroll-mt-20"
             >
-              <div className="p-4 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Buscar por pedido, N° cliente, nombre..."
-                  className="min-h-[40px] px-3.5 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl w-full sm:w-64 focus:outline-none focus:border-emerald-800"
-                />
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value as 'all' | 'new' | OrderStatus)}
-                    className="min-h-[40px] px-3 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl bg-white text-stone-700"
-                  >
-                    <option value="all">Todos los estados</option>
-                    <option value="new">
-                      Pedidos nuevos ({kpis.newOrdersCount})
-                    </option>
-                    {(Object.keys(ORDER_STATUS_META) as OrderStatus[]).map((st) => (
-                      <option key={st} value={st}>
-                        {ORDER_STATUS_META[st].label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (roleInfo) {
-                        if (apiUnavailable || managerToken?.startsWith('vl_')) {
-                          void loadFirestoreDashboardRef.current(roleInfo, managerToken || undefined);
-                        } else {
-                          void fetchAdminDashboardRef.current();
-                        }
+              <div className="p-4 border-b border-stone-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Buscar por pedido, N° cliente, nombre..."
+                    className="min-h-[40px] px-3.5 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl w-full sm:flex-1 focus:outline-none focus:border-emerald-800"
+                  />
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      value={statusFilter}
+                      onChange={(e) =>
+                        setStatusFilter(e.target.value as 'all' | 'new' | OrderStatus)
                       }
-                    }}
-                    title="Actualizar lista de pedidos"
-                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-stone-50 border border-stone-200 rounded-xl hover:bg-stone-100 transition-colors"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Actualizar</span>
-                  </button>
+                      className="min-h-[40px] px-3 py-2 text-sm sm:text-xs border border-stone-200 rounded-xl bg-white text-stone-700"
+                    >
+                      <option value="all">Todos los estados</option>
+                      <option value="new">
+                        Pedidos nuevos ({kpis.newOrdersCount})
+                      </option>
+                      {(Object.keys(ORDER_STATUS_META) as OrderStatus[]).map((st) => (
+                        <option key={st} value={st}>
+                          {ORDER_STATUS_META[st].label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (roleInfo) {
+                          if (apiUnavailable || managerToken?.startsWith('vl_')) {
+                            void loadFirestoreDashboardRef.current(
+                              roleInfo,
+                              managerToken || undefined
+                            );
+                          } else {
+                            void fetchAdminDashboardRef.current();
+                          }
+                        }
+                      }}
+                      title="Actualizar lista de pedidos"
+                      className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-stone-700 bg-stone-50 border border-stone-200 rounded-xl hover:bg-stone-100 transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Actualizar</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 p-1 bg-stone-100 rounded-xl overflow-x-auto">
+                  {(
+                    [
+                      { key: 'all', label: `Todos (${kpis.totalOrders})` },
+                      { key: 'new', label: `Nuevos (${kpis.newOrdersCount})` },
+                      { key: 'paid', label: `Pagados (${kpis.paidCount})` },
+                      { key: 'delivered', label: `Entregados (${kpis.deliveredCount})` },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setStatusFilter(item.key)}
+                      className={`min-h-[32px] px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap flex-1 text-center ${
+                        statusFilter === item.key
+                          ? 'bg-white text-stone-900 shadow-2xs'
+                          : 'text-stone-600 hover:text-stone-900'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -4767,35 +4799,26 @@ export function AdminDashboardView({
                         }
                       };
                       return (
-                        <div
+                        <button
                           key={order.id}
-                          className={`w-full px-4 sm:px-5 py-3.5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                          type="button"
+                          onClick={selectOrderForInspector}
+                          className={`w-full text-left px-4 sm:px-5 py-3.5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
                             selected
-                              ? 'bg-stone-100/80'
+                              ? 'bg-emerald-50/70 border-l-4 border-l-emerald-900'
                               : isNew || isUnread
-                                ? 'bg-emerald-50/45 hover:bg-emerald-50/75 border-l-2 border-l-emerald-700'
+                                ? 'bg-emerald-50/35 hover:bg-emerald-50/60 border-l-2 border-l-emerald-600'
                                 : 'hover:bg-stone-50'
                           }`}
                         >
-                          <div
-                            role="button"
-                            tabIndex={0}
-                            onClick={selectOrderForInspector}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                selectOrderForInspector();
-                              }
-                            }}
-                            className="min-w-0 flex-1 text-left cursor-pointer focus:outline-none"
-                          >
+                          <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
                               <span className="font-mono-num font-semibold text-stone-900">
                                 {order.orderCode}
                               </span>
                               {isNew && (
                                 <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300 text-[10px] font-semibold">
-                                  Pedido nuevo
+                                  Nuevo
                                 </span>
                               )}
                               {order.ticketNumber && (
@@ -4827,33 +4850,22 @@ export function AdminDashboardView({
                             )}
                           </div>
 
-                          <div className="flex items-center justify-between sm:flex-col sm:items-end gap-2 shrink-0">
-                            <div className="sm:text-right">
-                              <p className="text-sm font-semibold text-stone-900 font-mono-num">
-                                {formatMoney(order.totalCents, order.currency)}
-                              </p>
-                              <p className={`text-xs font-medium mt-0.5 ${meta.textClass}`}>
+                          <div className="flex items-center justify-between sm:flex-col sm:items-end gap-1 shrink-0">
+                            <p className="text-sm font-semibold text-stone-900 font-mono-num">
+                              {formatMoney(order.totalCents, order.currency)}
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <span className={`text-xs font-medium ${meta.textClass}`}>
                                 {meta.label}
-                              </p>
-                            </div>
-                            {order.status !== 'cancelled' && (
-                              <button
-                                type="button"
-                                onClick={() => handleLoadOrderInCaja(order)}
-                                className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                                  order.ticketNumber
-                                    ? 'bg-white text-stone-800 border border-stone-200 hover:bg-stone-100'
-                                    : 'bg-emerald-900 text-white hover:bg-emerald-800'
-                                }`}
-                              >
-                                <Receipt className="w-3.5 h-3.5 shrink-0" />
-                                <span>
-                                  {order.ticketNumber ? 'Ver ticket' : 'Facturar y generar ticket'}
+                              </span>
+                              {selected && (
+                                <span className="text-[10px] font-semibold text-emerald-900">
+                                  · Abierto
                                 </span>
-                              </button>
-                            )}
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        </button>
                       );
                     })}
                 </div>
@@ -4878,13 +4890,8 @@ export function AdminDashboardView({
               ) : (
                 <div className="space-y-5">
                   {isNewOrderRecord(selectedOrder) && (
-                    <div className="rounded-xl bg-emerald-50/80 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-950">
-                      <p className="font-semibold">Pedido nuevo listo para atender</p>
-                      <p className="text-[11px] text-emerald-900 mt-0.5">
-                        1) Verifica los productos y datos del cliente · 2) Pulsa{' '}
-                        <strong>Facturar y generar ticket</strong> para cobrar en Caja · 3) Reenvía
-                        el ticket confirmado por WhatsApp.
-                      </p>
+                    <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3.5 py-2 text-xs text-emerald-950">
+                      Pedido nuevo pendiente de cobro. Verifica los artículos y cobra en Caja cuando esté listo.
                     </div>
                   )}
                   <div className="pb-4 border-b border-stone-200 flex items-start justify-between gap-3">
@@ -4957,6 +4964,48 @@ export function AdminDashboardView({
                     </div>
                   </div>
 
+                  {selectedOrder.status !== 'cancelled' && (
+                    <div className="pt-2 space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => handleLoadOrderInCaja(selectedOrder)}
+                        className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
+                      >
+                        <Receipt className="w-4 h-4 shrink-0" />
+                        <span>
+                          {selectedOrder.ticketNumber
+                            ? `Ver / Reemitir ticket (${selectedOrder.ticketNumber})`
+                            : 'Facturar y generar ticket'}
+                        </span>
+                      </button>
+                      {selectedOrder.ticketNumber && (
+                        <a
+                          href={buildTicketWhatsappUrl(
+                            selectedOrder.saleTicket ||
+                              buildSaleTicketFromOrder({
+                                order: selectedOrder,
+                                config,
+                                manager:
+                                  (selectedOrder.managerId &&
+                                    managers.find((m) => m?.id === selectedOrder.managerId)) ||
+                                  effectiveManager,
+                                cashierName:
+                                  roleInfo.staffName ||
+                                  roleInfo.email ||
+                                  effectiveManager?.managerName,
+                              })
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
+                        >
+                          <MessageCircle className="w-4 h-4 shrink-0" />
+                          <span>Reenviar ticket por WhatsApp</span>
+                        </a>
+                      )}
+                    </div>
+                  )}
+
                   <div className="pt-4 border-t border-stone-200 space-y-3">
                     <label className="block text-xs font-medium text-stone-700">
                       Nota para el cliente (se enviará por notificación push y WhatsApp)
@@ -4994,48 +5043,6 @@ export function AdminDashboardView({
                         </button>
                       ))}
                     </div>
-
-                    {selectedOrder.status !== 'cancelled' && (
-                      <div className="space-y-2">
-                        <button
-                          type="button"
-                          onClick={() => handleLoadOrderInCaja(selectedOrder)}
-                          className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-800 transition-colors"
-                        >
-                          <Receipt className="w-4 h-4 shrink-0" />
-                          <span>
-                            {selectedOrder.ticketNumber
-                              ? `Ver / Reemitir ticket (${selectedOrder.ticketNumber})`
-                              : 'Facturar y generar ticket'}
-                          </span>
-                        </button>
-                        {selectedOrder.ticketNumber && (
-                          <a
-                            href={buildTicketWhatsappUrl(
-                              selectedOrder.saleTicket ||
-                                buildSaleTicketFromOrder({
-                                  order: selectedOrder,
-                                  config,
-                                  manager:
-                                    (selectedOrder.managerId &&
-                                      managers.find((m) => m?.id === selectedOrder.managerId)) ||
-                                    effectiveManager,
-                                  cashierName:
-                                    roleInfo.staffName ||
-                                    roleInfo.email ||
-                                    effectiveManager?.managerName,
-                                })
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl hover:bg-emerald-100 transition-colors"
-                          >
-                            <MessageCircle className="w-4 h-4 shrink-0" />
-                            <span>Reenviar ticket por WhatsApp</span>
-                          </a>
-                        )}
-                      </div>
-                    )}
                   </div>
                 </div>
               )}
@@ -5047,7 +5054,7 @@ export function AdminDashboardView({
       {/* TAB 1b: POS CAJA & SALE TICKET EMISSION */}
       {!isCliente && activeTab === 'cashier' && (
         <PosCashierTicketView
-          orders={liveOrders}
+          orders={unifiedOrders}
           products={products}
           config={config}
           effectiveManager={effectiveManager}
